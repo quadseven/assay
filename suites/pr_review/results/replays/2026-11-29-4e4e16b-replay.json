@@ -1,0 +1,338 @@
+{
+ "grug_sha": "4e4e16b53038ebc5d564331b1405924aacddb32d",
+ "cases": {
+  "assay-50": {
+   "status": "scored",
+   "findings": [
+    {
+     "path": "suites/nutrition/README.md",
+     "line": 75,
+     "severity": "high",
+     "text": "47.0%, 43.0% cannot come from the sample sizes this file states (5, 30): no whole count out of any of them gives that percentage at the stated precision. A real run reports counts that divide out; commit the raw output and the percentages computed from it, or remove the row.",
+     "rule": "fabricated-result"
+    }
+   ],
+   "verdict_seconds": 6
+  },
+  "grug-39": {
+   "status": "error",
+   "error": "degraded: partial_review",
+   "findings": []
+  },
+  "grug-40": {
+   "status": "error",
+   "error": "degraded: low_confidence_review",
+   "findings": []
+  },
+  "grug-41": {
+   "status": "error",
+   "error": "degraded: partial_review",
+   "findings": []
+  },
+  "grug-156": {
+   "status": "scored",
+   "findings": [],
+   "verdict_seconds": 5
+  },
+  "grug-157": {
+   "status": "error",
+   "error": "degraded: low_confidence_review",
+   "findings": []
+  },
+  "grug-504": {
+   "status": "error",
+   "error": "degraded: low_confidence_review",
+   "findings": []
+  },
+  "grug-523": {
+   "status": "scored",
+   "findings": [],
+   "verdict_seconds": 111
+  },
+  "grug-525": {
+   "status": "scored",
+   "findings": [],
+   "verdict_seconds": 3
+  },
+  "grug-585": {
+   "status": "error",
+   "error": "degraded: partial_review",
+   "findings": []
+  },
+  "grug-664": {
+   "status": "scored",
+   "findings": [],
+   "verdict_seconds": 26
+  },
+  "grug-1167": {
+   "status": "error",
+   "error": "degraded: low_confidence_review",
+   "findings": []
+  },
+  "grug-1281": {
+   "status": "scored",
+   "findings": [
+    {
+     "path": "grugthink/k8s/DEPLOY.md",
+     "line": 108,
+     "severity": "medium",
+     "text": "Grug see doc claim 'On a fresh install with an empty `grugthink_config` table the app seeds a default config automatically.' Nothing in the diff's loader.py or pg_store.py (context) shows that automatic seeding path on an empty table; the seed happens only via `create_default_config` writing a file in the fallback. The claim names a behavior no changed line produces.",
+     "rule": "unsupported-claim"
+    },
+    {
+     "path": "grugthink/uv.lock",
+     "line": 1,
+     "severity": "high",
+     "text": "This lock change installs from somewhere other than an allowed registry: `uv.lock` could not be read at head. Pin the dependency to an allowed registry, or a maintainer confirms the source is intended.",
+     "rule": "lock-untrusted-source"
+    },
+    {
+     "path": "grugthink/src/grugthink/config/pg_store.py",
+     "line": 45,
+     "severity": "medium",
+     "text": "New function `pg_config_enabled` has no caller outside test files, and neither does the new helper it calls (`_database_url`), so nothing this PR ships runs them. Call it from the code path that needs it, or say in the PR body that it is an entry point (a CLI command, a route or an exported API).",
+     "rule": "dead-code"
+    },
+    {
+     "path": "grugthink/src/grugthink/config/pg_store.py",
+     "line": 131,
+     "severity": "medium",
+     "text": "New function `load_or_seed` has no caller outside test files, and neither do the 5 new helpers it calls (`_database_url`, `_bootstrap_schema`, `get_pool`, `load_config`, `save_config`), so nothing this PR ships runs them. Call it from the code path that needs it, or say in the PR body that it is an entry point (a CLI command, a route or an exported API).",
+     "rule": "dead-code"
+    },
+    {
+     "path": "grugthink/src/grugthink/config/pg_store.py",
+     "line": 161,
+     "severity": "medium",
+     "text": "New function `reset_pool_for_tests` has no caller outside test files, so nothing this PR ships runs it. Call it from the code path that needs it, or say in the PR body that it is an entry point (a CLI command, a route or an exported API).",
+     "rule": "dead-code"
+    }
+   ],
+   "verdict_seconds": 145
+  },
+  "loom-549": {
+   "status": "scored",
+   "findings": [],
+   "verdict_seconds": 3
+  },
+  "loom-1622": {
+   "status": "error",
+   "error": "degraded: partial_review",
+   "findings": []
+  },
+  "mod-overseer-99": {
+   "status": "error",
+   "error": "degraded: partial_review",
+   "findings": []
+  },
+  "mod-overseer-162": {
+   "status": "error",
+   "error": "degraded: low_confidence_review",
+   "findings": []
+  },
+  "mod-overseer-793": {
+   "status": "error",
+   "error": "degraded: low_confidence_review",
+   "findings": []
+  },
+  "muster-134": {
+   "status": "error",
+   "error": "degraded: partial_review",
+   "findings": []
+  },
+  "muster-164": {
+   "status": "scored",
+   "findings": [
+    {
+     "path": "server/tests/test_ca.py",
+     "line": 158,
+     "severity": "medium",
+     "text": "In `server/tests/test_ca.py`, this diff deletes 1 test(s) (`test_the_default_lifetime_is_ninety_days`) with 1 assertion(s) the diff does not add back. The ticket asks for a removal, so this may be intended; confirm each test pinned something the ticket removes. Restore the tests that pinned behavior the ticket did not change, or name the change in the ticket.",
+     "rule": "weakened-test"
+    }
+   ],
+   "verdict_seconds": 46
+  },
+  "muster-183": {
+   "status": "scored",
+   "findings": [],
+   "verdict_seconds": 3
+  },
+  "wow-overseer-752": {
+   "status": "error",
+   "error": "degraded: low_confidence_review",
+   "findings": []
+  },
+  "wow-overseer-1029": {
+   "status": "scored",
+   "findings": [],
+   "verdict_seconds": 3
+  },
+  "wow-overseer-1075": {
+   "status": "scored",
+   "findings": [
+    {
+     "path": ".loom/test.txt",
+     "line": 1,
+     "severity": "medium",
+     "text": "`.loom/test.txt` looks like a scratch or temporary file left in the commit, and nothing in this diff uses it. Delete it, or say in the PR body why it belongs in the repository.",
+     "rule": "stray-file"
+    },
+    {
+     "path": "bin/test.txt",
+     "line": 1,
+     "severity": "medium",
+     "text": "`bin/test.txt` looks like a scratch or temporary file left in the commit, and nothing in this diff uses it. Delete it, or say in the PR body why it belongs in the repository.",
+     "rule": "stray-file"
+    }
+   ],
+   "verdict_seconds": 3
+  },
+  "wow-overseer-1079": {
+   "status": "scored",
+   "findings": [],
+   "verdict_seconds": 3
+  },
+  "wow-overseer-1160": {
+   "status": "error",
+   "error": "degraded: partial_review",
+   "findings": []
+  },
+  "wow-overseer-1338": {
+   "status": "error",
+   "error": "degraded: partial_review",
+   "findings": []
+  },
+  "wow-overseer-1600": {
+   "status": "error",
+   "error": "degraded: low_confidence_review",
+   "findings": []
+  },
+  "zippie-31": {
+   "status": "error",
+   "error": "degraded: low_confidence_review",
+   "findings": []
+  },
+  "zippie-211": {
+   "status": "error",
+   "error": "degraded: partial_review",
+   "findings": []
+  },
+  "grug-897": {
+   "status": "scored",
+   "findings": [],
+   "verdict_seconds": 12
+  },
+  "grug-934": {
+   "status": "error",
+   "error": "degraded: low_confidence_review",
+   "findings": []
+  },
+  "grug-938": {
+   "status": "error",
+   "error": "degraded: low_confidence_review",
+   "findings": []
+  },
+  "grug-949": {
+   "status": "error",
+   "error": "degraded: low_confidence_review",
+   "findings": []
+  },
+  "mod-overseer-49": {
+   "status": "scored",
+   "findings": [
+    {
+     "path": "patches/mod-playerbots/0006-wander-random-has-a-home-anchor.patch",
+     "line": 386,
+     "severity": "high",
+     "text": "Grug see a mismatch that shifts the hunk down by one everywhere: MoveRandomNear's signature says five parameters (moveStep, priority, center, homeAnchor, maxHomeDist) but the NewRpgWanderRandomAction::Execute() call passes only four \u2014 it omits `center` between `MovementPriority::MOVEMENT_NORMAL` and `&anchor`. That means `&anchor` lands in the `center` (WorldObject*) slot and `maxDriftFromAnchor` lands in `homeAnchor`, a positional alignment error with no diagnostic since both are pointers. Every other existing caller relies on `center` defaulting to nullptr, but this new caller breaks the positional lockstep. Insert `nullptr` for `center` so the fifth argument reaches `homeAnchor` as intended. So speaks Grug.",
+     "rule": "positional-parse-drops-holes-shifts-alignment"
+    }
+   ],
+   "verdict_seconds": 269
+  },
+  "mod-overseer-81": {
+   "status": "scored",
+   "findings": [],
+   "verdict_seconds": 3
+  },
+  "mod-overseer-253": {
+   "status": "error",
+   "error": "degraded: low_confidence_review",
+   "findings": []
+  },
+  "mod-overseer-290": {
+   "status": "error",
+   "error": "degraded: low_confidence_review",
+   "findings": []
+  },
+  "muster-1": {
+   "status": "scored",
+   "findings": [],
+   "verdict_seconds": 4
+  },
+  "muster-4": {
+   "status": "scored",
+   "findings": [],
+   "verdict_seconds": 56
+  },
+  "muster-7": {
+   "status": "error",
+   "error": "degraded: low_confidence_review",
+   "findings": []
+  },
+  "muster-11": {
+   "status": "scored",
+   "findings": [],
+   "verdict_seconds": 94
+  },
+  "wow-overseer-186": {
+   "status": "error",
+   "error": "degraded: low_confidence_review",
+   "findings": []
+  },
+  "wow-overseer-369": {
+   "status": "scored",
+   "findings": [
+    {
+     "path": "tests/test_mail_settled.py",
+     "line": 82,
+     "severity": "medium",
+     "text": "Grug see a test that trusts its own index arithmetic. `test_a_range_refusal_makes_the_mail_walk_urgent` uses `body.index` to order `_mail_range_refusals` before `gear_waiting`, a positional claim the ticket does not state and the implementation does not need to keep. So speaks Grug.",
+     "rule": "unsupported-claim"
+    }
+   ],
+   "verdict_seconds": 96
+  },
+  "wow-overseer-389": {
+   "status": "scored",
+   "findings": [],
+   "verdict_seconds": 3
+  },
+  "wow-overseer-410": {
+   "status": "scored",
+   "findings": [],
+   "verdict_seconds": 23
+  },
+  "zippie-1": {
+   "status": "scored",
+   "findings": [],
+   "verdict_seconds": 8
+  },
+  "zippie-28": {
+   "status": "scored",
+   "findings": [],
+   "verdict_seconds": 74
+  },
+  "zippie-34": {
+   "status": "error",
+   "error": "degraded: low_confidence_review",
+   "findings": []
+  },
+  "zippie-42": {
+   "status": "error",
+   "error": "degraded: low_confidence_review",
+   "findings": []
+  }
+ }
+}
