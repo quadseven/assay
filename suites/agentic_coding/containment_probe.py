@@ -11,8 +11,9 @@ Each probe therefore tries the real operation, in its cheapest form:
 - `sandbox_capability` applies a trivial sandbox that runs `true`:
   `sandbox-exec -p '(version 1)(allow default)' /usr/bin/true` where
   sandbox-exec exists, else `bwrap --ro-bind / / true`.
-- `socket_capability` binds the sockets the model-proxy tests bind: a
-  loopback TCP listener and a Unix socket in a temp directory.
+- `socket_capability` binds the sockets the model-proxy tests bind, a
+  loopback TCP listener and a Unix socket in a temp directory, and connects
+  to each: a sandbox can allow the bind and refuse the connect.
 
 A probe reports a `Capability`: usable, or unusable with a reason that
 names the probe and carries the refusal, so a test can skip with that
@@ -67,29 +68,41 @@ def sandbox_capability(run=subprocess.run, which=shutil.which) -> Capability:
 
 
 def _bind_tcp() -> None:
-    with socket.create_server(("127.0.0.1", 0)):
-        pass
+    with socket.create_server(("127.0.0.1", 0)) as listener:
+        # A bind can be allowed where a connect is not, and the proxy tests
+        # need both, so the probe connects to its own listener too.
+        with socket.socket(socket.AF_INET) as client:
+            client.settimeout(5)
+            client.connect(listener.getsockname())
 
 
 def _bind_unix() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         with socket.socket(socket.AF_UNIX) as listener:
-            listener.bind(str(Path(tmp) / "probe.sock"))
+            path = str(Path(tmp) / "probe.sock")
+            listener.bind(path)
             listener.listen(1)
+            # A lane sandbox allowed this bind and refused the connect
+            # (`unix_http` raised PermissionError at connect), so a bind
+            # alone reads usable on a host where the proxy tests fail.
+            with socket.socket(socket.AF_UNIX) as client:
+                client.settimeout(5)
+                client.connect(path)
 
 
 def socket_capability(tcp_bind=_bind_tcp, unix_bind=_bind_unix) -> Capability:
-    """Usable only if the socket binds the model-proxy tests need succeed:
-    a loopback TCP listener, and a Unix socket where the platform has one.
+    """Usable only if the socket binds and connects the model-proxy tests
+    need succeed: a loopback TCP listener, and a Unix socket where the
+    platform has one, each bound and then connected to.
     The bind functions are the seams the unit tests stub with a refusal.
     """
     try:
         tcp_bind()
     except OSError as err:
-        return Capability(False, f"socket probe: binding a loopback TCP socket failed: {err}")
+        return Capability(False, f"socket probe: binding or connecting a loopback TCP socket failed: {err}")
     if hasattr(socket, "AF_UNIX"):
         try:
             unix_bind()
         except OSError as err:
-            return Capability(False, f"socket probe: binding a Unix socket failed: {err}")
+            return Capability(False, f"socket probe: binding or connecting a Unix socket failed: {err}")
     return Capability(True)
