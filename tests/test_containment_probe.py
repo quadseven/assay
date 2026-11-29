@@ -14,8 +14,10 @@ the probe's seam, not the host's answer.
 
 from __future__ import annotations
 
+import socket
 import subprocess
 import unittest
+from unittest import mock
 
 import containment_probe
 
@@ -103,6 +105,43 @@ class TestSocketCapability(unittest.TestCase):
         self.assertTrue(got.usable)
         self.assertEqual(got.reason, "")
         self.assertEqual(calls, ["tcp", "unix"])
+
+    def test_unusable_when_a_unix_connect_is_refused_after_the_bind_succeeds(self):
+        # A lane sandbox allowed the bind and listen but refused the connect
+        # (`PermissionError: [Errno 1] Operation not permitted` from
+        # `unix_http`'s connect in TestModelProxy), so a bind-only probe read
+        # usable and the guarded tests ran and failed on an unmodified tree.
+        real = socket.socket
+
+        class ConnectRefused(real):
+            def connect(self, address):
+                if self.family == getattr(socket, "AF_UNIX", None):
+                    raise PermissionError(1, "Operation not permitted")
+                return super().connect(address)
+
+        if not hasattr(socket, "AF_UNIX"):
+            self.skipTest("no Unix sockets on this platform")
+        with mock.patch.object(containment_probe.socket, "socket", ConnectRefused):
+            got = containment_probe.socket_capability()
+        self.assertFalse(got.usable)
+        self.assertIn("socket probe", got.reason)
+        self.assertIn("Unix socket", got.reason)
+        self.assertIn("Operation not permitted", got.reason)
+
+    def test_unusable_when_a_tcp_connect_is_refused_after_the_bind_succeeds(self):
+        real = socket.socket
+
+        class ConnectRefused(real):
+            def connect(self, address):
+                if self.family == socket.AF_INET:
+                    raise PermissionError(1, "Operation not permitted")
+                return super().connect(address)
+
+        with mock.patch.object(containment_probe.socket, "socket", ConnectRefused):
+            got = containment_probe.socket_capability()
+        self.assertFalse(got.usable)
+        self.assertIn("loopback TCP socket", got.reason)
+        self.assertIn("Operation not permitted", got.reason)
 
 
 if __name__ == "__main__":
