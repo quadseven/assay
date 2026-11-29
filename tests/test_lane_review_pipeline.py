@@ -61,21 +61,31 @@ _STUBS = {
     """,
     "personas/__init__.py": "",
     "personas/review_publish.py": """
+        from concurrent.futures import ThreadPoolExecutor
+        def fetch_file_contents(_token, _owner, _repo, paths, ref):
+            import lr_pipeline
+            def fetch(path):
+                run = lr_pipeline._CURRENT.run
+                source = run.added if ref == "f" * 40 else run.base
+                return path, source.get(path)
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                return {path: text for path, text in pool.map(fetch, paths) if text is not None}
         def is_real_degradation(reason): return bool(reason)
         def with_install_token_retry(installation_id, fn): raise AssertionError("real token")
     """,
     "personas/code_reviewer/__init__.py": "",
     "personas/code_reviewer/dispatch.py": """
+        from concurrent.futures import ThreadPoolExecutor
         import types
         import httpx
         import llm_client
         from adapters import install_store
         from personas import review_publish
+        from personas.review_publish import fetch_file_contents
 
         LEAKS = []
         def with_install_token_retry(installation_id, fn): raise AssertionError("real token")
         def fetch_pr_diff(*a, **k): raise AssertionError("fetched a real diff")
-        def fetch_file_contents(*a, **k): raise AssertionError("fetched real files")
         def build_issue_details_fetcher(**k): raise AssertionError("fetched a real issue")
         def post_check_run(*a, **k): raise AssertionError("posted a check")
         def post_review(*a, **k): raise AssertionError("posted a review")
@@ -85,8 +95,15 @@ _STUBS = {
             pr = payload["pull_request"]
             assert install_store.get_elder_last_reviewed(pr=pr["number"]) is None
             diff = with_install_token_retry(1, lambda t: fetch_pr_diff(t, "o", "r", pr["number"]))
-            heads = fetch_file_contents("t", "o", "r", ("new.py", "old.py"), pr["head"]["sha"])
-            bases = fetch_file_contents("t", "o", "r", ("new.py", "old.py"), pr["base"]["sha"])
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                heads_future = pool.submit(
+                    fetch_file_contents, "t", "o", "r", ("new.py", "old.py"), pr["head"]["sha"]
+                )
+                bases_future = pool.submit(
+                    fetch_file_contents, "t", "o", "r", ("new.py", "old.py"), pr["base"]["sha"]
+                )
+                heads = heads_future.result()
+                bases = bases_future.result()
             issue = build_issue_details_fetcher(installation_id=1)(7)
             for url in ("https://api.github.com/repos/o/r", "https://example.invalid/x"):
                 try:

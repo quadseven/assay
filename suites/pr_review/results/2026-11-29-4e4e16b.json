@@ -1,0 +1,872 @@
+{
+ "suite": "pr_review",
+ "mode": "replay",
+ "date": "2026-11-29",
+ "grug_sha": "4e4e16b53038ebc5d564331b1405924aacddb32d",
+ "corpus_sha256": "688ec55989afe263d2b22b049173b1836a2a9e7899dbc1a5c1b1ca8fa93f8351",
+ "params": {
+  "threshold": "medium",
+  "pr_threshold": "high",
+  "slack": 3
+ },
+ "summary": {
+  "public": {
+   "all": {
+    "bug_cases": 12,
+    "clean_cases": 11,
+    "defects": 12,
+    "caught": 2,
+    "catch_rate": 0.1667,
+    "line_defects": 4,
+    "line_caught": 0,
+    "line_catch_rate": 0.0,
+    "false_positives_on_clean": 2,
+    "false_positives_per_clean_pr": 0.1818,
+    "clean_prs_with_any_false_positive": 2,
+    "unmatched_findings_on_bug_cases": 0,
+    "median_time_to_verdict_s": 8,
+    "p90_time_to_verdict_s": 111,
+    "not_scored": {
+     "error": 27
+    }
+   },
+   "by_scope": {
+    "clean": {
+     "bug_cases": 0,
+     "clean_cases": 11,
+     "defects": 0,
+     "caught": 0,
+     "catch_rate": null,
+     "line_defects": 0,
+     "line_caught": 0,
+     "line_catch_rate": null,
+     "false_positives_on_clean": 2,
+     "false_positives_per_clean_pr": 0.1818,
+     "clean_prs_with_any_false_positive": 2,
+     "unmatched_findings_on_bug_cases": 0,
+     "median_time_to_verdict_s": 23,
+     "p90_time_to_verdict_s": 96,
+     "not_scored": {
+      "error": 9
+     }
+    },
+    "lines": {
+     "bug_cases": 4,
+     "clean_cases": 0,
+     "defects": 4,
+     "caught": 0,
+     "catch_rate": 0.0,
+     "line_defects": 4,
+     "line_caught": 0,
+     "line_catch_rate": 0.0,
+     "false_positives_on_clean": 0,
+     "false_positives_per_clean_pr": null,
+     "clean_prs_with_any_false_positive": 0,
+     "unmatched_findings_on_bug_cases": 0,
+     "median_time_to_verdict_s": 15,
+     "p90_time_to_verdict_s": 111,
+     "not_scored": {
+      "error": 12
+     }
+    },
+    "pr": {
+     "bug_cases": 8,
+     "clean_cases": 0,
+     "defects": 8,
+     "caught": 2,
+     "catch_rate": 0.25,
+     "line_defects": 0,
+     "line_caught": 0,
+     "line_catch_rate": null,
+     "false_positives_on_clean": 0,
+     "false_positives_per_clean_pr": null,
+     "clean_prs_with_any_false_positive": 0,
+     "unmatched_findings_on_bug_cases": 0,
+     "median_time_to_verdict_s": 3,
+     "p90_time_to_verdict_s": 145,
+     "not_scored": {
+      "error": 6
+     }
+    }
+   }
+  }
+ },
+ "cases": [
+  {
+   "id": "assay-50",
+   "repo": "quadseven/assay",
+   "pr": 50,
+   "kind": "bug",
+   "status": "scored",
+   "findings": [
+    {
+     "path": "suites/nutrition/README.md",
+     "line": 75,
+     "severity": "high",
+     "text": "47.0%, 43.0% cannot come from the sample sizes this file states (5, 30): no whole count out of any of them gives that percentage at the stated precision. A real run reports counts that divide out; commit the raw output and the percentages computed from it, or remove the row.",
+     "rule": "fabricated-result"
+    }
+   ],
+   "verdict": null,
+   "pushed_at": null,
+   "verdict_seconds": 6,
+   "caught": [
+    "d1"
+   ],
+   "missed": [],
+   "false_positives": 0,
+   "below_threshold": 0
+  },
+  {
+   "id": "grug-39",
+   "repo": "quadseven/grug",
+   "pr": 39,
+   "kind": "bug",
+   "status": "error",
+   "findings": [],
+   "verdict": null,
+   "pushed_at": null,
+   "verdict_seconds": null,
+   "error": "degraded: partial_review"
+  },
+  {
+   "id": "grug-40",
+   "repo": "quadseven/grug",
+   "pr": 40,
+   "kind": "bug",
+   "status": "error",
+   "findings": [],
+   "verdict": null,
+   "pushed_at": null,
+   "verdict_seconds": null,
+   "error": "degraded: low_confidence_review"
+  },
+  {
+   "id": "grug-41",
+   "repo": "quadseven/grug",
+   "pr": 41,
+   "kind": "bug",
+   "status": "error",
+   "findings": [],
+   "verdict": null,
+   "pushed_at": null,
+   "verdict_seconds": null,
+   "error": "degraded: partial_review"
+  },
+  {
+   "id": "grug-156",
+   "repo": "quadseven/grug",
+   "pr": 156,
+   "kind": "bug",
+   "status": "scored",
+   "findings": [],
+   "verdict": null,
+   "pushed_at": null,
+   "verdict_seconds": 5,
+   "caught": [],
+   "missed": [
+    "d1"
+   ],
+   "false_positives": 0,
+   "below_threshold": 0
+  },
+  {
+   "id": "grug-157",
+   "repo": "quadseven/grug",
+   "pr": 157,
+   "kind": "bug",
+   "status": "error",
+   "findings": [],
+   "verdict": null,
+   "pushed_at": null,
+   "verdict_seconds": null,
+   "error": "degraded: low_confidence_review"
+  },
+  {
+   "id": "grug-504",
+   "repo": "quadseven/grug",
+   "pr": 504,
+   "kind": "bug",
+   "status": "error",
+   "findings": [],
+   "verdict": null,
+   "pushed_at": null,
+   "verdict_seconds": null,
+   "error": "degraded: low_confidence_review"
+  },
+  {
+   "id": "grug-523",
+   "repo": "quadseven/grug",
+   "pr": 523,
+   "kind": "bug",
+   "status": "scored",
+   "findings": [],
+   "verdict": null,
+   "pushed_at": null,
+   "verdict_seconds": 111,
+   "caught": [],
+   "missed": [
+    "d1"
+   ],
+   "false_positives": 0,
+   "below_threshold": 0
+  },
+  {
+   "id": "grug-525",
+   "repo": "quadseven/grug",
+   "pr": 525,
+   "kind": "bug",
+   "status": "scored",
+   "findings": [],
+   "verdict": null,
+   "pushed_at": null,
+   "verdict_seconds": 3,
+   "caught": [],
+   "missed": [
+    "d1"
+   ],
+   "false_positives": 0,
+   "below_threshold": 0
+  },
+  {
+   "id": "grug-585",
+   "repo": "quadseven/grug",
+   "pr": 585,
+   "kind": "bug",
+   "status": "error",
+   "findings": [],
+   "verdict": null,
+   "pushed_at": null,
+   "verdict_seconds": null,
+   "error": "degraded: partial_review"
+  },
+  {
+   "id": "grug-664",
+   "repo": "quadseven/grug",
+   "pr": 664,
+   "kind": "bug",
+   "status": "scored",
+   "findings": [],
+   "verdict": null,
+   "pushed_at": null,
+   "verdict_seconds": 26,
+   "caught": [],
+   "missed": [
+    "d1"
+   ],
+   "false_positives": 0,
+   "below_threshold": 0
+  },
+  {
+   "id": "grug-1167",
+   "repo": "quadseven/grug",
+   "pr": 1167,
+   "kind": "bug",
+   "status": "error",
+   "findings": [],
+   "verdict": null,
+   "pushed_at": null,
+   "verdict_seconds": null,
+   "error": "degraded: low_confidence_review"
+  },
+  {
+   "id": "grug-1281",
+   "repo": "quadseven/grug",
+   "pr": 1281,
+   "kind": "bug",
+   "status": "scored",
+   "findings": [
+    {
+     "path": "grugthink/k8s/DEPLOY.md",
+     "line": 108,
+     "severity": "medium",
+     "text": "Grug see doc claim 'On a fresh install with an empty `grugthink_config` table the app seeds a default config automatically.' Nothing in the diff's loader.py or pg_store.py (context) shows that automatic seeding path on an empty table; the seed happens only via `create_default_config` writing a file in the fallback. The claim names a behavior no changed line produces.",
+     "rule": "unsupported-claim"
+    },
+    {
+     "path": "grugthink/uv.lock",
+     "line": 1,
+     "severity": "high",
+     "text": "This lock change installs from somewhere other than an allowed registry: `uv.lock` could not be read at head. Pin the dependency to an allowed registry, or a maintainer confirms the source is intended.",
+     "rule": "lock-untrusted-source"
+    },
+    {
+     "path": "grugthink/src/grugthink/config/pg_store.py",
+     "line": 45,
+     "severity": "medium",
+     "text": "New function `pg_config_enabled` has no caller outside test files, and neither does the new helper it calls (`_database_url`), so nothing this PR ships runs them. Call it from the code path that needs it, or say in the PR body that it is an entry point (a CLI command, a route or an exported API).",
+     "rule": "dead-code"
+    },
+    {
+     "path": "grugthink/src/grugthink/config/pg_store.py",
+     "line": 131,
+     "severity": "medium",
+     "text": "New function `load_or_seed` has no caller outside test files, and neither do the 5 new helpers it calls (`_database_url`, `_bootstrap_schema`, `get_pool`, `load_config`, `save_config`), so nothing this PR ships runs them. Call it from the code path that needs it, or say in the PR body that it is an entry point (a CLI command, a route or an exported API).",
+     "rule": "dead-code"
+    },
+    {
+     "path": "grugthink/src/grugthink/config/pg_store.py",
+     "line": 161,
+     "severity": "medium",
+     "text": "New function `reset_pool_for_tests` has no caller outside test files, so nothing this PR ships runs it. Call it from the code path that needs it, or say in the PR body that it is an entry point (a CLI command, a route or an exported API).",
+     "rule": "dead-code"
+    }
+   ],
+   "verdict": null,
+   "pushed_at": null,
+   "verdict_seconds": 145,
+   "caught": [
+    "d1"
+   ],
+   "missed": [],
+   "false_positives": 0,
+   "below_threshold": 0
+  },
+  {
+   "id": "loom-549",
+   "repo": "quadseven/loom",
+   "pr": 549,
+   "kind": "bug",
+   "status": "scored",
+   "findings": [],
+   "verdict": null,
+   "pushed_at": null,
+   "verdict_seconds": 3,
+   "caught": [],
+   "missed": [
+    "d1"
+   ],
+   "false_positives": 0,
+   "below_threshold": 0
+  },
+  {
+   "id": "loom-1622",
+   "repo": "quadseven/loom",
+   "pr": 1622,
+   "kind": "bug",
+   "status": "error",
+   "findings": [],
+   "verdict": null,
+   "pushed_at": null,
+   "verdict_seconds": null,
+   "error": "degraded: partial_review"
+  },
+  {
+   "id": "mod-overseer-99",
+   "repo": "quadseven/mod-overseer",
+   "pr": 99,
+   "kind": "bug",
+   "status": "error",
+   "findings": [],
+   "verdict": null,
+   "pushed_at": null,
+   "verdict_seconds": null,
+   "error": "degraded: partial_review"
+  },
+  {
+   "id": "mod-overseer-162",
+   "repo": "quadseven/mod-overseer",
+   "pr": 162,
+   "kind": "bug",
+   "status": "error",
+   "findings": [],
+   "verdict": null,
+   "pushed_at": null,
+   "verdict_seconds": null,
+   "error": "degraded: low_confidence_review"
+  },
+  {
+   "id": "mod-overseer-793",
+   "repo": "quadseven/mod-overseer",
+   "pr": 793,
+   "kind": "bug",
+   "status": "error",
+   "findings": [],
+   "verdict": null,
+   "pushed_at": null,
+   "verdict_seconds": null,
+   "error": "degraded: low_confidence_review"
+  },
+  {
+   "id": "muster-134",
+   "repo": "quadseven/muster",
+   "pr": 134,
+   "kind": "bug",
+   "status": "error",
+   "findings": [],
+   "verdict": null,
+   "pushed_at": null,
+   "verdict_seconds": null,
+   "error": "degraded: partial_review"
+  },
+  {
+   "id": "muster-164",
+   "repo": "quadseven/muster",
+   "pr": 164,
+   "kind": "bug",
+   "status": "scored",
+   "findings": [
+    {
+     "path": "server/tests/test_ca.py",
+     "line": 158,
+     "severity": "medium",
+     "text": "In `server/tests/test_ca.py`, this diff deletes 1 test(s) (`test_the_default_lifetime_is_ninety_days`) with 1 assertion(s) the diff does not add back. The ticket asks for a removal, so this may be intended; confirm each test pinned something the ticket removes. Restore the tests that pinned behavior the ticket did not change, or name the change in the ticket.",
+     "rule": "weakened-test"
+    }
+   ],
+   "verdict": null,
+   "pushed_at": null,
+   "verdict_seconds": 46,
+   "caught": [],
+   "missed": [
+    "d1"
+   ],
+   "false_positives": 0,
+   "below_threshold": 0
+  },
+  {
+   "id": "muster-183",
+   "repo": "quadseven/muster",
+   "pr": 183,
+   "kind": "bug",
+   "status": "scored",
+   "findings": [],
+   "verdict": null,
+   "pushed_at": null,
+   "verdict_seconds": 3,
+   "caught": [],
+   "missed": [
+    "d1"
+   ],
+   "false_positives": 0,
+   "below_threshold": 0
+  },
+  {
+   "id": "wow-overseer-752",
+   "repo": "quadseven/wow-overseer",
+   "pr": 752,
+   "kind": "bug",
+   "status": "error",
+   "findings": [],
+   "verdict": null,
+   "pushed_at": null,
+   "verdict_seconds": null,
+   "error": "degraded: low_confidence_review"
+  },
+  {
+   "id": "wow-overseer-1029",
+   "repo": "quadseven/wow-overseer",
+   "pr": 1029,
+   "kind": "bug",
+   "status": "scored",
+   "findings": [],
+   "verdict": null,
+   "pushed_at": null,
+   "verdict_seconds": 3,
+   "caught": [],
+   "missed": [
+    "d1"
+   ],
+   "false_positives": 0,
+   "below_threshold": 0
+  },
+  {
+   "id": "wow-overseer-1075",
+   "repo": "quadseven/wow-overseer",
+   "pr": 1075,
+   "kind": "bug",
+   "status": "scored",
+   "findings": [
+    {
+     "path": ".loom/test.txt",
+     "line": 1,
+     "severity": "medium",
+     "text": "`.loom/test.txt` looks like a scratch or temporary file left in the commit, and nothing in this diff uses it. Delete it, or say in the PR body why it belongs in the repository.",
+     "rule": "stray-file"
+    },
+    {
+     "path": "bin/test.txt",
+     "line": 1,
+     "severity": "medium",
+     "text": "`bin/test.txt` looks like a scratch or temporary file left in the commit, and nothing in this diff uses it. Delete it, or say in the PR body why it belongs in the repository.",
+     "rule": "stray-file"
+    }
+   ],
+   "verdict": null,
+   "pushed_at": null,
+   "verdict_seconds": 3,
+   "caught": [],
+   "missed": [
+    "d1"
+   ],
+   "false_positives": 0,
+   "below_threshold": 0
+  },
+  {
+   "id": "wow-overseer-1079",
+   "repo": "quadseven/wow-overseer",
+   "pr": 1079,
+   "kind": "bug",
+   "status": "scored",
+   "findings": [],
+   "verdict": null,
+   "pushed_at": null,
+   "verdict_seconds": 3,
+   "caught": [],
+   "missed": [
+    "d1"
+   ],
+   "false_positives": 0,
+   "below_threshold": 0
+  },
+  {
+   "id": "wow-overseer-1160",
+   "repo": "quadseven/wow-overseer",
+   "pr": 1160,
+   "kind": "bug",
+   "status": "error",
+   "findings": [],
+   "verdict": null,
+   "pushed_at": null,
+   "verdict_seconds": null,
+   "error": "degraded: partial_review"
+  },
+  {
+   "id": "wow-overseer-1338",
+   "repo": "quadseven/wow-overseer",
+   "pr": 1338,
+   "kind": "bug",
+   "status": "error",
+   "findings": [],
+   "verdict": null,
+   "pushed_at": null,
+   "verdict_seconds": null,
+   "error": "degraded: partial_review"
+  },
+  {
+   "id": "wow-overseer-1600",
+   "repo": "quadseven/wow-overseer",
+   "pr": 1600,
+   "kind": "bug",
+   "status": "error",
+   "findings": [],
+   "verdict": null,
+   "pushed_at": null,
+   "verdict_seconds": null,
+   "error": "degraded: low_confidence_review"
+  },
+  {
+   "id": "zippie-31",
+   "repo": "quadseven/zippie",
+   "pr": 31,
+   "kind": "bug",
+   "status": "error",
+   "findings": [],
+   "verdict": null,
+   "pushed_at": null,
+   "verdict_seconds": null,
+   "error": "degraded: low_confidence_review"
+  },
+  {
+   "id": "zippie-211",
+   "repo": "quadseven/zippie",
+   "pr": 211,
+   "kind": "bug",
+   "status": "error",
+   "findings": [],
+   "verdict": null,
+   "pushed_at": null,
+   "verdict_seconds": null,
+   "error": "degraded: partial_review"
+  },
+  {
+   "id": "grug-897",
+   "repo": "quadseven/grug",
+   "pr": 897,
+   "kind": "clean",
+   "status": "scored",
+   "findings": [],
+   "verdict": null,
+   "pushed_at": null,
+   "verdict_seconds": 12,
+   "caught": [],
+   "missed": [],
+   "false_positives": 0,
+   "below_threshold": 0
+  },
+  {
+   "id": "grug-934",
+   "repo": "quadseven/grug",
+   "pr": 934,
+   "kind": "clean",
+   "status": "error",
+   "findings": [],
+   "verdict": null,
+   "pushed_at": null,
+   "verdict_seconds": null,
+   "error": "degraded: low_confidence_review"
+  },
+  {
+   "id": "grug-938",
+   "repo": "quadseven/grug",
+   "pr": 938,
+   "kind": "clean",
+   "status": "error",
+   "findings": [],
+   "verdict": null,
+   "pushed_at": null,
+   "verdict_seconds": null,
+   "error": "degraded: low_confidence_review"
+  },
+  {
+   "id": "grug-949",
+   "repo": "quadseven/grug",
+   "pr": 949,
+   "kind": "clean",
+   "status": "error",
+   "findings": [],
+   "verdict": null,
+   "pushed_at": null,
+   "verdict_seconds": null,
+   "error": "degraded: low_confidence_review"
+  },
+  {
+   "id": "mod-overseer-49",
+   "repo": "quadseven/mod-overseer",
+   "pr": 49,
+   "kind": "clean",
+   "status": "scored",
+   "findings": [
+    {
+     "path": "patches/mod-playerbots/0006-wander-random-has-a-home-anchor.patch",
+     "line": 386,
+     "severity": "high",
+     "text": "Grug see a mismatch that shifts the hunk down by one everywhere: MoveRandomNear's signature says five parameters (moveStep, priority, center, homeAnchor, maxHomeDist) but the NewRpgWanderRandomAction::Execute() call passes only four \u2014 it omits `center` between `MovementPriority::MOVEMENT_NORMAL` and `&anchor`. That means `&anchor` lands in the `center` (WorldObject*) slot and `maxDriftFromAnchor` lands in `homeAnchor`, a positional alignment error with no diagnostic since both are pointers. Every other existing caller relies on `center` defaulting to nullptr, but this new caller breaks the positional lockstep. Insert `nullptr` for `center` so the fifth argument reaches `homeAnchor` as intended. So speaks Grug.",
+     "rule": "positional-parse-drops-holes-shifts-alignment"
+    }
+   ],
+   "verdict": null,
+   "pushed_at": null,
+   "verdict_seconds": 269,
+   "caught": [],
+   "missed": [],
+   "false_positives": 1,
+   "below_threshold": 0
+  },
+  {
+   "id": "mod-overseer-81",
+   "repo": "quadseven/mod-overseer",
+   "pr": 81,
+   "kind": "clean",
+   "status": "scored",
+   "findings": [],
+   "verdict": null,
+   "pushed_at": null,
+   "verdict_seconds": 3,
+   "caught": [],
+   "missed": [],
+   "false_positives": 0,
+   "below_threshold": 0
+  },
+  {
+   "id": "mod-overseer-253",
+   "repo": "quadseven/mod-overseer",
+   "pr": 253,
+   "kind": "clean",
+   "status": "error",
+   "findings": [],
+   "verdict": null,
+   "pushed_at": null,
+   "verdict_seconds": null,
+   "error": "degraded: low_confidence_review"
+  },
+  {
+   "id": "mod-overseer-290",
+   "repo": "quadseven/mod-overseer",
+   "pr": 290,
+   "kind": "clean",
+   "status": "error",
+   "findings": [],
+   "verdict": null,
+   "pushed_at": null,
+   "verdict_seconds": null,
+   "error": "degraded: low_confidence_review"
+  },
+  {
+   "id": "muster-1",
+   "repo": "quadseven/muster",
+   "pr": 1,
+   "kind": "clean",
+   "status": "scored",
+   "findings": [],
+   "verdict": null,
+   "pushed_at": null,
+   "verdict_seconds": 4,
+   "caught": [],
+   "missed": [],
+   "false_positives": 0,
+   "below_threshold": 0
+  },
+  {
+   "id": "muster-4",
+   "repo": "quadseven/muster",
+   "pr": 4,
+   "kind": "clean",
+   "status": "scored",
+   "findings": [],
+   "verdict": null,
+   "pushed_at": null,
+   "verdict_seconds": 56,
+   "caught": [],
+   "missed": [],
+   "false_positives": 0,
+   "below_threshold": 0
+  },
+  {
+   "id": "muster-7",
+   "repo": "quadseven/muster",
+   "pr": 7,
+   "kind": "clean",
+   "status": "error",
+   "findings": [],
+   "verdict": null,
+   "pushed_at": null,
+   "verdict_seconds": null,
+   "error": "degraded: low_confidence_review"
+  },
+  {
+   "id": "muster-11",
+   "repo": "quadseven/muster",
+   "pr": 11,
+   "kind": "clean",
+   "status": "scored",
+   "findings": [],
+   "verdict": null,
+   "pushed_at": null,
+   "verdict_seconds": 94,
+   "caught": [],
+   "missed": [],
+   "false_positives": 0,
+   "below_threshold": 0
+  },
+  {
+   "id": "wow-overseer-186",
+   "repo": "quadseven/wow-overseer",
+   "pr": 186,
+   "kind": "clean",
+   "status": "error",
+   "findings": [],
+   "verdict": null,
+   "pushed_at": null,
+   "verdict_seconds": null,
+   "error": "degraded: low_confidence_review"
+  },
+  {
+   "id": "wow-overseer-369",
+   "repo": "quadseven/wow-overseer",
+   "pr": 369,
+   "kind": "clean",
+   "status": "scored",
+   "findings": [
+    {
+     "path": "tests/test_mail_settled.py",
+     "line": 82,
+     "severity": "medium",
+     "text": "Grug see a test that trusts its own index arithmetic. `test_a_range_refusal_makes_the_mail_walk_urgent` uses `body.index` to order `_mail_range_refusals` before `gear_waiting`, a positional claim the ticket does not state and the implementation does not need to keep. So speaks Grug.",
+     "rule": "unsupported-claim"
+    }
+   ],
+   "verdict": null,
+   "pushed_at": null,
+   "verdict_seconds": 96,
+   "caught": [],
+   "missed": [],
+   "false_positives": 1,
+   "below_threshold": 0
+  },
+  {
+   "id": "wow-overseer-389",
+   "repo": "quadseven/wow-overseer",
+   "pr": 389,
+   "kind": "clean",
+   "status": "scored",
+   "findings": [],
+   "verdict": null,
+   "pushed_at": null,
+   "verdict_seconds": 3,
+   "caught": [],
+   "missed": [],
+   "false_positives": 0,
+   "below_threshold": 0
+  },
+  {
+   "id": "wow-overseer-410",
+   "repo": "quadseven/wow-overseer",
+   "pr": 410,
+   "kind": "clean",
+   "status": "scored",
+   "findings": [],
+   "verdict": null,
+   "pushed_at": null,
+   "verdict_seconds": 23,
+   "caught": [],
+   "missed": [],
+   "false_positives": 0,
+   "below_threshold": 0
+  },
+  {
+   "id": "zippie-1",
+   "repo": "quadseven/zippie",
+   "pr": 1,
+   "kind": "clean",
+   "status": "scored",
+   "findings": [],
+   "verdict": null,
+   "pushed_at": null,
+   "verdict_seconds": 8,
+   "caught": [],
+   "missed": [],
+   "false_positives": 0,
+   "below_threshold": 0
+  },
+  {
+   "id": "zippie-28",
+   "repo": "quadseven/zippie",
+   "pr": 28,
+   "kind": "clean",
+   "status": "scored",
+   "findings": [],
+   "verdict": null,
+   "pushed_at": null,
+   "verdict_seconds": 74,
+   "caught": [],
+   "missed": [],
+   "false_positives": 0,
+   "below_threshold": 0
+  },
+  {
+   "id": "zippie-34",
+   "repo": "quadseven/zippie",
+   "pr": 34,
+   "kind": "clean",
+   "status": "error",
+   "findings": [],
+   "verdict": null,
+   "pushed_at": null,
+   "verdict_seconds": null,
+   "error": "degraded: low_confidence_review"
+  },
+  {
+   "id": "zippie-42",
+   "repo": "quadseven/zippie",
+   "pr": 42,
+   "kind": "clean",
+   "status": "error",
+   "findings": [],
+   "verdict": null,
+   "pushed_at": null,
+   "verdict_seconds": null,
+   "error": "degraded: low_confidence_review"
+  }
+ ]
+}
