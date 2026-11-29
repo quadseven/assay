@@ -49,7 +49,7 @@ import threading
 import time
 from collections import Counter
 from collections.abc import Iterator
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -329,6 +329,8 @@ def _patched(gateway_host: str, runs: dict[int, _Run], cache: ReplyCache) -> Ite
         (cr, "post_check_run", lambda *_a, **_k: {"id": 1}),
         (cr, "post_review", lambda *_a, **_k: {"id": 2}),
         (cr, "plan_publish", recording_plan),
+        (review_publish, "ThreadPoolExecutor", _InlineExecutor),
+        (cr, "ThreadPoolExecutor", _InlineExecutor),
         (install_store, "get_elder_last_reviewed", lambda **_k: None),
         (install_store, "put_elder_last_reviewed", lambda **_k: None),
     ]
@@ -343,6 +345,31 @@ def _patched(gateway_host: str, runs: dict[int, _Run], cache: ReplyCache) -> Ite
 
 
 _CURRENT = threading.local()
+
+
+class _InlineExecutor:
+    """Keep nested reviewer callbacks in the fixture's replay context."""
+
+    def __init__(self, max_workers: int | None = None) -> None:
+        del max_workers
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        return False
+
+    def submit(self, fn, /, *args, **kwargs):
+        future = Future()
+        try:
+            future.set_result(fn(*args, **kwargs))
+        except BaseException as exc:  # match Future.result() exception propagation
+            future.set_exception(exc)
+        return future
+
+    def map(self, fn, *iterables, timeout=None, chunksize=1):
+        for args in zip(*iterables, strict=False):
+            yield self.submit(fn, *args).result(timeout=timeout)
 
 
 def _trace(tier: str, what: str) -> None:
