@@ -14,6 +14,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -1175,6 +1176,34 @@ class TestGradingBox(unittest.TestCase):
     payload in conftest.py had everything the containment took from the
     agent (Codex, PR #6, critical). And the hidden test was copied INTO the
     agent's tree with a call that follows a destination symlink."""
+
+    def test_a_test_run_that_hangs_is_an_unparsed_run_not_a_crash(self):
+        """An attempt whose code never returns (a fix that loops forever is a
+        common way for a model to fail) made the grading pytest run outlive its
+        deadline. subprocess.TimeoutExpired then escaped run_pytest, attempt()
+        and sweep(), so one hung attempt ended the whole sweep and every result
+        before it was lost, since the results file is written at the end. The
+        grader already has the answer for this: no summary line, which reads as
+        unsolved (hidden) or regressed (existing)."""
+        import runner
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp) / "work"
+            work.mkdir()
+            (work / "test_hang.py").write_text(
+                "import time\n\n\ndef test_hangs():\n    while True:\n        time.sleep(0.05)\n"
+            )
+            started = time.monotonic()
+            got = runner.run_pytest(work, box=Path(tmp), prefix=[], timeout=3)
+            elapsed = time.monotonic() - started
+
+        self.assertFalse(got.parsed)
+        self.assertFalse(got.green)
+        self.assertLess(elapsed, 60)
+        graded = _outcome(existing=got, hidden=got)
+        self.assertFalse(graded.solved)
+        self.assertTrue(graded.regressed)
+        self.assertFalse(graded.qualifies)
 
     def test_the_tests_run_in_a_second_box_the_agent_never_had(self):
         """Containment itself is mocked here so this runs on every host;
