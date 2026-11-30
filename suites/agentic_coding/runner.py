@@ -985,18 +985,33 @@ def grading_prefix(box: Path) -> list[str]:
     return contain(box, [], agent=shlex.quote(sys.executable), proxy=None, trees=trees)
 
 
-def run_pytest(cwd: Path, target: str = "", *, box: Path, prefix: list[str]) -> PytestRun:
+def run_pytest(cwd: Path, target: str = "", *, box: Path, prefix: list[str], timeout: int = 300) -> PytestRun:
+    """Run pytest on the graded tree and read its summary.
+
+    A run that outlives `timeout` is an unparsed run, which the grader reads as
+    unsolved (hidden) or regressed (existing). It used to raise
+    subprocess.TimeoutExpired out of attempt() and sweep(), so one attempt whose
+    code never returned ended the whole sweep and lost every result before it.
+    The run owns a session and the whole group is killed on every exit, as in
+    run_agent, so nothing the tests started outlives the run."""
     for d in ("home", "tmp"):
         (box / d).mkdir(exist_ok=True)
-    proc = subprocess.run(
+    proc = subprocess.Popen(
         [*prefix, sys.executable, "-m", "pytest", "-q"] + ([target] if target else []),
         cwd=cwd,
-        capture_output=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
         text=True,
-        timeout=300,
         env=child_env(box, {}, port=None),
+        start_new_session=True,
     )
-    return parse_pytest(proc.stdout + proc.stderr)
+    try:
+        out, err = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return PytestRun(passed=0, failed=0, parsed=False)
+    finally:
+        _kill_group(proc)
+    return parse_pytest(out + err)
 
 
 def grader_preflight() -> None:
