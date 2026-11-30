@@ -83,6 +83,8 @@ PATTERNS: list[tuple[str, str, str]] = [
 ]
 
 TERMS_DEFAULT = Path(__file__).resolve().parent / "leakscan.local.txt"
+# Reported for a candidate file that could not be read at all.
+UNREADABLE = "unreadable-file"
 SKIP_DIRS = {".git", "__pycache__", ".venv", "node_modules", ".pytest_cache", ".ruff_cache"}
 BINARY_EXT = {".parquet", ".png", ".jpg", ".jpeg", ".gif", ".pdf", ".zip", ".whl", ".pyc", ".ico"}
 
@@ -147,12 +149,20 @@ def scan_tree(root: Path, patterns, only: set[str] | None = None):
             continue
         if path.suffix.lower() in BINARY_EXT:
             continue
+        rel = str(path.relative_to(root))
         try:
-            text = path.read_text(encoding="utf-8")
-        except (UnicodeDecodeError, OSError):
+            data = path.read_bytes()
+        except OSError as error:
+            # A file that was not read was not checked, so the run must not
+            # print CLEAN over it. The error type only: no content, no path
+            # beyond the tracked name.
+            findings.append((UNREADABLE, rel, 0, type(error).__name__))
             continue
+        # Bytes that are not UTF-8 (a corpus row saved in Latin-1, one stray
+        # byte) are replaced, not a reason to skip the file. Skipping it used
+        # to report the whole file clean whatever else it held.
+        text = data.decode("utf-8", errors="replace")
         for lineno, line in enumerate(text.splitlines(), 1):
-            rel = str(path.relative_to(root))
             for name, rx in compiled:
                 if rx.search(line) and not _is_own_control_table(name, rel):
                     findings.append((name, rel, lineno, line.strip()[:160]))
