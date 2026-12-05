@@ -54,7 +54,7 @@ METADATA_FILE = _HERE / "labeled_review_comments.metadata.json"
 _TEMPLATES = {
     "refactor": (
         (
-            'diff --git a/pkg/format.py b/pkg/format.py\n--- a/pkg/format.py\n+++ b/pkg/format.py\n@@ -1,4 +1,4 @@\n-def render_row(row):\n+def render_row(record):\n     return "\\t".join(str(field) for field in row)\n',
+            'diff --git a/pkg/format.py b/pkg/format.py\n--- a/pkg/format.py\n+++ b/pkg/format.py\n@@ -1,4 +1,4 @@\n-def render_row(row):\n+def render_row(record):\n     return "\\t".join(str(field) for field in record)\n',
             "extract the shared formatting into a helper so each caller is one line",
             "reduce duplication across the call sites",
         ),
@@ -64,7 +64,7 @@ _TEMPLATES = {
             "separation of concerns",
         ),
         (
-            "diff --git a/pkg/state.py b/pkg/state.py\n--- a/pkg/state.py\n+++ b/pkg/state.py\n@@ -1,2 +1,2 @@\n-def load(data):\n+def load(records):\n     return [normalize(item) for item in data]\n",
+            "diff --git a/pkg/state.py b/pkg/state.py\n--- a/pkg/state.py\n+++ b/pkg/state.py\n@@ -1,2 +1,2 @@\n-def load(data):\n+def load(records):\n     return [normalize(item) for item in records]\n",
             "rename `data` to `records` to match the domain term used elsewhere",
             "clearer naming",
         ),
@@ -159,7 +159,7 @@ def build_corpus(seed: int = SEED, n: int = SLICE_SIZE) -> list[dict]:
     `_KIND_WEIGHTS`, then each row is labeled acted on or declined. Declined
     rows carry a decline reason; acted-on rows do not.
     """
-    rng = random.Random(f"labeled-corpus:{seed}")
+    rng = random.Random(f"labeled-corpus:{seed}")  # noqa: S311 - deterministic corpus layout, not security
     rows: list[dict] = []
     for index in range(n):
         kind = rng.choices(KINDS, weights=[_KIND_WEIGHTS[k] for k in KINDS])[0]
