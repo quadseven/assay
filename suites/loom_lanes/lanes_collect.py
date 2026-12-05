@@ -24,6 +24,7 @@ import argparse
 import json
 import subprocess
 import sys
+import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -33,13 +34,28 @@ HERE = Path(__file__).resolve().parent
 RESULTS = HERE / "results"
 DEFAULT_BOT = "grug-tribe[bot]"
 LIMIT = "1000"
+GH_ATTEMPTS = 3
+TRANSIENT_GH_ERRORS = (
+    "HTTP 500:",
+    "HTTP 502:",
+    "HTTP 503:",
+    "HTTP 504:",
+    "unexpected end of JSON input",
+)
 
 
 def gh(*args: str) -> str:
-    proc = subprocess.run(["gh", *args], capture_output=True, text=True)
-    if proc.returncode != 0:
-        raise SystemExit(f"gh {' '.join(args[:3])} failed: {proc.stderr.strip()}")
-    return proc.stdout
+    for attempt in range(GH_ATTEMPTS):
+        proc = subprocess.run(["gh", *args], capture_output=True, text=True)
+        if proc.returncode == 0:
+            return proc.stdout
+        error = proc.stderr.strip()
+        retryable = any(marker in error for marker in TRANSIENT_GH_ERRORS)
+        if retryable and attempt + 1 < GH_ATTEMPTS:
+            time.sleep(0.5 * (2**attempt))
+            continue
+        raise SystemExit(f"gh {' '.join(args[:3])} failed: {error}")
+    raise AssertionError("unreachable")
 
 
 def gh_json(*args: str):
