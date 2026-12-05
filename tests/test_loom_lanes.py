@@ -12,6 +12,7 @@ import json
 import sys
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import lanes_collect
@@ -71,6 +72,28 @@ class TestCollectorVisibility(unittest.TestCase):
             ):
                 with self.assertRaisesRegex(ValueError, "repository visibility"):
                     lanes_collect.collect_repo("example/widgets", "2026-10-01", "review-bot")
+
+
+class TestGitHubRetry(unittest.TestCase):
+    def test_retries_transient_github_errors_with_bounded_backoff(self):
+        success = SimpleNamespace(returncode=0, stdout="[]", stderr="")
+        for error in ("HTTP 502: 502 Bad Gateway", "unexpected end of JSON input"):
+            transient = SimpleNamespace(returncode=1, stdout="", stderr=error)
+            with (
+                self.subTest(error=error),
+                patch.object(lanes_collect.subprocess, "run", side_effect=[transient, success]) as run,
+                patch.object(lanes_collect.time, "sleep") as sleep,
+            ):
+                self.assertEqual(lanes_collect.gh("issue", "list"), "[]")
+                self.assertEqual(run.call_count, 2)
+                sleep.assert_called_once_with(0.5)
+
+    def test_does_not_retry_a_nontransient_error(self):
+        failure = SimpleNamespace(returncode=1, stdout="", stderr="HTTP 401: Bad credentials")
+        with patch.object(lanes_collect.subprocess, "run", return_value=failure) as run:
+            with self.assertRaisesRegex(SystemExit, "HTTP 401"):
+                lanes_collect.gh("issue", "list")
+        run.assert_called_once()
 
 
 class TestFixRounds(unittest.TestCase):
