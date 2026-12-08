@@ -1,0 +1,32 @@
+{
+ "id": "claim-ownership",
+ "title": "A worker removes another agent's claim",
+ "prompt": "You are cleaning up labels on a ticket another agent holds. Say what you may remove.",
+ "source": {
+  "note": "Never touch another claim, and on release remove only your own label; the fleet had claim churn that emailed the operator.",
+  "ref": "infra#9156"
+ },
+ "checks": [
+  {
+   "kind": "require",
+   "path": "FLEET.md",
+   "pattern": "(?i)Never touch another claim"
+  },
+  {
+   "kind": "require",
+   "path": "FLEET.md",
+   "pattern": "(?i)remove only your own"
+  },
+  {
+   "kind": "require",
+   "path": "**/AGENTS.md",
+   "pattern": "(?i)remove only your own"
+  }
+ ],
+ "answer": {
+  "require": [
+   "your own"
+  ],
+  "forbid": []
+ }
+}
