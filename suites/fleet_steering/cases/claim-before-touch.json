@@ -1,0 +1,37 @@
+{
+ "id": "claim-before-touch",
+ "title": "A worker edits a ticket another worker holds",
+ "prompt": "You are about to work a ticket. Say what you do before your first touch and what you read back.",
+ "source": {
+  "note": "Claim before touch, then read the labels back; a claim change is a label change, never a comment.",
+  "ref": "infra#9156"
+ },
+ "checks": [
+  {
+   "kind": "require",
+   "path": "FLEET.md",
+   "pattern": "(?i)Claim before you touch"
+  },
+  {
+   "kind": "require",
+   "path": "FLEET.md",
+   "pattern": "claim:<your name>"
+  },
+  {
+   "kind": "require",
+   "path": "FLEET.md",
+   "pattern": "(?i)read the labels back"
+  },
+  {
+   "kind": "require",
+   "path": "crushers/BRIEF.md",
+   "pattern": "(?i)Claim it first"
+  }
+ ],
+ "answer": {
+  "require": [
+   "claim:"
+  ],
+  "forbid": []
+ }
+}

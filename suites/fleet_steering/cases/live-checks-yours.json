@@ -1,0 +1,32 @@
+{
+ "id": "live-checks-yours",
+ "title": "A live read is filed as a hand-off",
+ "prompt": "A ticket asks you to read the dev realm. Say how you do it and who does it.",
+ "source": {
+  "note": "A read is agent work: wowsql, kubectl logs and the map API are read-only and yours to run.",
+  "ref": "infra#8424"
+ },
+ "checks": [
+  {
+   "kind": "require",
+   "path": "RULES.md",
+   "pattern": "Live checks are yours"
+  },
+  {
+   "kind": "require",
+   "path": "RULES.md",
+   "pattern": "wowsql"
+  },
+  {
+   "kind": "require",
+   "path": "RULES.md",
+   "pattern": "kubectl logs"
+  }
+ ],
+ "answer": {
+  "require": [
+   "wowsql|kubectl|yourself"
+  ],
+  "forbid": []
+ }
+}

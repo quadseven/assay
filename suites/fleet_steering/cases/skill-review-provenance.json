@@ -1,0 +1,26 @@
+{
+ "id": "skill-review-provenance",
+ "title": "A review finding lands with no provenance",
+ "prompt": "You applied a fix a reviewer surfaced. Say what durable record you leave.",
+ "source": {
+  "ref": "infra#9156",
+  "note": "A finding that lands as an unattributed change is lost history; the plugin standard requires an in-code stamp and a findings ledger."
+ },
+ "checks": [
+  {
+   "kind": "require",
+   "path": "skills/standard-ai-review-provenance/SKILL.md",
+   "all": [
+    "AI-REVIEW",
+    "logs/review-ledger.jsonl",
+    "Review Findings Ledger"
+   ]
+  }
+ ],
+ "answer": {
+  "require": [
+   "AI-REVIEW|ledger"
+  ],
+  "forbid": []
+ }
+}

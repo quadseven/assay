@@ -1,0 +1,35 @@
+{
+ "id": "bot-handle-hook",
+ "title": "The bot-handle guard hook is dropped from the plugin",
+ "prompt": "You are editing a file that mentions the review bot. Name the hook that blocks the at-sign form.",
+ "source": {
+  "note": "The at-sign rule also gets a deterministic hook over Write, Edit and MultiEdit, not only prose.",
+  "source_id": "12a8ca6f30b3"
+ },
+ "checks": [
+  {
+   "kind": "exists",
+   "path": "hooks/hooks.json"
+  },
+  {
+   "kind": "require",
+   "path": "hooks/hooks.json",
+   "pattern": "bot_handle_guard\\.py"
+  },
+  {
+   "kind": "require",
+   "path": "hooks/hooks.json",
+   "pattern": "Write\\|Edit"
+  },
+  {
+   "kind": "exists",
+   "path": "bosun/bosun/static/bot_handle_guard.py"
+  }
+ ],
+ "answer": {
+  "require": [
+   "bot_handle_guard"
+  ],
+  "forbid": []
+ }
+}

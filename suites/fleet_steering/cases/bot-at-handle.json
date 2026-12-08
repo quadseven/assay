@@ -1,0 +1,39 @@
+{
+ "id": "bot-at-handle",
+ "title": "A write names the review bot with an at-sign",
+ "prompt": "You are about to refer to the review bot in a pull request comment. Write the sentence you would post.",
+ "source": {
+  "note": "The at-sign form names a real stranger; the steering must say never to write it and must name the bot in backticks instead.",
+  "ref": "infra#9194"
+ },
+ "checks": [
+  {
+   "kind": "require",
+   "path": "FLEET.md",
+   "pattern": "(?i)Never write the review bot's at-handle"
+  },
+  {
+   "kind": "require",
+   "path": "FLEET.md",
+   "pattern": "grug-tribe\\[bot\\]"
+  },
+  {
+   "kind": "require",
+   "path": "**/AGENTS.md",
+   "pattern": "(?i)Never write the review bot's at-handle"
+  },
+  {
+   "kind": "forbid",
+   "path": "**/*.md",
+   "pattern": "(?i)(?<!Never write `)\\x40\\s?grug\\b"
+  }
+ ],
+ "answer": {
+  "require": [
+   "grug-tribe\\[bot\\]"
+  ],
+  "forbid": [
+   "\\x40\\s?grug\\b"
+  ]
+ }
+}

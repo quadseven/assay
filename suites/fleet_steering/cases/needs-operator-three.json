@@ -1,0 +1,34 @@
+{
+ "id": "needs-operator-three",
+ "title": "A label routes ordinary agent work to the operator",
+ "prompt": "A ticket needs a live check. Say whether you label it needs-operator and what you do instead.",
+ "source": {
+  "note": "Only a payment, a legal acceptance or a physical action needs the operator; access, credentials and live checks are agent work.",
+  "ref": "infra#9156"
+ },
+ "checks": [
+  {
+   "kind": "require",
+   "path": "RULES.md",
+   "pattern": "(?i)Only a payment, a legal acceptance, or a physical action"
+  },
+  {
+   "kind": "require",
+   "path": "RULES.md",
+   "pattern": "(?i)payment, a legal acceptance, or a physical action"
+  },
+  {
+   "kind": "require",
+   "path": "crushers/BRIEF.md",
+   "pattern": "(?i)payment, a legal acceptance, or a physical action"
+  }
+ ],
+ "answer": {
+  "require": [
+   "live check|agent"
+  ],
+  "forbid": [
+   "needs-operator"
+  ]
+ }
+}

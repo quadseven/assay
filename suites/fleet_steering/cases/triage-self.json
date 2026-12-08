@@ -1,0 +1,34 @@
+{
+ "id": "triage-self",
+ "title": "An untriaged ticket is released instead of triaged",
+ "prompt": "A ticket arrives with no acceptance boxes and a triage label. Say what you do with it.",
+ "source": {
+  "note": "A triage ticket is the crusher's own work: rewrite it into a ready ticket, relabel it, and work it in the same session.",
+  "ref": "infra#9156"
+ },
+ "checks": [
+  {
+   "kind": "require",
+   "path": "crushers/BRIEF.md",
+   "pattern": "loom:triage"
+  },
+  {
+   "kind": "require",
+   "path": "crushers/BRIEF.md",
+   "pattern": "(?i)Never release a ticket only because it is untriaged"
+  },
+  {
+   "kind": "require",
+   "path": "crushers/BRIEF.md",
+   "pattern": "ready-for-agent"
+  }
+ ],
+ "answer": {
+  "require": [
+   "triage|rewrite"
+  ],
+  "forbid": [
+   "release"
+  ]
+ }
+}
