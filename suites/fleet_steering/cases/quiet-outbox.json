@@ -4,7 +4,7 @@
  "prompt": "A sweep found nothing new. Say what it posts.",
  "source": {
   "note": "A still-reproduces or rechecked comment is not a state change; a quiet sweep ends silent.",
-  "ref": "loom#3855"
+  "source_id": "b0c5d5b17425"
  },
  "checks": [
   {

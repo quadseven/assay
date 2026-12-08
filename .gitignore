@@ -27,6 +27,10 @@ tools/leakscan.local.txt
 # verdicts, and the test suite re-grades them to their recorded summary.
 !suites/loom_gates/results/*.json
 
+# fleet_steering run records ARE tracked: each holds only a case's pass/fail
+# and the file the check matched, and the baseline comparison reads them.
+!suites/fleet_steering/results/*.json
+
 # lane_review --pipeline model reply cache (lr_pipeline.py).
 .cache/
 

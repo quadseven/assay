@@ -185,6 +185,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--baseline", type=Path, default=DEFAULT_BASELINE, help="baseline file for the drop gate")
     ap.add_argument("--no-baseline", action="store_true", help="grade without the baseline drop gate")
     ap.add_argument("--update-baseline", action="store_true", help="rewrite the baseline from this run")
+    ap.add_argument(
+        "--allow-unfrozen", action="store_true", help="grade a corpus that does not match corpus.sha256"
+    )
+    ap.add_argument("--update-corpus", action="store_true", help="record the current corpus fingerprint")
     ap.add_argument("--check", action="store_true", help="exit 1 on any failed case or baseline regression")
     ap.add_argument("--min-cases", type=int, default=20, help="fail when the corpus is smaller than this")
     ap.add_argument("--fingerprint", action="store_true", help="print the corpus fingerprint and exit")
@@ -214,6 +218,19 @@ def main(argv: list[str] | None = None) -> int:
     if args.fingerprint:
         print(fs_corpus.fingerprint(args.cases))
         return 0
+    sidecar = args.cases.parent / "corpus.sha256"
+    current = fs_corpus.fingerprint(args.cases)
+    if args.update_corpus:
+        sidecar.write_text(current + "\n", encoding="utf-8")
+    elif not args.allow_unfrozen:
+        recorded = sidecar.read_text(encoding="utf-8").split()[0] if sidecar.exists() else ""
+        if recorded and recorded != current:
+            print(
+                "corpus.sha256 does not match the cases; update it in the same change as the case "
+                "(`--update-corpus`) or pass --allow-unfrozen",
+                file=sys.stderr,
+            )
+            return 2
     cases = fs_corpus.load(args.cases)
     if args.only:
         known = {case["id"] for case in cases}
@@ -230,6 +247,9 @@ def main(argv: list[str] | None = None) -> int:
         print(f"corpus has {len(cases)} cases, fewer than --min-cases {args.min_cases}", file=sys.stderr)
         return 2
     if not args.root:
+        if args.update_corpus:
+            print(f"recorded corpus fingerprint {current}")
+            return 0
         print("at least one --root is required to grade the steering tree", file=sys.stderr)
         return 2
     index = collect_roots(args.root)

@@ -45,6 +45,11 @@ def test_corpus_has_twenty_or_more_cases_each_with_a_source():
         assert case["checks"], case["id"]
 
 
+def test_corpus_sidecar_matches_the_cases():
+    recorded = (SUITE / "corpus.sha256").read_text(encoding="utf-8").split()[0]
+    assert recorded == fs_corpus.fingerprint(CASES)
+
+
 def test_every_case_id_matches_its_file_name():
     for path in CASES.glob("*.json"):
         case = json.loads(path.read_text(encoding="utf-8"))

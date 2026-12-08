@@ -103,8 +103,8 @@ the engine inputs.
 ## Results
 
 `results/2026-12-08-fleet.json` and `.md` are the first run against the current
-fleet steering tree and the plugin's hooks: 27 of 27 cases pass. The corpus has
-27 cases, each with a source.
+fleet steering tree and the plugin's hooks: 30 of 30 cases pass. The corpus has
+30 cases, each with a source, and `corpus.sha256` freezes it.
 
 ## What these numbers are not
 
