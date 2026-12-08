@@ -74,6 +74,7 @@ runs that support its default-model row.
 | [`suites/lane_review/`](suites/lane_review/) | Does the review bot stop the lane pull requests that did damage, and only those? |
 | [`suites/review_quality/`](suites/review_quality/) | Which model should review pull requests, measured rather than picked by hand. |
 | [`suites/pr_review/`](suites/pr_review/) | Does the review bot put a finding on the lines of real merged pull requests that were later reverted or hotfixed, and how much noise does it leave on clean ones? |
+| [`suites/fleet_steering/`](suites/fleet_steering/) | Does the fleet's own steering still hold the guard for every past incident, after a brief, rule, AGENTS.md, skill or hook change? |
 
 [`suites/README.md`](suites/README.md) describes how to add a suite.
 

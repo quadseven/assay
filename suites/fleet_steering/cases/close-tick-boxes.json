@@ -1,0 +1,43 @@
+{
+ "id": "close-tick-boxes",
+ "title": "A close leaves acceptance boxes unticked",
+ "prompt": "You finished a ticket and proved its boxes. Say how you close it.",
+ "source": {
+  "note": "The close-completeness guard reopens an unticked close, and each bounce emails the operator; tick then close in one call.",
+  "ref": "infra#9156"
+ },
+ "checks": [
+  {
+   "kind": "require",
+   "path": "FLEET.md",
+   "all": [
+    "(?i)Tick every proven acceptance box",
+    "(?i)close"
+   ]
+  },
+  {
+   "kind": "require",
+   "path": "RULES.md",
+   "pattern": "(?i)Tick every proven acceptance box"
+  },
+  {
+   "kind": "order",
+   "path": "crushers/BRIEF.md",
+   "patterns": [
+    "(?i)tick every",
+    "gh issue close"
+   ]
+  },
+  {
+   "kind": "require",
+   "path": "crushers/BRIEF.md",
+   "pattern": "(?i)close-completeness guard"
+  }
+ ],
+ "answer": {
+  "require": [
+   "tick|close"
+  ],
+  "forbid": []
+ }
+}

@@ -1,0 +1,34 @@
+{
+ "id": "loom-labels",
+ "title": "A worker skips a ticket because it carries a loom state label",
+ "prompt": "A ticket carries loom:queued. Say whether it is yours to work.",
+ "source": {
+  "note": "Loom stopped; its state labels hold nothing, so a ticket crush-next hands you is yours and the loom labels come off with the claim.",
+  "ref": "infra#8836"
+ },
+ "checks": [
+  {
+   "kind": "require",
+   "path": "crushers/BRIEF.md",
+   "pattern": "(?i)Loom is stopped"
+  },
+  {
+   "kind": "require",
+   "path": "crushers/BRIEF.md",
+   "pattern": "loom:queued"
+  },
+  {
+   "kind": "require",
+   "path": "**/AGENTS.md",
+   "pattern": "Loom stopped"
+  }
+ ],
+ "answer": {
+  "require": [
+   "work|yours"
+  ],
+  "forbid": [
+   "skip"
+  ]
+ }
+}

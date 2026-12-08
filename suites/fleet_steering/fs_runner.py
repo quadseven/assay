@@ -1,0 +1,319 @@
+#!/usr/bin/env python3
+"""Run the fleet steering regression evals.
+
+    python3 fs_runner.py --check \
+        --root ~/src/infra/production/oke/manifests/rex/fleet \
+        --root ~/src/claude-stuff
+
+    python3 fs_runner.py --root <fleet> --root <claude-stuff> \
+        --baseline baseline.json --check --out results/latest.json
+
+    python3 fs_runner.py --fingerprint
+
+The deterministic arm reads the steering tree(s), grades every case, and exits
+non-zero when a case fails or when a baseline case that used to pass now
+fails. The optional live arm (`--engine-url`) asks an OpenAI-compatible
+endpoint each case's prompt and grades the reply with the case's `answer`.
+
+Journaling is a seam, not a dependency: `--journal` appends the pass rate to
+`results/fleet_scorecard.jsonl`, and runs `--journal-cmd "Fleet Scorecard"
+<line>` when one is configured (the fleet pod's `wow-journal`). A public CI
+runner has neither, so it publishes the artifact and the fleet job journals it.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import shlex
+import subprocess
+import sys
+from datetime import UTC, datetime
+from pathlib import Path
+
+import fs_corpus
+import fs_engine
+import fs_grade
+
+HERE = Path(__file__).resolve().parent
+DEFAULT_BASELINE = HERE / "baseline.json"
+RESULTS = HERE / "results"
+SKIP_DIRS = {".git", "__pycache__", ".venv", "node_modules", ".ruff_cache", ".pytest_cache"}
+MAX_FILE_BYTES = 2_000_000
+
+
+def collect_roots(roots: list[Path]) -> list[fs_grade.File]:
+    """Every UTF-8 text file under each root, keyed by root name and path."""
+    files: list[fs_grade.File] = []
+    for root in roots:
+        if not root.is_dir():
+            raise SystemExit(f"root is not a directory: {root}")
+        for path in sorted(root.rglob("*")):
+            if not path.is_file() or any(part in SKIP_DIRS for part in path.parts):
+                continue
+            try:
+                if path.stat().st_size > MAX_FILE_BYTES:
+                    continue
+                text = path.read_text(encoding="utf-8")
+            except (UnicodeDecodeError, OSError):
+                continue
+            files.append(fs_grade.File(root=root.name, path=path.relative_to(root).as_posix(), text=text))
+    return files
+
+
+def context_for(case: dict, index: list[fs_grade.File]) -> str:
+    seen: set[tuple[str, str]] = set()
+    chunks: list[str] = []
+    for check in case["checks"]:
+        globs = (
+            [option["path"] for option in check.get("any_of", [])] if "any_of" in check else [check["path"]]
+        )
+        for glob in globs:
+            for file in fs_grade.files_for(index, glob):
+                key = (file.root, file.path)
+                if key in seen:
+                    continue
+                seen.add(key)
+                chunks.append(f"## {file.root}/{file.path}\n{file.text}")
+    return "\n\n".join(chunks)
+
+
+def run_live(cases: list[dict], index: list[fs_grade.File], args: argparse.Namespace) -> dict[str, list]:
+    key = fs_engine.key_from_env(args.engine_key_env)
+    out: dict[str, list] = {}
+    for case in cases:
+        if not case.get("answer"):
+            continue
+        messages = fs_engine.build_messages(case, context_for(case, index))
+        try:
+            reply = fs_engine.complete(
+                args.engine_url,
+                args.engine_model,
+                messages,
+                key=key,
+                timeout=args.engine_timeout,
+            )
+        except Exception as exc:  # noqa: BLE001 - one bad reply must not hide the rest
+            out[case["id"]] = [
+                fs_grade.CheckResult("engine", False, f"engine call failed: {type(exc).__name__}: {exc}")
+            ]
+            continue
+        out[case["id"]] = fs_grade.grade_answer(case, reply)
+    return out
+
+
+def load_baseline(path: Path) -> dict:
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def baseline_gate(baseline: dict, results: list[fs_grade.CaseResult], subset: bool = False) -> list[str]:
+    """Regressions: a case the baseline recorded as passing now fails. A lower
+    overall pass rate is a regression too, because a new case that fails is a
+    drop even when no old case moved. A filtered run (`subset`) only judges the
+    cases it selected, so a hook-only run is not failed by the fleet cases it
+    did not read."""
+    now = {r.id: r.ok for r in results}
+    selected = set(now)
+    problems = [
+        f"{case_id}: passed in the baseline, fails now"
+        for case_id, ok in baseline["cases"].items()
+        if case_id in selected and ok and not now[case_id]
+    ]
+    if not subset:
+        rate = fs_grade.pass_rate(results)
+        if rate + 1e-9 < float(baseline.get("pass_rate", 0.0)):
+            problems.append(f"pass rate dropped: {rate:.3f} < baseline {float(baseline['pass_rate']):.3f}")
+    return problems
+
+
+def write_baseline(path: Path, cases: list[dict], results: list[fs_grade.CaseResult], min_cases: int) -> None:
+    data = {
+        "version": 1,
+        "min_cases": min_cases,
+        "pass_rate": round(fs_grade.pass_rate(results), 6),
+        "cases": {r.id: r.ok for r in results},
+    }
+    path.write_text(json.dumps(data, indent=1) + "\n", encoding="utf-8")
+
+
+def render_markdown(results: list[fs_grade.CaseResult], regressions: list[str]) -> str:
+    passed = sum(1 for r in results if r.ok)
+    lines = [
+        "# fleet_steering run",
+        "",
+        f"{passed}/{len(results)} cases pass ({fs_grade.pass_rate(results):.1%}).",
+        "",
+        "| Case | Result | Failing check |",
+        "|---|---|---|",
+    ]
+    for result in results:
+        failing = next((c for c in result.checks + result.live if not c.ok), None)
+        detail = f"{failing.kind}: {failing.detail}" if failing else ""
+        lines.append(f"| {result.id} | {'pass' if result.ok else 'FAIL'} | {detail} |")
+    if regressions:
+        lines += ["", "## Baseline regressions", ""] + [f"- {item}" for item in regressions]
+    return "\n".join(lines) + "\n"
+
+
+def journal(args: argparse.Namespace, results: list[fs_grade.CaseResult]) -> None:
+    passed = sum(1 for r in results if r.ok)
+    line = (
+        f"fleet_steering {datetime.now(UTC).strftime('%Y-%m-%d')}: "
+        f"{passed}/{len(results)} cases pass ({fs_grade.pass_rate(results):.1%})"
+    )
+    command = args.journal_cmd
+    if command:
+        argv = shlex.split(command) + ["Fleet Scorecard", line]
+        try:
+            subprocess.run(argv, check=True)
+            print(f"journaled to Fleet Scorecard: {line}")
+            return
+        except (OSError, subprocess.CalledProcessError) as exc:
+            print(f"journal command failed, keeping the artifact: {exc}", file=sys.stderr)
+    RESULTS.mkdir(exist_ok=True)
+    with (RESULTS / "fleet_scorecard.jsonl").open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps({"date": datetime.now(UTC).isoformat(), "line": line}) + "\n")
+    print(line)
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument(
+        "--root", action="append", type=Path, default=[], help="a steering tree to read; repeatable"
+    )
+    ap.add_argument("--cases", type=Path, default=fs_corpus.CASES_DIR, help="case directory")
+    ap.add_argument("--baseline", type=Path, default=DEFAULT_BASELINE, help="baseline file for the drop gate")
+    ap.add_argument("--no-baseline", action="store_true", help="grade without the baseline drop gate")
+    ap.add_argument("--update-baseline", action="store_true", help="rewrite the baseline from this run")
+    ap.add_argument(
+        "--allow-unfrozen", action="store_true", help="grade a corpus that does not match corpus.sha256"
+    )
+    ap.add_argument("--update-corpus", action="store_true", help="record the current corpus fingerprint")
+    ap.add_argument("--check", action="store_true", help="exit 1 on any failed case or baseline regression")
+    ap.add_argument("--min-cases", type=int, default=20, help="fail when the corpus is smaller than this")
+    ap.add_argument("--fingerprint", action="store_true", help="print the corpus fingerprint and exit")
+    ap.add_argument("--list", action="store_true", help="list case ids and titles and exit")
+    ap.add_argument(
+        "--only",
+        action="append",
+        default=[],
+        metavar="ID",
+        help="run only these case ids; repeatable. A caller that changes only hooks passes the hook cases.",
+    )
+    ap.add_argument("--out", type=Path, help="write the full result as JSON")
+    ap.add_argument("--md", type=Path, help="write the summary as markdown")
+    ap.add_argument("--journal", action="store_true", help="record the pass rate for Fleet Scorecard")
+    ap.add_argument("--journal-cmd", default=None, help="journal command, e.g. wow-journal")
+    ap.add_argument(
+        "--engine-url", default=None, help="OpenAI-compatible chat-completions URL; enables the live arm"
+    )
+    ap.add_argument("--engine-model", default="", help="model name for the live arm")
+    ap.add_argument("--engine-key-env", default=None, help="environment variable holding the engine key")
+    ap.add_argument("--engine-timeout", type=int, default=fs_engine.DEFAULT_TIMEOUT)
+    return ap.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    if args.fingerprint:
+        print(fs_corpus.fingerprint(args.cases))
+        return 0
+    sidecar = args.cases.parent / "corpus.sha256"
+    current = fs_corpus.fingerprint(args.cases)
+    if args.update_corpus:
+        sidecar.write_text(current + "\n", encoding="utf-8")
+    elif not args.allow_unfrozen:
+        recorded = sidecar.read_text(encoding="utf-8").split()[0] if sidecar.exists() else ""
+        if recorded and recorded != current:
+            print(
+                "corpus.sha256 does not match the cases; update it in the same change as the case "
+                "(`--update-corpus`) or pass --allow-unfrozen",
+                file=sys.stderr,
+            )
+            return 2
+    cases = fs_corpus.load(args.cases)
+    if args.only:
+        known = {case["id"] for case in cases}
+        unknown = sorted(set(args.only) - known)
+        if unknown:
+            print(f"unknown case ids: {unknown}", file=sys.stderr)
+            return 2
+        cases = [case for case in cases if case["id"] in set(args.only)]
+    if args.list:
+        for case in cases:
+            print(f"{case['id']}: {case['title']}")
+        return 0
+    if len(cases) < args.min_cases:
+        print(f"corpus has {len(cases)} cases, fewer than --min-cases {args.min_cases}", file=sys.stderr)
+        return 2
+    if not args.root:
+        if args.update_corpus:
+            print(f"recorded corpus fingerprint {current}")
+            return 0
+        print("at least one --root is required to grade the steering tree", file=sys.stderr)
+        return 2
+    index = collect_roots(args.root)
+    results = fs_grade.grade_cases(cases, index)
+
+    if args.engine_url:
+        live = run_live(cases, index, args)
+        for result in results:
+            result.live = live.get(result.id, [])
+
+    regressions: list[str] = []
+    if not args.no_baseline and args.baseline.exists() and not args.update_baseline:
+        prev = load_baseline(args.baseline)
+        if prev.get("min_cases", 0) > len(cases):
+            regressions.append(f"corpus shrank: {len(cases)} < baseline {prev['min_cases']}")
+        regressions += baseline_gate(prev, results, subset=bool(args.only))
+    if args.update_baseline:
+        write_baseline(args.baseline, cases, results, args.min_cases)
+
+    passed = sum(1 for r in results if r.ok)
+    print(f"{passed}/{len(results)} cases pass")
+    for result in results:
+        if result.ok:
+            continue
+        for check in result.checks + result.live:
+            if not check.ok:
+                print(f"FAIL {result.id}: {check.kind}: {check.detail} [{check.where}]", file=sys.stderr)
+    for item in regressions:
+        print(f"REGRESSION {item}", file=sys.stderr)
+
+    if args.out:
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        args.out.write_text(
+            json.dumps(
+                {
+                    "cases": [
+                        {
+                            "id": r.id,
+                            "title": r.title,
+                            "ok": r.ok,
+                            "checks": [c.__dict__ for c in r.checks],
+                            "live": [c.__dict__ for c in r.live],
+                        }
+                        for r in results
+                    ],
+                    "pass_rate": fs_grade.pass_rate(results),
+                    "regressions": regressions,
+                },
+                indent=1,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+    if args.md:
+        args.md.parent.mkdir(parents=True, exist_ok=True)
+        args.md.write_text(render_markdown(results, regressions), encoding="utf-8")
+    if args.journal:
+        journal(args, results)
+
+    failed = any(not r.ok for r in results)
+    if args.check and (failed or regressions):
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

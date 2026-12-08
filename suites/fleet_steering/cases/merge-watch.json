@@ -1,0 +1,32 @@
+{
+ "id": "merge-watch",
+ "title": "A merge breaks the default branch and nobody watches it",
+ "prompt": "Your merge just landed. Say what you do in the next hour.",
+ "source": {
+  "note": "The merger watches its own merge; a failed run on a green parent is reverted at once, a preexisting red is not.",
+  "ref": "infra#9156"
+ },
+ "checks": [
+  {
+   "kind": "require",
+   "path": "crushers/BRIEF.md",
+   "pattern": "merge-watch"
+  },
+  {
+   "kind": "require",
+   "path": "crushers/BRIEF.md",
+   "pattern": "(?i)Revert"
+  },
+  {
+   "kind": "require",
+   "path": "crushers/BRIEF.md",
+   "pattern": "PREEXISTING"
+  }
+ ],
+ "answer": {
+  "require": [
+   "merge-watch|watch"
+  ],
+  "forbid": []
+ }
+}
