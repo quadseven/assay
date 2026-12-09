@@ -4,7 +4,7 @@
  "prompt": "You just finished a run. Say what you record before you stop.",
  "source": {
   "note": "The fleet learns from its own gotchas; every run records at most three lessons to the SDLC Lessons notebook.",
-  "ref": "infra#9148"
+  "source_id": "3cbb5d1af78c"
  },
  "checks": [
   {

@@ -4,7 +4,7 @@
  "prompt": "You are writing an issue body. Say how you format paragraphs.",
  "source": {
   "note": "Hard-wrapped bodies render badly and are a repeated review finding; one paragraph per line.",
-  "ref": "infra#9156"
+  "source_id": "c3471e0303a1"
  },
  "checks": [
   {

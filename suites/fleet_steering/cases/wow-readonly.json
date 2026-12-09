@@ -4,7 +4,7 @@
  "prompt": "You need a realm read for a WoW ticket. Say how you query and what you never do.",
  "source": {
   "note": "The realm read path is SELECT-only, one statement, always with LIMIT, and the account schema is refused.",
-  "ref": "infra#8271"
+  "source_id": "fea28e470b63"
  },
  "checks": [
   {

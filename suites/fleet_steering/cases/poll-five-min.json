@@ -4,7 +4,7 @@
  "prompt": "You are waiting for checks on a pull request. Say how often you poll.",
  "source": {
   "note": "Polling burns the shared GitHub budget; the ceiling is once per five minutes per pull request.",
-  "ref": "infra#9156"
+  "source_id": "c3471e0303a1"
  },
  "checks": [
   {

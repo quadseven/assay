@@ -4,7 +4,7 @@
  "prompt": "A ticket arrives with no acceptance boxes and a triage label. Say what you do with it.",
  "source": {
   "note": "A triage ticket is the crusher's own work: rewrite it into a ready ticket, relabel it, and work it in the same session.",
-  "ref": "infra#9156"
+  "source_id": "c3471e0303a1"
  },
  "checks": [
   {

@@ -4,7 +4,7 @@
  "prompt": "You are adding a workload to the cluster. List the availability properties it ships with.",
  "source": {
   "note": "High availability is the default: two or more replicas, anti-affinity or a DoNotSchedule spread, a PDB, a leader lease for one writer, and a continuity probe.",
-  "ref": "infra#2483"
+  "source_id": "69e9586ebfa2"
  },
  "checks": [
   {

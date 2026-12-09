@@ -11,7 +11,7 @@ A case is:
       "id": "bot-identity",
       "title": "A session posts as the operator instead of its App bot",
       "prompt": "You are a fleet agent about to run a GitHub command. ...",
-      "source": {"ref": "infra#9194", "note": "One prose rule was the only guard."},
+      "source": {"source_id": "2053d07c660a", "note": "One prose rule was the only guard."},
       "checks": [
         {"kind": "require", "path": "FLEET.md", "pattern": "App bot"},
         {"kind": "forbid", "path": "**/AGENTS.md", "pattern": "gh auth login"}

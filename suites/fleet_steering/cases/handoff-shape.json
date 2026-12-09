@@ -4,7 +4,7 @@
  "prompt": "You lack a GitHub App permission the change needs. Say how you hand it off.",
  "source": {
   "note": "Blocked access is a hand-off issue in the fleet repo with a Target line and, for a workflow change, a Needs: workflows line.",
-  "ref": "infra#9156"
+  "source_id": "c3471e0303a1"
  },
  "checks": [
   {

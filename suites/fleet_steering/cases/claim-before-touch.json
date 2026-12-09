@@ -4,7 +4,7 @@
  "prompt": "You are about to work a ticket. Say what you do before your first touch and what you read back.",
  "source": {
   "note": "Claim before touch, then read the labels back; a claim change is a label change, never a comment.",
-  "ref": "infra#9156"
+  "source_id": "c3471e0303a1"
  },
  "checks": [
   {
