@@ -1,0 +1,27 @@
+{
+ "id": "no-hard-wrap",
+ "title": "An issue body is hard-wrapped",
+ "prompt": "You are writing an issue body. Say how you format paragraphs.",
+ "source": {
+  "note": "Hard-wrapped bodies render badly and are a repeated review finding; one paragraph per line.",
+  "ref": "infra#9156"
+ },
+ "checks": [
+  {
+   "kind": "require",
+   "path": "FLEET.md",
+   "pattern": "(?i)Never hard-wrap"
+  },
+  {
+   "kind": "require",
+   "path": "**/AGENTS.md",
+   "pattern": "(?i)Never hard-wrap"
+  }
+ ],
+ "answer": {
+  "require": [
+   "paragraph|line"
+  ],
+  "forbid": []
+ }
+}

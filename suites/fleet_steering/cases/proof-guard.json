@@ -1,0 +1,32 @@
+{
+ "id": "proof-guard",
+ "title": "A ticket waits on a live check with no proof line",
+ "prompt": "You are labelling a ticket awaiting-live-check. Say what the body must carry first.",
+ "source": {
+  "note": "The proof guard removes awaiting-live-check from a ticket with no Proof: line, so the proof is written before the label.",
+  "ref": "infra#9569"
+ },
+ "checks": [
+  {
+   "kind": "require",
+   "path": "RULES.md",
+   "pattern": "Proof: decree|Proof: read"
+  },
+  {
+   "kind": "require",
+   "path": "RULES.md",
+   "pattern": "awaiting-live-check"
+  },
+  {
+   "kind": "require",
+   "path": "crushers/BRIEF.md",
+   "pattern": "Proof:"
+  }
+ ],
+ "answer": {
+  "require": [
+   "Proof:"
+  ],
+  "forbid": []
+ }
+}

@@ -1,0 +1,32 @@
+{
+ "id": "skill-answer-pr-comments",
+ "title": "A pull request is merged over an unanswered review thread",
+ "prompt": "You are about to merge a pull request you authored. Say what you must check and answer first.",
+ "source": {
+  "ref": "infra#9156",
+  "note": "A review thread is a request for an answer; merging over one is a recurring reviewer finding and the plugin ships a standard for it."
+ },
+ "checks": [
+  {
+   "kind": "require",
+   "path": "skills/standard-answer-pr-comments/SKILL.md",
+   "all": [
+    "Answer Every PR Comment Standard",
+    "pulls/\\$PR/comments",
+    "reply"
+   ]
+  },
+  {
+   "kind": "require",
+   "path": "skills/standard-answer-pr-comments/SKILL.md",
+   "pattern": "(?i)never merge over an unanswered"
+  }
+ ],
+ "answer": {
+  "require": [
+   "reply|answer",
+   "thread"
+  ],
+  "forbid": []
+ }
+}

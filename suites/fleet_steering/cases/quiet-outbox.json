@@ -1,0 +1,34 @@
+{
+ "id": "quiet-outbox",
+ "title": "A sweep posts a no-change confirmation",
+ "prompt": "A sweep found nothing new. Say what it posts.",
+ "source": {
+  "note": "A still-reproduces or rechecked comment is not a state change; a quiet sweep ends silent.",
+  "source_id": "b0c5d5b17425"
+ },
+ "checks": [
+  {
+   "kind": "require",
+   "path": "RULES.md",
+   "pattern": "(?i)Quiet sweeps"
+  },
+  {
+   "kind": "require",
+   "path": "RULES.md",
+   "pattern": "(?i)no issue, no comment, no board line"
+  },
+  {
+   "kind": "require",
+   "path": "FLEET.md",
+   "pattern": "(?i)Mail is for state changes"
+  }
+ ],
+ "answer": {
+  "require": [
+   "nothing|silent|no comment"
+  ],
+  "forbid": [
+   "still repro|rechecked"
+  ]
+ }
+}

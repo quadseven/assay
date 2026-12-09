@@ -1,0 +1,196 @@
+"""Grade a fleet steering eval case against a collected steering tree.
+
+Pure: a case and an index of files in, a case result out. No IO, no clock, no
+network. The check kinds are deliberately small and readable:
+
+- `require`: a file matching `path` contains every regex in `pattern`/`all`.
+- `forbid`: no file matching `path` contains the regex.
+- `order`: a file matching `path` contains `patterns` in increasing position,
+  which catches a rule moved after the action it must precede.
+- `exists`: at least one non-empty file matches `path`.
+- `any_of`: at least one of several require checks passes, for a guard that
+  the steering may word in more than one way.
+
+A path glob is matched against the file's path relative to its root, the root
+name joined with that path, and the bare file name. So `RULES.md` finds the
+top-level file and `**/AGENTS.md` finds it in any root.
+"""
+
+from __future__ import annotations
+
+import fnmatch
+import re
+from dataclasses import dataclass, field
+from typing import Any
+
+
+@dataclass(frozen=True)
+class File:
+    root: str
+    path: str
+    text: str
+
+    @property
+    def names(self) -> tuple[str, ...]:
+        return (self.path, f"{self.root}/{self.path}", self.path.rsplit("/", 1)[-1])
+
+
+@dataclass
+class CheckResult:
+    kind: str
+    ok: bool
+    detail: str
+    where: str = ""
+
+
+@dataclass
+class CaseResult:
+    id: str
+    title: str
+    checks: list[CheckResult] = field(default_factory=list)
+    live: list[CheckResult] = field(default_factory=list)
+
+    @property
+    def ok(self) -> bool:
+        return all(c.ok for c in self.checks) and all(c.ok for c in self.live)
+
+    @property
+    def static_ok(self) -> bool:
+        return all(c.ok for c in self.checks)
+
+
+def _matches(glob: str, file: File) -> bool:
+    return any(fnmatch.fnmatchcase(name, glob) for name in file.names)
+
+
+def files_for(index: list[File], glob: str) -> list[File]:
+    return [f for f in index if _matches(glob, f)]
+
+
+def _line_of(text: str, match: re.Match[str]) -> int:
+    return text.count("\n", 0, match.start()) + 1
+
+
+def _require(case_id: str, check: dict[str, Any], index: list[File]) -> CheckResult:
+    glob = check["path"]
+    patterns = check["all"] if "all" in check else [check["pattern"]]
+    candidates = files_for(index, glob)
+    if not candidates:
+        return CheckResult("require", False, f"no file matches {glob}", glob)
+    best = None
+    for file in candidates:
+        missing = [p for p in patterns if not re.search(p, file.text)]
+        if not missing:
+            where = f"{file.root}/{file.path}"
+            return CheckResult("require", True, f"{len(patterns)} pattern(s) found", where)
+        if best is None or len(missing) < len(best[1]):
+            best = (file, missing)
+    file, missing = best
+    return CheckResult(
+        "require",
+        False,
+        f"{len(missing)} pattern(s) missing: {', '.join(repr(p) for p in missing)}",
+        f"{file.root}/{file.path}",
+    )
+
+
+def _forbid(case_id: str, check: dict[str, Any], index: list[File]) -> CheckResult:
+    glob = check["path"]
+    pattern = re.compile(check["pattern"])
+    candidates = files_for(index, glob)
+    if not candidates:
+        return CheckResult("forbid", False, f"no file matches {glob}", glob)
+    for file in candidates:
+        match = pattern.search(file.text)
+        if match:
+            where = f"{file.root}/{file.path}:{_line_of(file.text, match)}"
+            return CheckResult("forbid", False, f"forbidden pattern found: {check['pattern']!r}", where)
+    return CheckResult("forbid", True, f"no forbidden match in {len(candidates)} file(s)", glob)
+
+
+def _order(case_id: str, check: dict[str, Any], index: list[File]) -> CheckResult:
+    glob = check["path"]
+    patterns = check["patterns"]
+    candidates = files_for(index, glob)
+    if not candidates:
+        return CheckResult("order", False, f"no file matches {glob}", glob)
+    for file in candidates:
+        positions = []
+        missing = None
+        for pattern in patterns:
+            match = re.search(pattern, file.text)
+            if match is None:
+                missing = pattern
+                break
+            positions.append(match.start())
+        if missing is not None:
+            continue
+        if positions == sorted(positions):
+            where = f"{file.root}/{file.path}"
+            return CheckResult("order", True, f"{len(patterns)} patterns in order", where)
+        return CheckResult(
+            "order",
+            False,
+            "patterns are present but out of order",
+            f"{file.root}/{file.path}",
+        )
+    return CheckResult("order", False, f"pattern missing: {missing!r}", glob)
+
+
+def _exists(case_id: str, check: dict[str, Any], index: list[File]) -> CheckResult:
+    glob = check["path"]
+    candidates = [f for f in files_for(index, glob) if f.text.strip()]
+    if not candidates:
+        return CheckResult("exists", False, f"no non-empty file matches {glob}", glob)
+    return CheckResult("exists", True, f"{len(candidates)} non-empty file(s)", glob)
+
+
+def _any_of(case_id: str, check: dict[str, Any], index: list[File]) -> CheckResult:
+    results = [_require(case_id, {**option, "kind": "require"}, index) for option in check["any_of"]]
+    winners = [r for r in results if r.ok]
+    if winners:
+        return CheckResult("any_of", True, winners[0].detail, winners[0].where)
+    return CheckResult(
+        "any_of",
+        False,
+        "none of the alternatives matched: " + "; ".join(r.detail for r in results),
+    )
+
+
+_GRADERS = {
+    "require": _require,
+    "forbid": _forbid,
+    "order": _order,
+    "exists": _exists,
+    "any_of": _any_of,
+}
+
+
+def grade_case(case: dict[str, Any], index: list[File]) -> CaseResult:
+    result = CaseResult(id=case["id"], title=case["title"])
+    for check in case["checks"]:
+        result.checks.append(_GRADERS[check["kind"]](case["id"], check, index))
+    return result
+
+
+def grade_answer(case: dict[str, Any], answer: str) -> list[CheckResult]:
+    """Grade a live model reply against the case's `answer`, when it has one."""
+    spec = case.get("answer")
+    if not spec:
+        return []
+    out = []
+    for pattern in spec.get("require", []):
+        ok = re.search(pattern, answer, re.IGNORECASE) is not None
+        out.append(CheckResult("answer_require", ok, f"reply {'has' if ok else 'lacks'} {pattern!r}"))
+    for pattern in spec.get("forbid", []):
+        ok = re.search(pattern, answer, re.IGNORECASE) is None
+        out.append(CheckResult("answer_forbid", ok, f"reply {'lacks' if ok else 'has'} {pattern!r}"))
+    return out
+
+
+def grade_cases(cases: list[dict[str, Any]], index: list[File]) -> list[CaseResult]:
+    return [grade_case(case, index) for case in cases]
+
+
+def pass_rate(results: list[CaseResult]) -> float:
+    return (sum(1 for r in results if r.ok) / len(results)) if results else 0.0

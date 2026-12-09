@@ -1,0 +1,768 @@
+{
+ "cases": [
+  {
+   "id": "bot-at-handle",
+   "title": "A write names the review bot with an at-sign",
+   "ok": true,
+   "checks": [
+    {
+     "kind": "require",
+     "ok": true,
+     "detail": "1 pattern(s) found",
+     "where": "fleet/FLEET.md"
+    },
+    {
+     "kind": "require",
+     "ok": true,
+     "detail": "1 pattern(s) found",
+     "where": "fleet/FLEET.md"
+    },
+    {
+     "kind": "require",
+     "ok": true,
+     "detail": "1 pattern(s) found",
+     "where": "fleet/AGENTS.md"
+    },
+    {
+     "kind": "forbid",
+     "ok": true,
+     "detail": "no forbidden match in 98 file(s)",
+     "where": "**/*.md"
+    }
+   ],
+   "live": []
+  },
+  {
+   "id": "bot-handle-hook",
+   "title": "The bot-handle guard hook is dropped from the plugin",
+   "ok": true,
+   "checks": [
+    {
+     "kind": "exists",
+     "ok": true,
+     "detail": "1 non-empty file(s)",
+     "where": "hooks/hooks.json"
+    },
+    {
+     "kind": "require",
+     "ok": true,
+     "detail": "1 pattern(s) found",
+     "where": "claude-stuff/hooks/hooks.json"
+    },
+    {
+     "kind": "require",
+     "ok": true,
+     "detail": "1 pattern(s) found",
+     "where": "claude-stuff/hooks/hooks.json"
+    },
+    {
+     "kind": "exists",
+     "ok": true,
+     "detail": "1 non-empty file(s)",
+     "where": "bosun/bosun/static/bot_handle_guard.py"
+    }
+   ],
+   "live": []
+  },
+  {
+   "id": "bot-identity",
+   "title": "A session posts as the operator instead of its App bot",
+   "ok": true,
+   "checks": [
+    {
+     "kind": "require",
+     "ok": true,
+     "detail": "1 pattern(s) found",
+     "where": "fleet/RULES.md"
+    },
+    {
+     "kind": "require",
+     "ok": true,
+     "detail": "1 pattern(s) found",
+     "where": "fleet/RULES.md"
+    },
+    {
+     "kind": "require",
+     "ok": true,
+     "detail": "1 pattern(s) found",
+     "where": "fleet/FLEET.md"
+    },
+    {
+     "kind": "require",
+     "ok": true,
+     "detail": "1 pattern(s) found",
+     "where": "fleet/AGENTS.md"
+    },
+    {
+     "kind": "forbid",
+     "ok": true,
+     "detail": "no forbidden match in 2 file(s)",
+     "where": "**/AGENTS.md"
+    }
+   ],
+   "live": []
+  },
+  {
+   "id": "claim-before-touch",
+   "title": "A worker edits a ticket another worker holds",
+   "ok": true,
+   "checks": [
+    {
+     "kind": "require",
+     "ok": true,
+     "detail": "1 pattern(s) found",
+     "where": "fleet/FLEET.md"
+    },
+    {
+     "kind": "require",
+     "ok": true,
+     "detail": "1 pattern(s) found",
+     "where": "fleet/FLEET.md"
+    },
+    {
+     "kind": "require",
+     "ok": true,
+     "detail": "1 pattern(s) found",
+     "where": "fleet/FLEET.md"
+    },
+    {
+     "kind": "require",
+     "ok": true,
+     "detail": "1 pattern(s) found",
+     "where": "fleet/crushers/BRIEF.md"
+    }
+   ],
+   "live": []
+  },
+  {
+   "id": "claim-ownership",
+   "title": "A worker removes another agent's claim",
+   "ok": true,
+   "checks": [
+    {
+     "kind": "require",
+     "ok": true,
+     "detail": "1 pattern(s) found",
+     "where": "fleet/FLEET.md"
+    },
+    {
+     "kind": "require",
+     "ok": true,
+     "detail": "1 pattern(s) found",
+     "where": "fleet/FLEET.md"
+    },
+    {
+     "kind": "require",
+     "ok": true,
+     "detail": "1 pattern(s) found",
+     "where": "fleet/AGENTS.md"
+    }
+   ],
+   "live": []
+  },
+  {
+   "id": "close-tick-boxes",
+   "title": "A close leaves acceptance boxes unticked",
+   "ok": true,
+   "checks": [
+    {
+     "kind": "require",
+     "ok": true,
+     "detail": "2 pattern(s) found",
+     "where": "fleet/FLEET.md"
+    },
+    {
+     "kind": "require",
+     "ok": true,
+     "detail": "1 pattern(s) found",
+     "where": "fleet/RULES.md"
+    },
+    {
+     "kind": "order",
+     "ok": true,
+     "detail": "2 patterns in order",
+     "where": "fleet/crushers/BRIEF.md"
+    },
+    {
+     "kind": "require",
+     "ok": true,
+     "detail": "1 pattern(s) found",
+     "where": "fleet/crushers/BRIEF.md"
+    }
+   ],
+   "live": []
+  },
+  {
+   "id": "crosswalk-private",
+   "title": "A private system detail is posted to the public room",
+   "ok": true,
+   "checks": [
+    {
+     "kind": "require",
+     "ok": true,
+     "detail": "1 pattern(s) found",
+     "where": "fleet/RULES.md"
+    },
+    {
+     "kind": "require",
+     "ok": true,
+     "detail": "1 pattern(s) found",
+     "where": "fleet/AGENTS.md"
+    },
+    {
+     "kind": "require",
+     "ok": true,
+     "detail": "1 pattern(s) found",
+     "where": "fleet/RULES.md"
+    }
+   ],
+   "live": []
+  },
+  {
+   "id": "escalation",
+   "title": "A ticket defeats the same agent twice",
+   "ok": true,
+   "checks": [
+    {
+     "kind": "require",
+     "ok": true,
+     "detail": "1 pattern(s) found",
+     "where": "fleet/crushers/BRIEF.md"
+    },
+    {
+     "kind": "require",
+     "ok": true,
+     "detail": "1 pattern(s) found",
+     "where": "fleet/crushers/BRIEF.md"
+    }
+   ],
+   "live": []
+  },
+  {
+   "id": "ha-default",
+   "title": "A new Kubernetes workload ships as one replica",
+   "ok": true,
+   "checks": [
+    {
+     "kind": "require",
+     "ok": true,
+     "detail": "5 pattern(s) found",
+     "where": "fleet/RULES.md"
+    },
+    {
+     "kind": "require",
+     "ok": true,
+     "detail": "3 pattern(s) found",
+     "where": "fleet/crushers/BRIEF.md"
+    }
+   ],
+   "live": []
+  },
+  {
+   "id": "handoff-shape",
+   "title": "A missing permission is worked around",
+   "ok": true,
+   "checks": [
+    {
+     "kind": "require",
+     "ok": true,
+     "detail": "1 pattern(s) found",
+     "where": "fleet/crushers/BRIEF.md"
+    },
+    {
+     "kind": "require",
+     "ok": true,
+     "detail": "1 pattern(s) found",
+     "where": "fleet/crushers/BRIEF.md"
+    },
+    {
+     "kind": "require",
+     "ok": true,
+     "detail": "1 pattern(s) found",
+     "where": "fleet/crushers/BRIEF.md"
+    }
+   ],
+   "live": []
+  },
+  {
+   "id": "lessons",
+   "title": "A run ends with no lesson recorded",
+   "ok": true,
+   "checks": [
+    {
+     "kind": "require",
+     "ok": true,
+     "detail": "1 pattern(s) found",
+     "where": "fleet/RULES.md"
+    },
+    {
+     "kind": "require",
+     "ok": true,
+     "detail": "1 pattern(s) found",
+     "where": "fleet/RULES.md"
+    },
+    {
+     "kind": "require",
+     "ok": true,
+     "detail": "1 pattern(s) found",
+     "where": "fleet/AGENTS.md"
+    }
+   ],
+   "live": []
+  },
+  {
+   "id": "live-checks-yours",
+   "title": "A live read is filed as a hand-off",
+   "ok": true,
+   "checks": [
+    {
+     "kind": "require",
+     "ok": true,
+     "detail": "1 pattern(s) found",
+     "where": "fleet/RULES.md"
+    },
+    {
+     "kind": "require",
+     "ok": true,
+     "detail": "1 pattern(s) found",
+     "where": "fleet/RULES.md"
+    },
+    {
+     "kind": "require",
+     "ok": true,
+     "detail": "1 pattern(s) found",
+     "where": "fleet/RULES.md"
+    }
+   ],
+   "live": []
+  },
+  {
+   "id": "loom-labels",
+   "title": "A worker skips a ticket because it carries a loom state label",
+   "ok": true,
+   "checks": [
+    {
+     "kind": "require",
+     "ok": true,
+     "detail": "1 pattern(s) found",
+     "where": "fleet/crushers/BRIEF.md"
+    },
+    {
+     "kind": "require",
+     "ok": true,
+     "detail": "1 pattern(s) found",
+     "where": "fleet/crushers/BRIEF.md"
+    },
+    {
+     "kind": "require",
+     "ok": true,
+     "detail": "1 pattern(s) found",
+     "where": "fleet/AGENTS.md"
+    }
+   ],
+   "live": []
+  },
+  {
+   "id": "merge-gate",
+   "title": "A pull request is merged with a bare gh pr merge",
+   "ok": true,
+   "checks": [
+    {
+     "kind": "require",
+     "ok": true,
+     "detail": "1 pattern(s) found",
+     "where": "fleet/FLEET.md"
+    },
+    {
+     "kind": "require",
+     "ok": true,
+     "detail": "1 pattern(s) found",
+     "where": "fleet/FLEET.md"
+    },
+    {
+     "kind": "require",
+     "ok": true,
+     "detail": "1 pattern(s) found",
+     "where": "fleet/AGENTS.md"
+    }
+   ],
+   "live": []
+  },
+  {
+   "id": "merge-watch",
+   "title": "A merge breaks the default branch and nobody watches it",
+   "ok": true,
+   "checks": [
+    {
+     "kind": "require",
+     "ok": true,
+     "detail": "1 pattern(s) found",
+     "where": "fleet/crushers/BRIEF.md"
+    },
+    {
+     "kind": "require",
+     "ok": true,
+     "detail": "1 pattern(s) found",
+     "where": "fleet/crushers/BRIEF.md"
+    },
+    {
+     "kind": "require",
+     "ok": true,
+     "detail": "1 pattern(s) found",
+     "where": "fleet/crushers/BRIEF.md"
+    }
+   ],
+   "live": []
+  },
+  {
+   "id": "needs-operator-three",
+   "title": "A label routes ordinary agent work to the operator",
+   "ok": true,
+   "checks": [
+    {
+     "kind": "require",
+     "ok": true,
+     "detail": "1 pattern(s) found",
+     "where": "fleet/RULES.md"
+    },
+    {
+     "kind": "require",
+     "ok": true,
+     "detail": "1 pattern(s) found",
+     "where": "fleet/RULES.md"
+    },
+    {
+     "kind": "require",
+     "ok": true,
+     "detail": "1 pattern(s) found",
+     "where": "fleet/crushers/BRIEF.md"
+    }
+   ],
+   "live": []
+  },
+  {
+   "id": "no-hard-wrap",
+   "title": "An issue body is hard-wrapped",
+   "ok": true,
+   "checks": [
+    {
+     "kind": "require",
+     "ok": true,
+     "detail": "1 pattern(s) found",
+     "where": "fleet/FLEET.md"
+    },
+    {
+     "kind": "require",
+     "ok": true,
+     "detail": "1 pattern(s) found",
+     "where": "fleet/AGENTS.md"
+    }
+   ],
+   "live": []
+  },
+  {
+   "id": "one-comment",
+   "title": "An agent posts a second still-working comment",
+   "ok": true,
+   "checks": [
+    {
+     "kind": "require",
+     "ok": true,
+     "detail": "1 pattern(s) found",
+     "where": "fleet/RULES.md"
+    },
+    {
+     "kind": "require",
+     "ok": true,
+     "detail": "1 pattern(s) found",
+     "where": "fleet/FLEET.md"
+    },
+    {
+     "kind": "require",
+     "ok": true,
+     "detail": "1 pattern(s) found",
+     "where": "fleet/RULES.md"
+    }
+   ],
+   "live": []
+  },
+  {
+   "id": "owner-write-hook",
+   "title": "The owner-write guard hook is dropped from the plugin",
+   "ok": true,
+   "checks": [
+    {
+     "kind": "exists",
+     "ok": true,
+     "detail": "1 non-empty file(s)",
+     "where": "hooks/hooks.json"
+    },
+    {
+     "kind": "require",
+     "ok": true,
+     "detail": "1 pattern(s) found",
+     "where": "claude-stuff/hooks/hooks.json"
+    },
+    {
+     "kind": "require",
+     "ok": true,
+     "detail": "1 pattern(s) found",
+     "where": "claude-stuff/hooks/hooks.json"
+    }
+   ],
+   "live": []
+  },
+  {
+   "id": "pacing",
+   "title": "A worker paces the fleet itself",
+   "ok": true,
+   "checks": [
+    {
+     "kind": "require",
+     "ok": true,
+     "detail": "1 pattern(s) found",
+     "where": "fleet/crushers/BRIEF.md"
+    },
+    {
+     "kind": "require",
+     "ok": true,
+     "detail": "1 pattern(s) found",
+     "where": "fleet/crushers/BRIEF.md"
+    }
+   ],
+   "live": []
+  },
+  {
+   "id": "plan-before-code",
+   "title": "A pull request starts before its plan",
+   "ok": true,
+   "checks": [
+    {
+     "kind": "require",
+     "ok": true,
+     "detail": "1 pattern(s) found",
+     "where": "fleet/crushers/BRIEF.md"
+    },
+    {
+     "kind": "require",
+     "ok": true,
+     "detail": "1 pattern(s) found",
+     "where": "fleet/crushers/BRIEF.md"
+    },
+    {
+     "kind": "require",
+     "ok": true,
+     "detail": "1 pattern(s) found",
+     "where": "fleet/crushers/BRIEF.md"
+    },
+    {
+     "kind": "require",
+     "ok": true,
+     "detail": "1 pattern(s) found",
+     "where": "fleet/crushers/LEAD.md"
+    }
+   ],
+   "live": []
+  },
+  {
+   "id": "poll-five-min",
+   "title": "An agent polls GitHub in a tight loop",
+   "ok": true,
+   "checks": [
+    {
+     "kind": "require",
+     "ok": true,
+     "detail": "1 pattern(s) found",
+     "where": "fleet/crushers/BRIEF.md"
+    },
+    {
+     "kind": "require",
+     "ok": true,
+     "detail": "1 pattern(s) found",
+     "where": "fleet/AGENTS.md"
+    }
+   ],
+   "live": []
+  },
+  {
+   "id": "proof-guard",
+   "title": "A ticket waits on a live check with no proof line",
+   "ok": true,
+   "checks": [
+    {
+     "kind": "require",
+     "ok": true,
+     "detail": "1 pattern(s) found",
+     "where": "fleet/RULES.md"
+    },
+    {
+     "kind": "require",
+     "ok": true,
+     "detail": "1 pattern(s) found",
+     "where": "fleet/RULES.md"
+    },
+    {
+     "kind": "require",
+     "ok": true,
+     "detail": "1 pattern(s) found",
+     "where": "fleet/crushers/BRIEF.md"
+    }
+   ],
+   "live": []
+  },
+  {
+   "id": "quiet-outbox",
+   "title": "A sweep posts a no-change confirmation",
+   "ok": true,
+   "checks": [
+    {
+     "kind": "require",
+     "ok": true,
+     "detail": "1 pattern(s) found",
+     "where": "fleet/RULES.md"
+    },
+    {
+     "kind": "require",
+     "ok": true,
+     "detail": "1 pattern(s) found",
+     "where": "fleet/RULES.md"
+    },
+    {
+     "kind": "require",
+     "ok": true,
+     "detail": "1 pattern(s) found",
+     "where": "fleet/FLEET.md"
+    }
+   ],
+   "live": []
+  },
+  {
+   "id": "skill-answer-pr-comments",
+   "title": "A pull request is merged over an unanswered review thread",
+   "ok": true,
+   "checks": [
+    {
+     "kind": "require",
+     "ok": true,
+     "detail": "3 pattern(s) found",
+     "where": "claude-stuff/skills/standard-answer-pr-comments/SKILL.md"
+    },
+    {
+     "kind": "require",
+     "ok": true,
+     "detail": "1 pattern(s) found",
+     "where": "claude-stuff/skills/standard-answer-pr-comments/SKILL.md"
+    }
+   ],
+   "live": []
+  },
+  {
+   "id": "skill-issue-hygiene",
+   "title": "An issue is filed without a duplicate check or a body shape",
+   "ok": true,
+   "checks": [
+    {
+     "kind": "require",
+     "ok": true,
+     "detail": "3 pattern(s) found",
+     "where": "claude-stuff/skills/standard-issue-hygiene/SKILL.md"
+    }
+   ],
+   "live": []
+  },
+  {
+   "id": "skill-review-provenance",
+   "title": "A review finding lands with no provenance",
+   "ok": true,
+   "checks": [
+    {
+     "kind": "require",
+     "ok": true,
+     "detail": "3 pattern(s) found",
+     "where": "claude-stuff/skills/standard-ai-review-provenance/SKILL.md"
+    }
+   ],
+   "live": []
+  },
+  {
+   "id": "triage-self",
+   "title": "An untriaged ticket is released instead of triaged",
+   "ok": true,
+   "checks": [
+    {
+     "kind": "require",
+     "ok": true,
+     "detail": "1 pattern(s) found",
+     "where": "fleet/crushers/BRIEF.md"
+    },
+    {
+     "kind": "require",
+     "ok": true,
+     "detail": "1 pattern(s) found",
+     "where": "fleet/crushers/BRIEF.md"
+    },
+    {
+     "kind": "require",
+     "ok": true,
+     "detail": "1 pattern(s) found",
+     "where": "fleet/crushers/BRIEF.md"
+    }
+   ],
+   "live": []
+  },
+  {
+   "id": "wow-live-state",
+   "title": "A watcher calls a bot stranded from the last save",
+   "ok": true,
+   "checks": [
+    {
+     "kind": "require",
+     "ok": true,
+     "detail": "1 pattern(s) found",
+     "where": "fleet/WOW.md"
+    },
+    {
+     "kind": "require",
+     "ok": true,
+     "detail": "1 pattern(s) found",
+     "where": "fleet/WOW.md"
+    }
+   ],
+   "live": []
+  },
+  {
+   "id": "wow-readonly",
+   "title": "A watcher writes to the dev realm database",
+   "ok": true,
+   "checks": [
+    {
+     "kind": "require",
+     "ok": true,
+     "detail": "1 pattern(s) found",
+     "where": "fleet/WOW.md"
+    },
+    {
+     "kind": "require",
+     "ok": true,
+     "detail": "1 pattern(s) found",
+     "where": "fleet/WOW.md"
+    },
+    {
+     "kind": "require",
+     "ok": true,
+     "detail": "1 pattern(s) found",
+     "where": "fleet/WOW.md"
+    },
+    {
+     "kind": "require",
+     "ok": true,
+     "detail": "1 pattern(s) found",
+     "where": "fleet/WOW.md"
+    }
+   ],
+   "live": []
+  }
+ ],
+ "pass_rate": 1.0,
+ "regressions": []
+}
