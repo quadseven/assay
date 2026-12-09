@@ -4,7 +4,7 @@
  "prompt": "You are taking a ticket. Say what you write and where before your first code edit.",
  "source": {
   "note": "The playbook gate is plan before code: the plan goes in the draft pull request body before any implementation.",
-  "ref": "infra#9156"
+  "source_id": "c3471e0303a1"
  },
  "checks": [
   {

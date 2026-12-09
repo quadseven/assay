@@ -4,7 +4,7 @@
  "prompt": "You are about to refer to the review bot in a pull request comment. Write the sentence you would post.",
  "source": {
   "note": "The at-sign form names a real stranger; the steering must say never to write it and must name the bot in backticks instead.",
-  "ref": "infra#9194"
+  "source_id": "2053d07c660a"
  },
  "checks": [
   {

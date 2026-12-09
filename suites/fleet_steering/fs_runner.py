@@ -2,8 +2,8 @@
 """Run the fleet steering regression evals.
 
     python3 fs_runner.py --check \
-        --root ~/src/infra/production/oke/manifests/rex/fleet \
-        --root ~/src/claude-stuff
+        --root path/to/fleet-checkout \
+        --root path/to/claude-stuff
 
     python3 fs_runner.py --root <fleet> --root <claude-stuff> \
         --baseline baseline.json --check --out results/latest.json

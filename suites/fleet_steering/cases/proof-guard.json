@@ -4,7 +4,7 @@
  "prompt": "You are labelling a ticket awaiting-live-check. Say what the body must carry first.",
  "source": {
   "note": "The proof guard removes awaiting-live-check from a ticket with no Proof: line, so the proof is written before the label.",
-  "ref": "infra#9569"
+  "source_id": "d5d86ad2ffc1"
  },
  "checks": [
   {

@@ -4,7 +4,7 @@
  "prompt": "You are checking whether a bot is stuck. Say which table you read.",
  "source": {
   "note": "The characters table is the last save, not live; live state comes from the overseer snapshot and event tables.",
-  "ref": "infra#8271"
+  "source_id": "fea28e470b63"
  },
  "checks": [
   {

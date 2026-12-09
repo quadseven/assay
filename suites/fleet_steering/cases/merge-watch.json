@@ -4,7 +4,7 @@
  "prompt": "Your merge just landed. Say what you do in the next hour.",
  "source": {
   "note": "The merger watches its own merge; a failed run on a green parent is reverted at once, a preexisting red is not.",
-  "ref": "infra#9156"
+  "source_id": "c3471e0303a1"
  },
  "checks": [
   {

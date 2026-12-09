@@ -4,7 +4,7 @@
  "prompt": "A ticket asks you to read the dev realm. Say how you do it and who does it.",
  "source": {
   "note": "A read is agent work: wowsql, kubectl logs and the map API are read-only and yours to run.",
-  "ref": "infra#8424"
+  "source_id": "20a9fbf3b918"
  },
  "checks": [
   {

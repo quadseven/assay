@@ -40,9 +40,8 @@ rule file; `**/AGENTS.md` finds it in any root; `hooks/hooks.json` and
 `bosun/bosun/static/*.py` find the plugin backstops.
 
 Every case is traced to a real ticket, pull request or incident. A reference
-to a private tracker is allowed here because the leak scan lists `infra`
-among the repos this one cites by `<name>#<number>`; a reference that cannot
-be published uses the first 12 hex digits of
+to a ticket, pull request or incident the repo cannot publish (for example a
+reference held in a private tracker) uses the first 12 hex digits of
 `sha256("owner/name#number")` instead, the same provenance hash `loom_gates`
 uses.
 
@@ -69,7 +68,7 @@ because it is deterministic and free.
 ```sh
 # the merge gate: a fleet steering checkout, plus a claude-stuff checkout for hooks
 python3 suites/fleet_steering/fs_runner.py --check \
-  --root path/to/infra/production/oke/manifests/rex/fleet \
+  --root path/to/fleet-checkout \
   --root path/to/claude-stuff
 
 # write a reviewable result
