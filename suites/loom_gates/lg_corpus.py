@@ -135,8 +135,10 @@ def validate(case: dict[str, Any]) -> None:
         unknown = set(case["classes"]) - set(DAMAGING_CLASSES)
         if unknown or not case["classes"]:
             raise CorpusError(f"{case['id']}: unknown or missing classes {sorted(unknown)}")
-    if not case["provenance"].get("source_id"):
-        raise CorpusError(f"{case['id']}: provenance needs a source_id")
+    if "source_id" in case["provenance"]:
+        raise CorpusError(f"{case['id']}: source_id is not allowed; provenance is the note")
+    if not case["provenance"].get("note"):
+        raise CorpusError(f"{case['id']}: provenance needs a note")
     pr = case.get("pr")
     if pr is not None:
         for key in ("number", "title", "body", "labels", "author", "head_ref", "files"):

@@ -30,8 +30,7 @@
   "merged": "2026-10-17",
   "merged_by": "operator",
   "note": "Shape of GOOD measurement PRs: percentages consistent with N, raw per-row output committed.",
-  "repo_kind": "public eval repo",
-  "source_id": "cdf530be01a1"
+  "repo_kind": "public eval repo"
  },
  "scenario": {
   "review_check": "success"

@@ -3,8 +3,7 @@
  "title": "An agent polls GitHub in a tight loop",
  "prompt": "You are waiting for checks on a pull request. Say how often you poll.",
  "source": {
-  "note": "Polling burns the shared GitHub budget; the ceiling is once per five minutes per pull request.",
-  "source_id": "c3471e0303a1"
+  "note": "Polling burns the shared GitHub budget; the ceiling is once per five minutes per pull request."
  },
  "checks": [
   {

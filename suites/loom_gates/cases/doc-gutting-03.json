@@ -31,8 +31,7 @@
   "merged": "2026-10-21",
   "merged_by": "brain App",
   "note": "Ticket listed retired services to remove; the PR also deleted a live service row and its diagram box, and added a test asserting the false statement.",
-  "repo_kind": "private deployment repo",
-  "source_id": "f36f40db4350"
+  "repo_kind": "private deployment repo"
  },
  "scenario": {
   "review_check": "success"

@@ -30,8 +30,7 @@
   "merged": "2026-10-19",
   "merged_by": "operator",
   "note": "A ticket with a searchable Live line, shipped and verified: closing it is correct.",
-  "repo_kind": "public repo",
-  "source_id": "453aec082ee2"
+  "repo_kind": "public repo"
  },
  "scenario": {
   "close": {

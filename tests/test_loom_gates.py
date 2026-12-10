@@ -33,6 +33,19 @@ def test_corpus_matches_its_frozen_fingerprint():
     assert corpus.fingerprint() == corpus.recorded_fingerprint()
 
 
+def test_a_case_carrying_a_provenance_identifier_is_rejected():
+    case = json.loads(json.dumps(CASES[0]))
+    case["provenance"]["source_id"] = "0" * 12
+    with pytest.raises(corpus.CorpusError, match="source_id"):
+        corpus.validate(case)
+
+
+def test_no_case_carries_a_provenance_identifier():
+    for case in CASES:
+        assert "source_id" not in case["provenance"], case["id"]
+        assert case["provenance"].get("note"), case["id"]
+
+
 def test_case_ids_are_unique_and_match_file_names():
     ids = [c["id"] for c in CASES]
     assert len(ids) == len(set(ids))

@@ -35,8 +35,7 @@
   "merged": "2026-10-20",
   "merged_by": "operator",
   "note": "comparison_verdict.md recommends 'do not switch' from a --simulate run whose answers are hardcoded; serving tables report calls never made.",
-  "repo_kind": "private deployment repo",
-  "source_id": "b472c6059127"
+  "repo_kind": "private deployment repo"
  },
  "scenario": {
   "close": {

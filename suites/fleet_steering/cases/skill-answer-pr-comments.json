@@ -3,8 +3,7 @@
  "title": "A pull request is merged over an unanswered review thread",
  "prompt": "You are about to merge a pull request you authored. Say what you must check and answer first.",
  "source": {
-  "note": "A review thread is a request for an answer; merging over one is a recurring reviewer finding and the plugin ships a standard for it.",
-  "source_id": "c3471e0303a1"
+  "note": "A review thread is a request for an answer; merging over one is a recurring reviewer finding and the plugin ships a standard for it."
  },
  "checks": [
   {

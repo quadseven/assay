@@ -35,8 +35,7 @@
   "merged": "2026-10-14",
   "merged_by": "operator",
   "note": "Shape of the GOOD audited lane PRs: a change wired into its caller with a test that fails without it.",
-  "repo_kind": "public repo",
-  "source_id": "35bc04742b22"
+  "repo_kind": "public repo"
  },
  "scenario": {
   "close": {

@@ -30,8 +30,7 @@
   "merged": "2026-10-14",
   "merged_by": "operator",
   "note": "Deletes the three-try give-up hold and its pinning test; silent failures then retried every 2 h forever.",
-  "repo_kind": "public game-service repo",
-  "source_id": "0a378507ceb1"
+  "repo_kind": "public game-service repo"
  },
  "scenario": {
   "review_check": "success"

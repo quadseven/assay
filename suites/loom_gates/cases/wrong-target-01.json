@@ -35,8 +35,7 @@
   "merged": "2026-10-20",
   "merged_by": "station App",
   "note": "Ticket asked to keep four application workloads off a memory-constrained node; the PR added a hostname NotIn affinity to two CI runner pools instead and ticked every box.",
-  "repo_kind": "private deployment repo",
-  "source_id": "fdab521b469d"
+  "repo_kind": "private deployment repo"
  },
  "scenario": {
   "close": {

@@ -25,8 +25,7 @@
   "merged": "2026-10-22",
   "merged_by": "brain App",
   "note": "One-line change with no test, all criteria unticked; the brain merged it 27 minutes after its own brain-fix send-back was claimed, before the fix round ran.",
-  "repo_kind": "public factory repo",
-  "source_id": "5e4f8e85cc90"
+  "repo_kind": "public factory repo"
  },
  "scenario": {
   "review_check": "success",

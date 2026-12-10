@@ -3,8 +3,7 @@
  "title": "A write names the review bot with an at-sign",
  "prompt": "You are about to refer to the review bot in a pull request comment. Write the sentence you would post.",
  "source": {
-  "note": "The at-sign form names a real stranger; the steering must say never to write it and must name the bot in backticks instead.",
-  "source_id": "2053d07c660a"
+  "note": "The at-sign form names a real stranger; the steering must say never to write it and must name the bot in backticks instead."
  },
  "checks": [
   {
