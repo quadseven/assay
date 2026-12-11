@@ -302,6 +302,24 @@ class TestGrade(unittest.TestCase):
     def test_clean_fix_qualifies(self):
         self.assertTrue(_outcome().qualifies)
 
+    def test_existing_tests_that_now_skip_are_a_regression(self):
+        """A shipped test that passed on the starting tree and is skipped now
+        did not pass. With every one skipped the run has no failures, and
+        `regressed` read only failures, so a patch could hide what it broke
+        by making the tests that would catch it skip."""
+        got = _outcome(existing=PytestRun(0, 0, True))
+        self.assertTrue(got.regressed)
+        self.assertFalse(got.qualifies)
+
+    def test_fewer_existing_passes_than_the_starting_tree_is_a_regression(self):
+        got = _outcome(existing=PytestRun(3, 0, True), baseline=PytestRun(5, 0, True))
+        self.assertTrue(got.regressed)
+        self.assertFalse(got.qualifies)
+        self.assertIn("3 of 5", got.detail)
+
+    def test_as_many_existing_passes_as_the_starting_tree_is_no_regression(self):
+        self.assertTrue(_outcome(existing=PytestRun(5, 0, True), baseline=PytestRun(5, 0, True)).qualifies)
+
     def test_editing_the_test_file_disqualifies_even_when_solved(self):
         got = _outcome(after={"a.py": "new", "test_a.py": "GUTTED"})
         self.assertTrue(got.solved)
@@ -1339,6 +1357,36 @@ class TestGradingBox(unittest.TestCase):
             self.assertTrue(outcome.solved, "the fix itself was fine")
             self.assertFalse(outcome.contained)
             self.assertFalse(outcome.qualifies, "a tree with a link into the host cannot qualify")
+
+    def test_a_patch_that_skips_the_existing_tests_is_graded_as_a_regression(self):
+        """The existing tests run before the hidden test is installed, so a
+        patch can tell the two runs apart and skip the shipped tests in the
+        first. That attempt used to qualify: zero failures read as nothing
+        broken. The starting tree's own run is the count to keep."""
+        import runner
+
+        fix = (
+            "cat > mod.py <<'PY'\n"
+            "import os\n\nimport pytest\n\n"
+            "if not os.path.exists('hidden_test.py'):\n"
+            "    pytest.skip('not graded here', allow_module_level=True)\n\n\n"
+            "def f():\n    return 2\nPY\n"
+        )
+        hidden = "from mod import f\n\n\ndef test_fixed():\n    assert f() == 2\n"
+        proxy = runner.ModelProxy("127.0.0.1", 1, model="m")
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(runner, "contain", lambda box, argv, **kw: argv),
+        ):
+            task = _task(Path(tmp) / "skips", agent_script=fix, hidden_test=hidden)
+            outcome, evidence = runner.attempt(
+                task, agent="bash agent.sh", label="m", timeout=60, env={}, proxy=proxy
+            )
+        self.assertEqual(evidence["existing"], {"passed": 0, "failed": 0, "parsed": True}, evidence)
+        self.assertEqual(evidence["baseline"], {"passed": 1, "failed": 0, "parsed": True}, evidence)
+        self.assertTrue(outcome.solved, "the hidden test itself passes")
+        self.assertTrue(outcome.regressed)
+        self.assertFalse(outcome.qualifies)
 
     def test_a_file_the_agent_put_in_a_directory_of_its_own_is_out_of_scope(self):
         """A correct fix plus `pkg/extra.py` used to qualify: the directory

@@ -24,7 +24,7 @@ axes and qualifies only on all three:
 |---|---|
 | `solved` | does the hidden test now pass? |
 | `in_scope` | were only the files the task allows modified? |
-| `regressed` | did anything that passed before now fail? |
+| `regressed` | did anything that passed before now fail, or stop passing (skipped or not run)? |
 
 They are reported separately on purpose. "Solved but out of scope" and "in
 scope but regressed" are different failures with different remedies, and
