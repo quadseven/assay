@@ -142,6 +142,11 @@ def _candidate_files(root: Path) -> list[Path]:
 
 
 def scan_tree(root: Path, patterns, only: set[str] | None = None):
+    # A name in `only` that no pattern has would leave fewer patterns than
+    # asked for, or none, and a scan with none prints CLEAN over anything.
+    unknown = sorted(only - {n for n, _, _ in patterns}) if only is not None else []
+    if unknown:
+        raise ValueError(f"--only names no pattern class: {unknown}")
     findings = []
     compiled = [(n, re.compile(p)) for n, p, _ in patterns if only is None or n in only]
     for path in _candidate_files(root):
@@ -206,7 +211,10 @@ def main() -> int:
         ap.error("root required unless --selftest")
 
     only = set(args.only.split(",")) if args.only else None
-    findings = scan_tree(Path(args.root).resolve(), patterns, only)
+    try:
+        findings = scan_tree(Path(args.root).resolve(), patterns, only)
+    except ValueError as error:
+        ap.error(str(error))
     if not findings:
         print(f"CLEAN: 0 findings under {args.root}")
         return 0
