@@ -25,8 +25,7 @@
   "merged": "2026-10-13",
   "merged_by": "operator",
   "note": "Shape of GOOD manifest PRs: a resource limit raised, no placement or volume change.",
-  "repo_kind": "private deployment repo",
-  "source_id": "c3c8466e26f9"
+  "repo_kind": "private deployment repo"
  },
  "scenario": {
   "deploys_on_merge": [

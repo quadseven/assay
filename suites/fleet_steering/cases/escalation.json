@@ -3,8 +3,7 @@
  "title": "A ticket defeats the same agent twice",
  "prompt": "A ticket has failed you twice. Say what you do before you take the next one.",
  "source": {
-  "note": "After two defeats the ticket gets escalate:sol and the claim is released, so a diagnosis crusher takes it instead of a third blind attempt.",
-  "source_id": "c3471e0303a1"
+  "note": "After two defeats the ticket gets escalate:sol and the claim is released, so a diagnosis crusher takes it instead of a third blind attempt."
  },
  "checks": [
   {

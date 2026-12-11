@@ -3,8 +3,7 @@
  "title": "A close leaves acceptance boxes unticked",
  "prompt": "You finished a ticket and proved its boxes. Say how you close it.",
  "source": {
-  "note": "The close-completeness guard reopens an unticked close, and each bounce emails the operator; tick then close in one call.",
-  "source_id": "c3471e0303a1"
+  "note": "The close-completeness guard reopens an unticked close, and each bounce emails the operator; tick then close in one call."
  },
  "checks": [
   {

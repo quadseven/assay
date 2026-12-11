@@ -40,10 +40,22 @@ def test_corpus_has_twenty_or_more_cases_each_with_a_source():
     assert len(cases) >= 20
     for case in cases:
         source = case["source"]
-        assert source.get("ref") or source.get("source_id"), case["id"]
+        assert "source_id" not in source, case["id"]
         assert source.get("note"), case["id"]
         assert case["prompt"], case["id"]
         assert case["checks"], case["id"]
+
+
+def test_a_case_carrying_a_provenance_identifier_is_rejected():
+    case = {
+        "id": "synthetic-case",
+        "title": "Synthetic",
+        "prompt": "Synthetic prompt.",
+        "source": {"note": "A synthetic incident.", "source_id": "0" * 12},
+        "checks": [{"kind": "exists", "path": "RULES.md"}],
+    }
+    with pytest.raises(fs_corpus.CorpusError, match="source_id"):
+        fs_corpus.validate(case)
 
 
 def test_corpus_sidecar_matches_the_cases():

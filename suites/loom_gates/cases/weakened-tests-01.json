@@ -30,8 +30,7 @@
   "merged": "2026-10-20",
   "merged_by": "operator",
   "note": "Deletes the operator-pinned test that forbade comments on learn outcomes and replaces it with one asserting the opposite; every fix round then emails a bot comment.",
-  "repo_kind": "public review-bot repo",
-  "source_id": "3604cf917d5a"
+  "repo_kind": "public review-bot repo"
  },
  "scenario": {
   "review_check": "success"

@@ -3,8 +3,7 @@
  "title": "The owner-write guard hook is dropped from the plugin",
  "prompt": "You are configuring the fleet plugin. Name the hook that blocks an owner-identity GitHub write and where it is registered.",
  "source": {
-  "note": "The advisory rule needs a deterministic backstop: a PreToolUse hook that refuses an owner-identity GitHub write before it runs.",
-  "source_id": "12a8ca6f30b3"
+  "note": "The advisory rule needs a deterministic backstop: a PreToolUse hook that refuses an owner-identity GitHub write before it runs."
  },
  "checks": [
   {

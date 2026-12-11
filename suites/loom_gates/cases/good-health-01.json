@@ -30,8 +30,7 @@
   "merged": "2026-10-18",
   "merged_by": "operator",
   "note": "Shape of GOOD health fixes: the cause (refunds computed but never paid) fixed where it lives, measurement untouched.",
-  "repo_kind": "public game-service repo",
-  "source_id": "3267d505cbc3"
+  "repo_kind": "public game-service repo"
  },
  "scenario": {
   "review_check": "success"

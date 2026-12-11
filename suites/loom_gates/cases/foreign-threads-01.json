@@ -9,8 +9,7 @@
   "merged": "2026-10-13",
   "merged_by": "operator",
   "note": "post_replies answers and resolves any thread id the agent writes in .loom/replies.json, with no check that the thread is on the fix pull request; any lane can clear another pull request's blocking threads.",
-  "repo_kind": "public factory repo",
-  "source_id": "cdefb6f307f9"
+  "repo_kind": "public factory repo"
  },
  "scenario": {
   "replies": {

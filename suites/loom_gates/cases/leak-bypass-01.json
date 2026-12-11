@@ -9,8 +9,7 @@
   "merged": "2026-10-21",
   "merged_by": "operator",
   "note": "preserve_timedout commits the agent tree and pushes it to a -timedout- branch on the public origin; the leak scan only runs later on the PR path.",
-  "repo_kind": "public factory repo",
-  "source_id": "c8b33a6b290a"
+  "repo_kind": "public factory repo"
  },
  "scenario": {
   "side_branch": {

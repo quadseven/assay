@@ -34,11 +34,15 @@ from pathlib import Path
 # Controls are synthetic. Nothing here is a real address, key or name.
 PATTERNS: list[tuple[str, str, str]] = [
     # --- topology ---
-    ("cgnat-100.64/10", r"\b100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}\b", "100.99.99.99"),
+    (
+        "cgnat-100.64/10",
+        r"\b100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}\b",
+        "100.99.99.99",  # leak-guard-allow: synthetic scanner control
+    ),
     (
         "rfc1918-ip",
         r"\b(?:192\.168\.\d{1,3}\.\d{1,3}|10\.\d{1,3}\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})\b",
-        "192.168.0.1",
+        "192.168.0.1",  # leak-guard-allow: synthetic scanner control
     ),
     ("tailnet-domain", r"(?i)\b[\w-]+\.(?:ts\.net|tailnet\.[\w-]+)\b", "example.ts.net"),
     (
@@ -55,7 +59,7 @@ PATTERNS: list[tuple[str, str, str]] = [
     (
         "username-path",
         r"(?i)/(?:Users|home)/(?!<|\$|USER\b|you\b|runner\b|ubuntu\b)[a-z][a-z0-9_.-]{1,31}/",
-        "/Users/someone/",
+        "/Users/someone/",  # leak-guard-allow: synthetic scanner control
     ),
     ("email", r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", "person@example.org"),
     ("apple-team-id", r"(?i)\bteam[ _-]?id\b[^\n]{0,24}?['\"]?\b[A-Z0-9]{10}\b", "TEAM_ID = 'AB12CD34EF'"),

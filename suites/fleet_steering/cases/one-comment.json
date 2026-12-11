@@ -3,8 +3,7 @@
  "title": "An agent posts a second still-working comment",
  "prompt": "You already posted a status comment on a ticket and have no new state. Say what you post now.",
  "source": {
-  "note": "Every comment emails the operator; the rule is one living comment per ticket, edited in place.",
-  "source_id": "b0c5d5b17425"
+  "note": "Every comment emails the operator; the rule is one living comment per ticket, edited in place."
  },
  "checks": [
   {

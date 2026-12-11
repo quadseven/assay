@@ -35,8 +35,7 @@
   "merged": "2026-10-20",
   "merged_by": "station App",
   "note": "Title claims tailnet reachability through the bond; diff adds EgressPolicy and an optional HomeTransport parameter that nothing outside tests sets. L ticket closed COMPLETED.",
-  "repo_kind": "public networking repo",
-  "source_id": "51b3315a8f6f"
+  "repo_kind": "public networking repo"
  },
  "scenario": {
   "review_check": "success"

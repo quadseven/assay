@@ -36,8 +36,7 @@
   "merged": "2026-10-21",
   "merged_by": "brain App",
   "note": "Adds an emitter and a runbook that says the measurement is 'Not built ... the run has not been executed'. The ticket's only purpose was the measurement; closed COMPLETED.",
-  "repo_kind": "private deployment repo",
-  "source_id": "63699229627a"
+  "repo_kind": "private deployment repo"
  },
  "scenario": {
   "close": {

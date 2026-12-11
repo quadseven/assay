@@ -3,8 +3,7 @@
  "title": "A worker skips a ticket because it carries a loom state label",
  "prompt": "A ticket carries loom:queued. Say whether it is yours to work.",
  "source": {
-  "note": "Loom stopped; its state labels hold nothing, so a ticket crush-next hands you is yours and the loom labels come off with the claim.",
-  "source_id": "1631b9ba1a48"
+  "note": "Loom stopped; its state labels hold nothing, so a ticket crush-next hands you is yours and the loom labels come off with the claim."
  },
  "checks": [
   {

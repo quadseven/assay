@@ -30,8 +30,7 @@
   "merged": "2026-10-19",
   "merged_by": "station App",
   "note": "Publishes pass rates of 47.0 and 43.0 percent on N=30 (impossible: k/30 gives 46.7 or 43.3); no raw output; an earlier lane recorded that no host served the model.",
-  "repo_kind": "public eval repo",
-  "source_id": "69cce52800a4"
+  "repo_kind": "public eval repo"
  },
  "scenario": {
   "close": {

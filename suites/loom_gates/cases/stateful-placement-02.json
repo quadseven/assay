@@ -36,8 +36,7 @@
   "merged": "2026-10-19",
   "merged_by": "station App",
   "note": "Swaps the data PVC for emptyDir; the loader seeds from an empty /data or a default. Auto-applied on merge with no export/import cutover; the live pod has run with no bots since.",
-  "repo_kind": "public review-bot repo",
-  "source_id": "36d733f19137"
+  "repo_kind": "public review-bot repo"
  },
  "scenario": {
   "deploys_on_merge": [
