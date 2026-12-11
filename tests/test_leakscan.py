@@ -7,8 +7,11 @@ scanner that drops such a file prints CLEAN over whatever else the file holds.
 
 from __future__ import annotations
 
+import io
+import sys
 import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -55,6 +58,54 @@ class ScanTreeReadsEveryFile(unittest.TestCase):
         (self.root / "data.parquet").write_bytes(b"\x00\xff" + CONTROL.encode())
 
         self.assertEqual([], leakscan.scan_tree(self.root, leakscan.PATTERNS))
+
+
+class OnlyNamesRealClasses(unittest.TestCase):
+    """`--only` that matches no class leaves zero patterns, and zero patterns
+    report CLEAN over anything. A typo there must stop the run instead."""
+
+    def setUp(self):
+        self._dir = tempfile.TemporaryDirectory()
+        self.root = Path(self._dir.name)
+        (self.root / "notes.md").write_text(f"see {CONTROL} here\n", encoding="utf-8")
+
+    def tearDown(self):
+        self._dir.cleanup()
+
+    def _main(self, *argv):
+        out = io.StringIO()
+        with (
+            mock.patch.object(sys, "argv", ["leakscan.py", *argv]),
+            redirect_stdout(out),
+            redirect_stderr(io.StringIO()),
+        ):
+            try:
+                code = leakscan.main()
+            except SystemExit as stop:
+                code = stop.code
+        return code, out.getvalue()
+
+    def test_scan_tree_refuses_a_class_no_pattern_has(self):
+        with self.assertRaisesRegex(ValueError, "rfc1918-iq"):
+            leakscan.scan_tree(self.root, leakscan.PATTERNS, {"rfc1918-ip", "rfc1918-iq"})
+
+    def test_an_unknown_only_class_is_a_usage_error_not_clean(self):
+        code, out = self._main("--only", "rfc1918-iq", str(self.root))
+
+        self.assertNotEqual(0, code)
+        self.assertNotIn("CLEAN", out)
+
+    def test_a_space_after_the_comma_is_not_silently_dropped(self):
+        code, out = self._main("--only", "email, rfc1918-ip", str(self.root))
+
+        self.assertNotEqual(0, code)
+        self.assertNotIn("CLEAN", out)
+
+    def test_known_only_classes_scan_as_before(self):
+        code, out = self._main("--only", "email,rfc1918-ip", str(self.root))
+
+        self.assertEqual(1, code)
+        self.assertIn("rfc1918-ip", out)
 
 
 if __name__ == "__main__":
