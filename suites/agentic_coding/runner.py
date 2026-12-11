@@ -1220,6 +1220,14 @@ def attempt(
             tampered = harvest(work, graded)
             after = snapshot(graded)
             prefix = grading_prefix(gbox)
+            # the shipped tests on the starting tree, in the same box: the
+            # count of passes the attempt has to keep
+            base = gbox / "base"
+            base.mkdir()
+            for f in (task["dir"] / "before").iterdir():
+                if f.is_file():
+                    shutil.copy2(f, base / f.name)
+            baseline = run_pytest(base, box=gbox, prefix=prefix)
             existing = run_pytest(graded, box=gbox, prefix=prefix)
             shutil.copy2(task["dir"] / "hidden_test.py", graded / "hidden_test.py")
             hidden = run_pytest(graded, "hidden_test.py", box=gbox, prefix=prefix)
@@ -1239,6 +1247,7 @@ def attempt(
             allowed=set(task["allowed"]),
             hidden=hidden,
             existing=existing,
+            baseline=baseline,
             refused=refused,
             tampered=tampered,
             harness=lingering,
@@ -1248,6 +1257,7 @@ def attempt(
             "agent_completed": agent_exit == 0,
             "agent_exit": agent_exit,
             "existing": asdict(existing),
+            "baseline": asdict(baseline),
             "hidden": asdict(hidden),
             "agent_tail": tail,
             "proxy_refused": refused,
