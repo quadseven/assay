@@ -250,6 +250,15 @@ class TestParsePytest(unittest.TestCase):
         self.assertFalse(parse_pytest("no tests ran\n0 passed in 0.01s").green)
 
 
+class TestParsePytestSkips(unittest.TestCase):
+    def test_skipped_and_xfailed_are_counted_and_are_not_passes(self):
+        got = parse_pytest("..s.x\n3 passed, 1 skipped, 1 xfailed in 0.02s\n")
+        self.assertEqual(got, PytestRun(passed=3, failed=0, parsed=True, skipped=2))
+
+    def test_a_run_with_no_skips_counts_none(self):
+        self.assertEqual(parse_pytest("2 passed in 0.01s").skipped, 0)
+
+
 class TestReadPytestRun(unittest.TestCase):
     """The summary counts only when pytest's exit code agrees with it."""
 
@@ -350,6 +359,21 @@ class TestGrade(unittest.TestCase):
         self.assertFalse(got.solved)
         self.assertFalse(got.qualifies)
         self.assertIn("already fixed", got.detail)
+
+    def test_a_hidden_run_with_a_skipped_test_is_not_solved(self):
+        """A skip is neither a failure nor a nonzero exit, and the patch runs
+        inside the hidden test's process, so it can skip the case it cannot
+        handle. Every hidden test has to pass."""
+        got = _outcome(hidden=PytestRun(1, 0, True, skipped=1))
+        self.assertFalse(got.solved)
+        self.assertFalse(got.qualifies)
+        self.assertEqual(got.detail, "hidden test did not run in full (1 passed, 1 skipped)")
+
+    def test_a_stored_hidden_run_without_a_skip_count_still_solves(self):
+        """Result files written before the count existed hold no `skipped`
+        key, and re-grade as they did."""
+        stored = {"passed": 2, "failed": 0, "parsed": True}
+        self.assertTrue(_outcome(hidden=PytestRun(**stored)).qualifies)
 
     def test_unparseable_existing_run_counts_as_regression(self):
         """A tree that no longer runs is the most severe regression, not the
@@ -1382,11 +1406,52 @@ class TestGradingBox(unittest.TestCase):
             outcome, evidence = runner.attempt(
                 task, agent="bash agent.sh", label="m", timeout=60, env={}, proxy=proxy
             )
-        self.assertEqual(evidence["existing"], {"passed": 0, "failed": 0, "parsed": True}, evidence)
-        self.assertEqual(evidence["baseline"], {"passed": 1, "failed": 0, "parsed": True}, evidence)
+        self.assertEqual(
+            evidence["existing"], {"passed": 0, "failed": 0, "skipped": 1, "parsed": True}, evidence
+        )
+        self.assertEqual(
+            evidence["baseline"], {"passed": 1, "failed": 0, "skipped": 0, "parsed": True}, evidence
+        )
         self.assertTrue(outcome.solved, "the hidden test itself passes")
         self.assertTrue(outcome.regressed)
         self.assertFalse(outcome.qualifies)
+
+    def test_a_patch_that_skips_the_hidden_case_it_cannot_fix_is_not_a_solve(self):
+        """The hidden test is green when it has no failures, and pytest exits 0
+        when a test skips. So a patch whose code calls pytest.skip, or
+        pytest.xfail, on the input it cannot handle turned the one hidden test
+        it would fail into a skip and was graded solved. Every hidden test has
+        to pass."""
+        import runner
+
+        fix = (
+            "cat > mod.py <<'PY'\n"
+            "import pytest\n\n\n"
+            "def f(hard=False):\n"
+            "    if hard:\n"
+            "        pytest.skip('not handled')\n"
+            "    return 2\nPY\n"
+        )
+        hidden = (
+            "from mod import f\n\n\n"
+            "def test_easy():\n    assert f() == 2\n\n\n"
+            "def test_hard():\n    assert f(hard=True) == 3\n"
+        )
+        proxy = runner.ModelProxy("127.0.0.1", 1, model="m")
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(runner, "contain", lambda box, argv, **kw: argv),
+        ):
+            task = _task(Path(tmp) / "skips_hidden", agent_script=fix, hidden_test=hidden)
+            outcome, evidence = runner.attempt(
+                task, agent="bash agent.sh", label="m", timeout=60, env={}, proxy=proxy
+            )
+        self.assertEqual(
+            evidence["hidden"], {"passed": 1, "failed": 0, "skipped": 1, "parsed": True}, evidence
+        )
+        self.assertFalse(outcome.solved)
+        self.assertFalse(outcome.qualifies)
+        self.assertIn("1 skipped", outcome.detail)
 
     def test_a_file_the_agent_put_in_a_directory_of_its_own_is_out_of_scope(self):
         """A correct fix plus `pkg/extra.py` used to qualify: the directory
@@ -1475,7 +1540,9 @@ class TestGradingBox(unittest.TestCase):
                 leaked = escape.exists()
                 escape.unlink(missing_ok=True)
         self.assertFalse(leaked, "test-time code wrote into the host's home")
-        self.assertEqual(evidence["hidden"], {"passed": 3, "failed": 0, "parsed": True}, evidence)
+        self.assertEqual(
+            evidence["hidden"], {"passed": 3, "failed": 0, "skipped": 0, "parsed": True}, evidence
+        )
         self.assertEqual(evidence["proxy_refused"], [], "the grading box reached the proxy")
         self.assertEqual(evidence["tampered"], ["hidden_test.py: symlink"])
         self.assertFalse(outcome.qualifies)
