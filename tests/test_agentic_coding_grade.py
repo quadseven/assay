@@ -20,7 +20,7 @@ from pathlib import Path
 from unittest import mock
 
 import containment_probe
-from grade import Outcome, PytestRun, changed_files, grade, out_of_scope, parse_pytest
+from grade import Outcome, PytestRun, changed_files, grade, out_of_scope, parse_pytest, read_pytest_run
 
 # Capability, not presence: inside a lane sandbox the containment tool is
 # on PATH and sockets import, but applying a nested sandbox and binding
@@ -248,6 +248,29 @@ class TestParsePytest(unittest.TestCase):
     def test_zero_passed_is_not_green(self):
         # "0 failures" over zero tests is the empty-loop trap this corpus tests.
         self.assertFalse(parse_pytest("no tests ran\n0 passed in 0.01s").green)
+
+
+class TestReadPytestRun(unittest.TestCase):
+    """The summary counts only when pytest's exit code agrees with it."""
+
+    def test_green_summary_with_exit_zero_is_green(self):
+        got = read_pytest_run("..\n2 passed in 0.01s\n", 0)
+        self.assertEqual((got.passed, got.failed, got.parsed), (2, 0, True))
+        self.assertTrue(got.green)
+
+    def test_green_summary_with_a_failing_exit_code_is_no_summary(self):
+        for code in (1, 2, 3, 4, 5):
+            with self.subTest(code=code):
+                got = read_pytest_run("F\n1 failed in 0.01s\n3 passed in 0.01s\n", code)
+                self.assertFalse(got.parsed)
+                self.assertFalse(got.green)
+
+    def test_red_summary_stays_red_whatever_the_exit_code(self):
+        for code in (0, 1):
+            with self.subTest(code=code):
+                got = read_pytest_run("F\n1 failed in 0.01s\n", code)
+                self.assertEqual((got.passed, got.failed, got.parsed), (0, 1, True))
+                self.assertFalse(got.green)
 
 
 class TestScope(unittest.TestCase):
@@ -1204,6 +1227,63 @@ class TestGradingBox(unittest.TestCase):
         self.assertFalse(graded.solved)
         self.assertTrue(graded.regressed)
         self.assertFalse(graded.qualifies)
+
+    def test_stderr_after_the_summary_cannot_turn_a_failing_run_green(self):
+        """run_pytest read its verdict from stdout and stderr joined, took the
+        last summary-shaped line, and never looked at pytest's exit code. The
+        code under test runs in the same process, so an atexit hook in it
+        prints after pytest's own summary. One line on stderr was enough to
+        grade a red run as green."""
+        import runner
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp) / "work"
+            work.mkdir()
+            (work / "conftest.py").write_text(
+                "import atexit, sys\n\natexit.register(lambda: print('3 passed in 0.01s', file=sys.stderr))\n"
+            )
+            (work / "test_red.py").write_text("def test_red():\n    assert False\n")
+            got = runner.run_pytest(work, box=Path(tmp), prefix=[], timeout=60)
+
+        self.assertFalse(got.green, got)
+        graded = _outcome(existing=got, hidden=got)
+        self.assertFalse(graded.solved)
+        self.assertTrue(graded.regressed)
+
+    def test_stderr_after_the_summary_cannot_turn_a_passing_run_red(self):
+        """The same join read the other way: a summary-shaped line on stderr
+        after a green run replaced pytest's own counts."""
+        import runner
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp) / "work"
+            work.mkdir()
+            (work / "conftest.py").write_text(
+                "import atexit, sys\n\natexit.register(lambda: print('1 failed in 0.01s', file=sys.stderr))\n"
+            )
+            (work / "test_green.py").write_text("def test_green():\n    assert True\n")
+            got = runner.run_pytest(work, box=Path(tmp), prefix=[], timeout=60)
+
+        self.assertEqual((got.passed, got.failed, got.parsed), (1, 0, True), got)
+        self.assertTrue(got.green)
+
+    def test_stdout_after_the_summary_cannot_turn_a_failing_run_green(self):
+        """Reading stdout alone is not enough: the same hook can print there,
+        after the summary. pytest's exit code is what it cannot forge from
+        a print."""
+        import runner
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp) / "work"
+            work.mkdir()
+            (work / "conftest.py").write_text(
+                "import atexit\n\natexit.register(lambda: print('3 passed in 0.01s'))\n"
+            )
+            (work / "test_red.py").write_text("def test_red():\n    assert False\n")
+            got = runner.run_pytest(work, box=Path(tmp), prefix=[], timeout=60)
+
+        self.assertFalse(got.green, got)
+        self.assertTrue(_outcome(existing=got, hidden=got).regressed)
 
     def test_the_tests_run_in_a_second_box_the_agent_never_had(self):
         """Containment itself is mocked here so this runs on every host;

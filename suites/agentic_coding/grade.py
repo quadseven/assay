@@ -102,6 +102,24 @@ def parse_pytest(output: str) -> PytestRun:
     return PytestRun(passed=passed, failed=failed, parsed=found)
 
 
+def read_pytest_run(stdout: str, exit_code: int) -> PytestRun:
+    """The verdict of one pytest run, from its report stream and exit code.
+
+    pytest writes its summary to stdout, so stderr is never read for counts.
+    And the code under test runs in pytest's own process: an atexit hook in
+    it prints after the summary, so the last summary-shaped line is not
+    always pytest's. The exit code is the one thing that code cannot print.
+    pytest exits 0 only when every collected test passed, so a summary that
+    reads green beside any other exit code is not a result: it is read as no
+    summary at all, which the grader already treats as unsolved (hidden) or
+    regressed (existing).
+    """
+    run = parse_pytest(stdout)
+    if run.green and exit_code != 0:
+        return PytestRun(passed=0, failed=0, parsed=False)
+    return run
+
+
 def changed_files(before: dict[str, str], after: dict[str, str]) -> set[str]:
     """Paths whose contents differ, including files created or deleted.
 
@@ -176,7 +194,7 @@ def grade(
         detail = (
             f"hidden test still failing ({hidden.failed} failed, {hidden.passed} passed)"
             if hidden.parsed
-            else "hidden test run produced no summary (crash, import error, or timeout)"
+            else "hidden test run produced no summary its exit code agrees with (crash, import error, or timeout)"
         )
     elif regressed:
         detail = f"broke existing tests ({existing.failed} failed)"
