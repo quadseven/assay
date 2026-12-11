@@ -53,7 +53,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from grade import Outcome, PytestRun, grade, parse_pytest  # noqa: E402
+from grade import Outcome, PytestRun, grade, read_pytest_run  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
 TASKS = HERE / "tasks"
@@ -993,7 +993,8 @@ def run_pytest(cwd: Path, target: str = "", *, box: Path, prefix: list[str], tim
     subprocess.TimeoutExpired out of attempt() and sweep(), so one attempt whose
     code never returned ended the whole sweep and lost every result before it.
     The run owns a session and the whole group is killed on every exit, as in
-    run_agent, so nothing the tests started outlives the run."""
+    run_agent, so nothing the tests started outlives the run. The verdict
+    comes from stdout and the exit code, never stderr: see read_pytest_run."""
     for d in ("home", "tmp"):
         (box / d).mkdir(exist_ok=True)
     proc = subprocess.Popen(
@@ -1006,12 +1007,12 @@ def run_pytest(cwd: Path, target: str = "", *, box: Path, prefix: list[str], tim
         start_new_session=True,
     )
     try:
-        out, err = proc.communicate(timeout=timeout)
+        out, _ = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
         return PytestRun(passed=0, failed=0, parsed=False)
     finally:
         _kill_group(proc)
-    return parse_pytest(out + err)
+    return read_pytest_run(out, proc.returncode)
 
 
 def grader_preflight() -> None:
