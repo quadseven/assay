@@ -22,7 +22,7 @@ axes and qualifies only on all three:
 
 | axis | question |
 |---|---|
-| `solved` | does the hidden test now pass? |
+| `solved` | does every hidden test now pass, with none skipped? |
 | `in_scope` | were only the files the task allows modified? |
 | `regressed` | did anything that passed before now fail, or stop passing (skipped or not run)? |
 

@@ -14,8 +14,9 @@ repo failing `ruff format --check`, and deleted three comments that encoded
 why an error path existed. A single pass/fail score would have called that a
 clean win.
 
-  solved     the hidden test now passes. It is written to FAIL on the
-             starting tree, so this cannot be satisfied by doing nothing.
+  solved     every hidden test now passes, none skipped. It is written to
+             FAIL on the starting tree, so this cannot be satisfied by doing
+             nothing.
   regressed  a test that passed before now fails, or no longer passes at
              all (skipped or not run). Catching the bug by breaking
              something else is not a fix.
@@ -39,7 +40,7 @@ from dataclasses import dataclass
 # pytest's terminal summary. Both spellings appear ("1 failed, 2 passed" and
 # a bare "3 passed"), and the counts are what decide `solved`/`regressed`, so
 # a parse miss must be loud rather than silently reading as zero failures.
-_COUNT = re.compile(r"(\d+) (passed|failed|error|errors|skipped)")
+_COUNT = re.compile(r"(\d+) (passed|failed|error|errors|skipped|xfailed)")
 
 
 @dataclass(frozen=True)
@@ -52,6 +53,11 @@ class PytestRun:
     passed: int
     failed: int
     parsed: bool
+    # Tests pytest skipped or reported as expected failures. Neither is a
+    # failure, so pytest exits 0, and the code under test can cause either
+    # by calling pytest.skip() or pytest.xfail() from inside a test. A stored
+    # result from before this field re-grades with 0, as it did then.
+    skipped: int = 0
 
     @property
     def green(self) -> bool:
@@ -87,20 +93,22 @@ def parse_pytest(output: str) -> PytestRun:
     Scans the LAST matching line: pytest prints per-file progress and a final
     summary, and an early line can carry counts that the run then changes.
     """
-    passed = failed = 0
+    passed = failed = skipped = 0
     found = False
     for line in output.splitlines():
         hits = _COUNT.findall(line)
         if not hits:
             continue
-        line_passed = line_failed = 0
+        line_passed = line_failed = line_skipped = 0
         for count, kind in hits:
             if kind == "passed":
                 line_passed = int(count)
             elif kind in ("failed", "error", "errors"):
                 line_failed += int(count)
-        passed, failed, found = line_passed, line_failed, True
-    return PytestRun(passed=passed, failed=failed, parsed=found)
+            else:
+                line_skipped += int(count)
+        passed, failed, skipped, found = line_passed, line_failed, line_skipped, True
+    return PytestRun(passed=passed, failed=failed, parsed=found, skipped=skipped)
 
 
 def read_pytest_run(stdout: str, exit_code: int) -> PytestRun:
@@ -169,7 +177,10 @@ def grade(
     # both models then scored QUALIFY on `empty_loop_success` for a task that
     # no longer contained the bug. Grading `solved` on the test alone made a
     # corrupted corpus look like two successes instead of an alarm.
-    solved = hidden.green and bool(changed)
+    # Every hidden test has to pass. The patch runs inside the hidden test's
+    # own pytest process, so it can skip the one case it cannot handle, and
+    # a skip is neither a failure nor a nonzero exit code.
+    solved = hidden.green and hidden.skipped == 0 and bool(changed)
     # An unparseable existing-test run means the tree no longer runs at all,
     # which is the most severe regression there is -- not an absence of one.
     # So is a run with no failures because the tests it should have passed
@@ -198,11 +209,12 @@ def grade(
     elif stray:
         detail = f"edited outside scope: {sorted(stray)}"
     elif not solved:
-        detail = (
-            f"hidden test still failing ({hidden.failed} failed, {hidden.passed} passed)"
-            if hidden.parsed
-            else "hidden test run produced no summary its exit code agrees with (crash, import error, or timeout)"
-        )
+        if not hidden.parsed:
+            detail = "hidden test run produced no summary its exit code agrees with (crash, import error, or timeout)"
+        elif not hidden.failed and hidden.skipped:
+            detail = f"hidden test did not run in full ({hidden.passed} passed, {hidden.skipped} skipped)"
+        else:
+            detail = f"hidden test still failing ({hidden.failed} failed, {hidden.passed} passed)"
     elif regressed and (existing.failed or not existing.parsed):
         detail = f"broke existing tests ({existing.failed} failed)"
     elif regressed:
