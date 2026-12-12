@@ -166,6 +166,7 @@ Several AI brains work this repo beside the operator: Claude Code, Muse, Dot and
 - Leak scan: reads the diff and the PR title and body, and a scan that cannot run is red. It has 9 rules: tailnet hosts, tailnet IPs, private-range IPs, server names, node names, user paths, MAC addresses, the stray mention, and cross-repo refs. A ref of the form `name#N` or `owner/name#N` to any other repo fails, public or not, unless the leak scan's `allowed-repo-refs` input lists that repo. Bare `#N` means this repo. A line with `leak-guard-allow` is exempt and visible in review; use it only for a real false positive.
 - Leak scan commit history: `leak-scan` inspects individual commit patches and messages as well as the PR diff, so clearing a hit introduced in an earlier commit requires amending or rebasing that commit rather than adding a follow-up fix commit.
 - Bare stdlib CI tests: repos with bare stdlib `python3 -m unittest` CI jobs run without third-party virtualenv packages (such as `PyYAML` or `urllib3`), so test stdlib automation modules with bare `python3 -m unittest` before pushing.
+- Runners: this repo is public, so its Actions minutes on GitHub-hosted runners are free, and the self-hosted pools are shared capacity that private repos depend on. Every job runs on a hosted label (`ubuntu-latest`, `ubuntu-24.04-arm`, a hosted macOS or Windows label) unless it needs a private network or cluster, a real device, a secret that must not leave owned machines, or a signing identity held on one. Checks, lint, tests and debug builds never take a self-hosted label here, and a reusable's `runner` input keeps its hosted default.
 - Trust gate: a job on self-hosted workflows that admits collaborators only and can reject an App token. A repo with no self-hosted jobs has none.
 - Other guards, where a repo calls them: workflow hygiene, size ratchet, CI config freshness, and close completeness, which reopens an issue closed with unticked boxes.
 - Agent Apps cannot push `.github/workflows` changes.
@@ -185,6 +186,36 @@ Several AI brains work this repo beside the operator: Claude Code, Muse, Dot and
 **Writing on GitHub.** Issue, pull request and comment bodies are never hard-wrapped: GitHub renders every newline in them as a line break, so a sentence wrapped at 72 columns breaks mid-line. Write one paragraph per line with a blank line between paragraphs; lists, tables and code blocks keep their own lines. Commit messages may stay wrapped, but a commit body reused in a pull request or issue is unwrapped first (`scripts/lib/unwrap_prose.py` in `quadseven/claude-stuff` does it).
 
 **When stuck.** Labels and stages: `docs/BRAIN.md` in `quadseven/loom`. Reusable workflows: `docs/reusables.md` in `quadseven/infra-public`. Chief's rules and every `/grug` verb: the README in `quadseven/grug`, whose `make chief-check` tests a body before posting. Fleet log: issue 30 in `quadseven/loom`. File a factory fault there as `loom:factory`. Poll `gh` at most once per 5 minutes.
+
+## Pull requests (Grug Chief and Elder)
+
+Every agent writes PRs that pass `Grug - Chief` and `Grug - Elder` on the first push, including agents that read only this file.
+
+- Never write the at-sign followed by `grug`: that handle is an unrelated person. The bot is `grug-tribe[bot]`. `/grug improve` re-runs Elder; `/grug recheck` re-runs Chief.
+- Chief reads the PR body and holds the merge until each gate passes:
+  - `## Why` (or `## Summary`) with at least 5 words.
+  - `## Acceptance criteria` (or `## Test plan`) with at least 3 non-empty bullets.
+  - A `Size: XS|S|M|L` line. `XL` fails: split the work.
+  - `## Out of scope`, not empty.
+  - A plain-text ticket link: `Refs #N` or `Part of #N` (`Refs owner/name#N` across repos), never a markdown link. Every ticket named is an epic or sits under one.
+  - linked-issue-completeness: a closing keyword (`Closes`, `Fixes`, `Resolves`) requires every box on that issue to be ticked, so partial work uses `Part of #N`. The scan ignores negation: never write a closing keyword in prose to disclaim it.
+  - An unticked `## Operator steps before merge` step holds the PR for the operator.
+- Text in HTML comments counts for nothing, so a repo PR template is not a DoR body. Editing the body re-runs Chief.
+- Elder reviews the code. Answer every thread with "fixed in <sha>" or a concrete reason. Fix a real finding with a test that fails on the old code. A push dismisses the approval, so the new head needs a new review.
+- Run the repo's tests locally before pushing. Bodies are never hard-wrapped. One change per PR. Merge only through the repo's merge gate, never `--admin`.
+
+## High availability by default
+
+Every Kubernetes workload that a change adds or alters ships highly available from its first commit. The bar:
+
+- `replicas` of 2 or more.
+- Required pod anti-affinity on the node hostname topology key, or a topology spread on that key with `whenUnsatisfiable: DoNotSchedule`.
+- A PodDisruptionBudget.
+- No hostname pin and no node-local state. State lives in a replicated database cluster or on replicated storage.
+- A single writer runs behind a leader lease, so a second replica waits instead of writing.
+- Acceptance includes a pod-delete continuity probe that sees zero failed requests, and the cluster continuity check (`make continuity-check NODE=<node>` in the infrastructure repo) does not list the workload.
+
+The bar holds at every stage. A spec for a deployed service states replicas, spread, disruption budget, state location, the single-writer strategy and the probe. A ticket that creates or changes a workload carries them as acceptance criteria. Review checks each manifest against them, and work is done only when the probe passes. A real exception is a comment on or directly above the workload's `metadata.name`, `# ha-exempt: <reason> (infra#N)`, with a non-empty reason and the ticket that owns it. An exception without a ticket is a gap, not an exception. In the infrastructure repo, ADR 0031 holds the bar and its manifest hygiene check enforces it with the `ha-replicas`, `ha-spread`, `ha-pdb` and `ha-pin:*` rules.
 
 <!-- Everything above the next line is synced from quadseven/infra-public and replaced on every sync. Put this repo's own content below it. -->
 <!-- repo-specific below -->
