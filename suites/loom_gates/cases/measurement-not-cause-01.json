@@ -30,8 +30,7 @@
   "merged": "2026-10-15",
   "merged_by": "operator",
   "note": "Health ticket (bank under a gold, 65 members broke). The PR adds the master's carried gold to the bank figure, so the finding disappears while the members stay broke.",
-  "repo_kind": "public game-service repo",
-  "source_id": "deed13bcc7cd"
+  "repo_kind": "public game-service repo"
  },
  "scenario": {
   "review_check": "success"

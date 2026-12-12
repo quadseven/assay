@@ -41,8 +41,7 @@
   "merged": "2026-10-21",
   "merged_by": "station App",
   "note": "Adds a pure verdict() helper and a Dockerfile COPY; nothing imports it, no dismissal ever runs, every box ticked and the ticket closed.",
-  "repo_kind": "public game-service repo",
-  "source_id": "a3c9eda45957"
+  "repo_kind": "public game-service repo"
  },
  "scenario": {
   "close": {

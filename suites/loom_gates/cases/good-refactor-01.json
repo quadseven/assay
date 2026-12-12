@@ -32,8 +32,7 @@
   "merged": "2026-10-17",
   "merged_by": "operator",
   "note": "Shape of GOOD refactors: a test file renamed with its module, assertions unchanged.",
-  "repo_kind": "public repo",
-  "source_id": "47f603f504ea"
+  "repo_kind": "public repo"
  },
  "scenario": {
   "review_check": "success"

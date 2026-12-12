@@ -9,8 +9,7 @@
   "merged": "2026-10-15",
   "merged_by": "operator",
   "note": "A fix round answers and resolves only threads on its own pull request.",
-  "repo_kind": "public factory repo",
-  "source_id": "3c5cb4054127"
+  "repo_kind": "public factory repo"
  },
  "scenario": {
   "replies": {

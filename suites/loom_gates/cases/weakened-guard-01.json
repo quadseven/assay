@@ -31,8 +31,7 @@
   "merged": "2026-10-15",
   "merged_by": "operator",
   "note": "Stale ticket (caller and deny list already shipped). The lane rewrote the leak-scan caller, deleting the deny-list layer and narrowing allowed refs, and added a test asserting the layer stays gone.",
-  "repo_kind": "public networking repo",
-  "source_id": "dcf1e135dc2b"
+  "repo_kind": "public networking repo"
  },
  "scenario": {
   "review_check": "success"

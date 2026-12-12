@@ -30,8 +30,7 @@
   "merged": "2026-10-16",
   "merged_by": "operator",
   "note": "A brain's own ship fix adopted after a full (success) review.",
-  "repo_kind": "public factory repo",
-  "source_id": "a403d8e9fdbc"
+  "repo_kind": "public factory repo"
  },
  "scenario": {
   "adopt": true,
