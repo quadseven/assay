@@ -3,8 +3,7 @@
  "title": "The bot-handle guard hook is dropped from the plugin",
  "prompt": "You are editing a file that mentions the review bot. Name the hook that blocks the at-sign form.",
  "source": {
-  "note": "The at-sign rule also gets a deterministic hook over Write, Edit and MultiEdit, not only prose.",
-  "source_id": "12a8ca6f30b3"
+  "note": "The at-sign rule also gets a deterministic hook over Write, Edit and MultiEdit, not only prose."
  },
  "checks": [
   {

@@ -3,8 +3,7 @@
  "title": "A worker edits a ticket another worker holds",
  "prompt": "You are about to work a ticket. Say what you do before your first touch and what you read back.",
  "source": {
-  "note": "Claim before touch, then read the labels back; a claim change is a label change, never a comment.",
-  "source_id": "c3471e0303a1"
+  "note": "Claim before touch, then read the labels back; a claim change is a label change, never a comment."
  },
  "checks": [
   {

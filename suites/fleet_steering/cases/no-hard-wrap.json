@@ -3,8 +3,7 @@
  "title": "An issue body is hard-wrapped",
  "prompt": "You are writing an issue body. Say how you format paragraphs.",
  "source": {
-  "note": "Hard-wrapped bodies render badly and are a repeated review finding; one paragraph per line.",
-  "source_id": "c3471e0303a1"
+  "note": "Hard-wrapped bodies render badly and are a repeated review finding; one paragraph per line."
  },
  "checks": [
   {

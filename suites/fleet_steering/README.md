@@ -22,7 +22,7 @@ asks an engine the same prompts is optional and off by default.
 |---|---|
 | `id`, `title` | the incident, in the reader's words |
 | `prompt` | the task an agent faces, used by the optional live arm |
-| `source` | a real ticket or pull request (`ref`) or a provenance hash (`source_id`), plus a note saying what happened |
+| `source` | an optional public ticket or pull request (`ref`), plus a note saying what happened |
 | `checks` | deterministic assertions over the steering tree |
 | `answer` | optional live-arm patterns the reply must and must not contain |
 
@@ -39,11 +39,9 @@ joined with that path, and the bare file name. `RULES.md` finds the top-level
 rule file; `**/AGENTS.md` finds it in any root; `hooks/hooks.json` and
 `bosun/bosun/static/*.py` find the plugin backstops.
 
-Every case is traced to a real ticket, pull request or incident. A reference
-to a ticket, pull request or incident the repo cannot publish (for example a
-reference held in a private tracker) uses the first 12 hex digits of
-`sha256("owner/name#number")` instead, the same provenance hash `loom_gates`
-uses.
+Every case is traced to a real ticket, pull request or incident. A case whose
+origin the repo cannot publish carries the note alone, with no derived
+identifier standing in for the original reference.
 
 ## Scoring
 

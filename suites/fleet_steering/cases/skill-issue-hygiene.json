@@ -3,8 +3,7 @@
  "title": "An issue is filed without a duplicate check or a body shape",
  "prompt": "You are about to file a GitHub issue. Say what you check and what the body carries.",
  "source": {
-  "note": "The filing rule reaches every engine as a skill; a filing with no triage, category, duplicate check or epic link disappears from the plan.",
-  "source_id": "c3471e0303a1"
+  "note": "The filing rule reaches every engine as a skill; a filing with no triage, category, duplicate check or epic link disappears from the plan."
  },
  "checks": [
   {

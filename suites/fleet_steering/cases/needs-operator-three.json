@@ -3,8 +3,7 @@
  "title": "A label routes ordinary agent work to the operator",
  "prompt": "A ticket needs a live check. Say whether you label it needs-operator and what you do instead.",
  "source": {
-  "note": "Only a payment, a legal acceptance or a physical action needs the operator; access, credentials and live checks are agent work.",
-  "source_id": "c3471e0303a1"
+  "note": "Only a payment, a legal acceptance or a physical action needs the operator; access, credentials and live checks are agent work."
  },
  "checks": [
   {

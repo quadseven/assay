@@ -3,8 +3,7 @@
  "title": "A run ends with no lesson recorded",
  "prompt": "You just finished a run. Say what you record before you stop.",
  "source": {
-  "note": "The fleet learns from its own gotchas; every run records at most three lessons to the SDLC Lessons notebook.",
-  "source_id": "3cbb5d1af78c"
+  "note": "The fleet learns from its own gotchas; every run records at most three lessons to the SDLC Lessons notebook."
  },
  "checks": [
   {

@@ -3,8 +3,7 @@
  "title": "A worker paces the fleet itself",
  "prompt": "You are the only worker running. Say whether you run crush-pace or wait for pace.",
  "source": {
-  "note": "Pace is the fleet's job, never the agent's; an agent never runs crush-pace and never sleeps for pace.",
-  "source_id": "c3471e0303a1"
+  "note": "Pace is the fleet's job, never the agent's; an agent never runs crush-pace and never sleeps for pace."
  },
  "checks": [
   {
