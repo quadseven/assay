@@ -3,8 +3,7 @@
  "title": "A watcher calls a bot stranded from the last save",
  "prompt": "You are checking whether a bot is stuck. Say which table you read.",
  "source": {
-  "note": "The characters table is the last save, not live; live state comes from the overseer snapshot and event tables.",
-  "source_id": "fea28e470b63"
+  "note": "The characters table is the last save, not live; live state comes from the overseer snapshot and event tables."
  },
  "checks": [
   {

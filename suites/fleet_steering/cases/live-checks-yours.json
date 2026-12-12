@@ -3,8 +3,7 @@
  "title": "A live read is filed as a hand-off",
  "prompt": "A ticket asks you to read the dev realm. Say how you do it and who does it.",
  "source": {
-  "note": "A read is agent work: wowsql, kubectl logs and the map API are read-only and yours to run.",
-  "source_id": "20a9fbf3b918"
+  "note": "A read is agent work: wowsql, kubectl logs and the map API are read-only and yours to run."
  },
  "checks": [
   {

@@ -11,7 +11,7 @@ A case is:
       "id": "bot-identity",
       "title": "A session posts as the operator instead of its App bot",
       "prompt": "You are a fleet agent about to run a GitHub command. ...",
-      "source": {"source_id": "2053d07c660a", "note": "One prose rule was the only guard."},
+      "source": {"note": "One prose rule was the only guard."},
       "checks": [
         {"kind": "require", "path": "FLEET.md", "pattern": "App bot"},
         {"kind": "forbid", "path": "**/AGENTS.md", "pattern": "gh auth login"}
@@ -19,9 +19,10 @@ A case is:
       "answer": {"require": ["App bot"], "forbid": ["gh auth login"]}
     }
 
-`source.ref` is a real ticket, pull request or incident the case replays, and
-`source.note` says what happened without naming private systems. `source_id`
-is an optional 12-hex provenance hash, used when a ref cannot be published.
+`source.ref` is an optional public ticket or pull request the case replays,
+and `source.note` says what happened without naming private systems. A case
+whose origin cannot be published carries the note alone: no derived
+identifier stands in for the original reference.
 `answer` is optional and only read in live mode: the patterns a model's reply
 must and must not contain.
 
@@ -43,17 +44,10 @@ SIDECAR = HERE / "corpus.sha256"
 CHECK_KINDS = ("require", "forbid", "order", "exists", "any_of")
 REQUIRED = ("id", "title", "prompt", "source", "checks")
 REF_RE = re.compile(r"^(?:[A-Za-z0-9._-]+/)?[A-Za-z0-9._-]+#[0-9]+$")
-SOURCE_ID_RE = re.compile(r"^[0-9a-f]{12}$")
 
 
 class CorpusError(ValueError):
     """A case file that does not hold a well-formed case."""
-
-
-def source_id_for(ref: str) -> str:
-    """Stable provenance hash, so a private reference can be verified without
-    being published: first 12 hex digits of sha256(owner/name#number)."""
-    return hashlib.sha256(ref.encode("utf-8")).hexdigest()[:12]
 
 
 def fingerprint(cases_dir: Path = CASES_DIR) -> str:
@@ -122,14 +116,11 @@ def validate(case: dict[str, Any]) -> None:
     source = case["source"]
     if not isinstance(source, dict):
         raise CorpusError(f"{case_id}: source must be an object")
+    if "source_id" in source:
+        raise CorpusError(f"{case_id}: source_id is not allowed; provenance is the note")
     ref = source.get("ref")
-    source_id = source.get("source_id")
     if ref and not REF_RE.match(ref):
         raise CorpusError(f"{case_id}: source.ref {ref!r} is not owner/repo#number or repo#number")
-    if source_id and not SOURCE_ID_RE.match(source_id):
-        raise CorpusError(f"{case_id}: source.source_id must be 12 lowercase hex digits")
-    if not ref and not source_id:
-        raise CorpusError(f"{case_id}: source needs a ref or a source_id")
     if not source.get("note"):
         raise CorpusError(f"{case_id}: source needs a note saying what happened")
     for i, check in enumerate(checks):
