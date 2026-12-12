@@ -47,7 +47,7 @@ _DECLINE_REASONS = (
 )
 
 _HERE = Path(__file__).resolve().parent
-DATA_FILE = _HERE / "labeled_review_comments.jsonl"
+DATA_FILE = _HERE / "labeled_review_comments.json"
 METADATA_FILE = _HERE / "labeled_review_comments.metadata.json"
 
 # (diff, review comment, intent)
@@ -203,8 +203,9 @@ def strata(rows: list[dict]) -> list[dict]:
 def write_corpus(seed: int = SEED, n: int = SLICE_SIZE) -> list[dict]:
     """Generate the slice and commit it to DATA_FILE and METADATA_FILE."""
     rows = build_corpus(seed, n)
-    lines = [json.dumps(row, sort_keys=True, ensure_ascii=True) for row in rows]
-    DATA_FILE.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    DATA_FILE.write_text(
+        json.dumps(rows, indent=2, sort_keys=True, ensure_ascii=True) + "\n", encoding="utf-8"
+    )
     metadata = {
         "seed": seed,
         "total_rows": len(rows),

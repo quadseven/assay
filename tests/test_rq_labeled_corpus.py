@@ -12,7 +12,7 @@ import rq_labeled_corpus
 
 
 def _load_rows() -> list[dict]:
-    return [json.loads(line) for line in rq_labeled_corpus.DATA_FILE.read_text(encoding="utf-8").splitlines()]
+    return json.loads(rq_labeled_corpus.DATA_FILE.read_text(encoding="utf-8"))
 
 
 def _load_metadata() -> dict:
