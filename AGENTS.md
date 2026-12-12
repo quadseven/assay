@@ -228,13 +228,11 @@ When a pitfall costs a retry or a wrong turn, add one line under `## Pitfalls` b
 <!-- END fleet-rules -->
 
 
-# assay
-
-Eval suites that measure language models, with every result published. **This repo is public. Assume everything pushed is permanent and world-readable.**
+assay holds eval suites that measure language models, with every result published. **This repo is public. Assume everything pushed is permanent and world-readable.**
 
 ## Layout
 
-- `suites/<name>/`: one suite per question: `agentic_coding`, `spark_serving`, `nutrition`, `persona_chat`, `loom_lanes`, `loom_gates`, `lane_review`, `review_quality`, `pr_review`. `suites/README.md` gives the file shape and how to add a suite.
+- `suites/<name>/`: one suite per question: `agentic_coding`, `spark_serving`, `nutrition`, `persona_chat`, `loom_lanes`, `loom_gates`, `lane_review`, `review_quality`, `pr_review`, `fleet_steering`. `suites/README.md` gives the file shape and how to add a suite.
 - `tools/leakscan.py`: this repo's own leak scanner. `tools/scoreboard.py`: renders the README scoreboard.
 - `tests/`: one test module per suite plus repo guards. Tests need no model server and no downloaded corpus.
 - `.loom/validation.conf`: the lane contract. `tests/test_validation_contract.py` keeps it equal to `.github/workflows/ci.yml`, so a change to one needs the other.
@@ -257,21 +255,27 @@ python3 tools/leakscan.py .
 - `python3 tools/scoreboard.py --write` rewrites the README table. `--check` exits 1 if it is stale, and `tests/test_scoreboard.py` runs that check. Never edit the table by hand.
 - `pre-commit run --all-files` runs the same ruff build. `.pre-commit-config.yaml` is managed from outside this repo; do not edit it.
 
-## Required checks
+## Checks
 
-The ruleset requires a PR, `test / check` and `Grug - Chief`. Also on each PR, and bound by the merge gate below: `leak-scan`, `leak-scan / Scan diff and PR/issue text for private identifiers`, `Grug - Elder`, `Grug - Guard` and CodeQL.
+The ruleset requires a PR, `test / check` and `Grug - Chief` (read them live with `gh api repos/quadseven/assay/rules/branches/main`). Also on each PR, and bound by the merge gate in the shared section above: `leak-scan`, `leak-scan / Scan diff and PR/issue text for private identifiers`, `Grug - Elder`, `Grug - Guard` and CodeQL.
 
-## Repo traps
+## Traps
 
-- On macOS, two tests in `tests/test_agentic_coding_grade.py` can fail with `sandbox-exec: execvp() ... Operation not permitted`: `test_the_agent_can_read_and_reach_only_its_box_and_the_models_inference_api` and `test_test_time_code_can_reach_neither_the_host_nor_the_model`. Report them with the box error; the Ubuntu CI job is the verdict.
+- On macOS, the sandbox tests in `tests/test_agentic_coding_grade.py` can fail because the local sandbox differs from CI's: `test_the_agent_can_read_and_reach_only_its_box_and_the_models_inference_api` and `test_test_time_code_can_reach_neither_the_host_nor_the_model`. The symptom has been `sandbox-exec: execvp() ... Operation not permitted` and, on 2026-12-12, `'node-runs' not found ... node cannot start in the box`. Report them with the box error; the Ubuntu CI job is the verdict.
 - A new suite goes in `pythonpath` in `pyproject.toml`, because modules import by bare name.
 - `tests/test_declared_deps.py` fails when `pyproject.toml` and the imports drift apart.
 - `tools/leakscan.py` flags a bare issue ref of two or more digits in a tracked file. Write `assay#<n>` with the real number in code and docs.
 - Corpus rows are third-party data: copy them verbatim, non-ASCII included.
 
-## Shipping
+## Deploy
 
 Nothing deploys. A change ships when it merges to `main`. A result ships through its suite's `results/scoreboard.json` and the regenerated README. `sync.public-repo-docs` opens a PR when the text above the marker in `AGENTS.md` or `CLAUDE.md` drifts from the shared template; it never touches text below the marker.
+
+## Ownership
+
+- The operator owns the repo, the hardware results are measured on, and the private terms file `tools/leakscan.local.txt`. An agent without that file states that its scan did not cover nicknames.
+- Open work sits under the epic assay#56. File new work there.
+- Agents claim a ticket and its PR with their own `claim:<name>` label and merge only through the gated merge path.
 
 ## A leak is permanent the moment of PUSH, not merge
 
@@ -328,3 +332,5 @@ The section `How work moves here` above is synced. These lines are where this re
 ## Pitfalls
 
 One line per trap that cost an agent a retry or a wrong turn: the trap, the symptom, the fix. Add a regression test or check where code can catch it.
+
+- `python3 tools/leakscan.py .` on a clone with no `tools/leakscan.local.txt`: it reports `CLEAN` and prints no `(loaded N local term(s))` line, so nicknames were never checked; say so in the PR, or run it where the terms file exists.
