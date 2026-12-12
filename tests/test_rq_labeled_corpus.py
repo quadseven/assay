@@ -2,13 +2,21 @@
 
 The slice is frozen: regenerating it from the seed must reproduce the committed
 rows bit for bit. Declined rows carry a decline reason; acted-on rows do not.
-The metadata sidecar reports the seed, the strata of change kinds, and a hash
-for every row.
+The metadata sidecar reports the seed, the strata of change kinds, a hash for
+every row, a corpus digest, and where the labels come from.
+
+The labels are a seeded synthetic draw pending maintainer labeling, so these
+tests pin the slice's shape and bytes, not whether any label is right.
 """
 
 import json
 
 import rq_labeled_corpus
+
+# Pinned by hand from the committed sidecar. Any change to the templates, the
+# sampling or the serialization changes this value and fails the test below,
+# so a drift in build_corpus is caught rather than regenerated into agreement.
+EXPECTED_DIGEST = "f97349dad8c1aa72e5a5c30baf251263291d1a026ab316f3abdcac25628687b8"
 
 
 def _load_rows() -> list[dict]:
@@ -75,6 +83,20 @@ def test_per_row_hashes_match_the_committed_rows():
     rows = _load_rows()
     metadata = _load_metadata()
     assert metadata["row_hashes"] == [rq_labeled_corpus.row_hash(row) for row in rows]
+
+
+def test_metadata_digest_matches_the_rows_and_the_pinned_value():
+    rows = _load_rows()
+    metadata = _load_metadata()
+    assert metadata["digest"] == rq_labeled_corpus.corpus_digest(rows)
+    assert metadata["digest"] == EXPECTED_DIGEST
+    assert rq_labeled_corpus.corpus_digest(rq_labeled_corpus.build_corpus()) == EXPECTED_DIGEST
+
+
+def test_metadata_says_the_labels_are_synthetic():
+    metadata = _load_metadata()
+    assert metadata["label_source"] == rq_labeled_corpus.LABEL_SOURCE
+    assert "synthetic" in metadata["label_source"]
 
 
 def test_committed_files_match_a_fresh_generation():

@@ -2,6 +2,7 @@
   "seed": 20261120,
   "total_rows": 50,
   "source": "suites/review_quality/rq_labeled_corpus.py",
+  "label_source": "seeded-synthetic-draw-pending-maintainer-labeling",
   "strata": [
     {
       "label": "refactor",
@@ -27,7 +28,7 @@
   "row_hashes": [
     "34769e92cc9a3f74",
     "38b90df47f870f0b",
-    "20bb425622faffe0",
+    "f2831b19cc4aef7a",
     "abe9d4983673caae",
     "8c9571328f91b924",
     "62a1f5784362c5a4",
@@ -46,7 +47,7 @@
     "d6e83d5ed6c2c176",
     "aeacb482456924dd",
     "a172ede1bf5a12b7",
-    "50ef3b9307750c78",
+    "b4eede5cd5c2388d",
     "32339857ad0e5695",
     "00151d71f1ba37cf",
     "20ac6fa66eecf928",
@@ -76,5 +77,5 @@
     "ad8e45ebec0f3cfb",
     "6904a5ecda63086f"
   ],
-  "digest": "eefa42e7757af0e4158386707e51945b9e6af8d7f85c4de0495fab145e375500"
+  "digest": "f97349dad8c1aa72e5a5c30baf251263291d1a026ab316f3abdcac25628687b8"
 }

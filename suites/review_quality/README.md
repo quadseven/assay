@@ -66,6 +66,20 @@ about 90 minutes. The runner prints the planned share first and refuses above
 served model ids. Use `--sizes 10k`, `--concurrency 1` and `--warmup` on shared GPUs, and watch
 temperatures: long prefills are sustained load.
 
+## Labeled review-comment slice
+
+`rq_labeled_corpus.py` writes `labeled_review_comments.json` and its
+`labeled_review_comments.metadata.json` sidecar (seed, strata of change kinds,
+per-row hashes, corpus digest) for the grading harness that comes later. Each
+row is a synthetic diff, one review comment, its intent, and a label: acted on,
+or declined with a reason.
+
+The labels are a seeded synthetic draw, not a maintainer's judgment: the RNG
+picks acted on or declined and the decline reason. The sidecar records this as
+`label_source`. The slice fixes the row shape, the sampling, the strata and the
+hashes; its labels are a placeholder pending maintainer labeling, and no
+reviewer should be graded against them until a maintainer labels every row.
+
 ## What this does not cover
 
 The synthetic corpus holds one defect per diff, so its catch rates are an

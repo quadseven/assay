@@ -1,15 +1,19 @@
-"""A frozen, labeled slice of review comments for the review_quality suite.
+"""A frozen slice of review comments for the review_quality suite.
 
-Each row pairs a unified diff with one review comment and a maintainer's
-judgment: the comment was either acted on (the suggestion landed) or explicitly
-declined. Declined rows carry the decline reason; acted-on rows do not. The
-slice is generated deterministically from a seed, so it is frozen and
-reproducible. Nothing here is taken from a real repository, so every row is
-public by design.
+Each row pairs a unified diff with one review comment, its intent, and a
+judgment label: acted on (the suggestion landed) or declined. Declined rows
+carry a decline reason; acted-on rows do not. The slice is generated
+deterministically from a seed, so it is frozen and reproducible. Nothing here
+is taken from a real repository, so every row is public by design.
 
-The design note in suites/review_quality/ says a review comment is only right or
-wrong relative to a diff, an intent, and a maintainer's judgment; each row
-therefore carries the diff, the comment, the intent, and the judgment.
+The labels are a seeded synthetic draw, not a maintainer's judgment.
+`_judgment_for` and `_decline_reason_for` pick the label and the reason with
+the seeded RNG, so a label says nothing about whether the comment was right.
+The design note in suites/review_quality/ says a review comment is only right
+or wrong relative to a diff, an intent, and a maintainer's judgment, so this
+slice fixes the row shape, the sampling, the strata and the hashes, and its
+labels stay a placeholder pending maintainer labeling. The metadata sidecar
+says so in `label_source`. Grade no reviewer against these labels.
 """
 
 from __future__ import annotations
@@ -45,6 +49,10 @@ _DECLINE_REASONS = (
     "needs a design doc before landing",
     "not reproducible on main",
 )
+
+# Where the acted_on / declined labels come from. Change it only when a
+# maintainer has labeled every row by hand.
+LABEL_SOURCE = "seeded-synthetic-draw-pending-maintainer-labeling"
 
 _HERE = Path(__file__).resolve().parent
 DATA_FILE = _HERE / "labeled_review_comments.json"
@@ -128,8 +136,8 @@ _TEMPLATES = {
         ),
         (
             "diff --git a/requirements.txt b/requirements.txt\n--- a/requirements.txt\n+++ b/requirements.txt\n@@ -1,2 +1,2 @@\n-pytest==7.4.0\n+pytest==8.2.0\n",
-            "upgrade pytest to 8.2 for the security fix in assertion rewriting",
-            "apply a dependency security fix",
+            "bump pytest from 7.4.0 to 8.2.0 and pin it",
+            "keep the test runner current with an exact pin",
         ),
         (
             'diff --git a/poetry.lock b/poetry.lock\n--- a/poetry.lock\n+++ b/poetry.lock\n@@ -1,2 +1,2 @@\n-[[package]]\n+[[package]]\n name = "example-pkg"\n',
@@ -145,6 +153,7 @@ def _template_for(kind: str, rng: random.Random) -> tuple[str, str, str]:
 
 
 def _judgment_for(rng: random.Random) -> str:
+    # A seeded synthetic draw, not a maintainer's judgment: see LABEL_SOURCE.
     return rng.choice(JUDGMENTS)
 
 
@@ -156,8 +165,9 @@ def build_corpus(seed: int = SEED, n: int = SLICE_SIZE) -> list[dict]:
     """Build `n` labeled review-comment rows, deterministically from `seed`.
 
     Rows are sampled from the change-kind templates with the weighted bias in
-    `_KIND_WEIGHTS`, then each row is labeled acted on or declined. Declined
-    rows carry a decline reason; acted-on rows do not.
+    `_KIND_WEIGHTS`, then the seeded RNG draws each row's label, acted on or
+    declined, and a decline reason for declined rows. The label is synthetic
+    (see LABEL_SOURCE), not a maintainer's judgment.
     """
     rng = random.Random(f"labeled-corpus:{seed}")  # noqa: S311 - deterministic corpus layout, not security
     rows: list[dict] = []
@@ -186,6 +196,7 @@ def row_hash(row: dict) -> str:
 
 
 def corpus_digest(rows: list[dict]) -> str:
+    """sha256 over every row's id and canonical JSON, in row order."""
     h = hashlib.sha256()
     for row in rows:
         h.update(row["row_id"].encode() + b"\0" + json.dumps(row, sort_keys=True).encode() + b"\0")
@@ -210,6 +221,7 @@ def write_corpus(seed: int = SEED, n: int = SLICE_SIZE) -> list[dict]:
         "seed": seed,
         "total_rows": len(rows),
         "source": "suites/review_quality/rq_labeled_corpus.py",
+        "label_source": LABEL_SOURCE,
         "strata": strata(rows),
         "row_hashes": [row_hash(row) for row in rows],
         "digest": corpus_digest(rows),

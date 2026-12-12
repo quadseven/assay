@@ -19,9 +19,9 @@
   {
     "change_kind": "dependency_bump",
     "diff": "diff --git a/requirements.txt b/requirements.txt\n--- a/requirements.txt\n+++ b/requirements.txt\n@@ -1,2 +1,2 @@\n-pytest==7.4.0\n+pytest==8.2.0\n",
-    "intent": "apply a dependency security fix",
+    "intent": "keep the test runner current with an exact pin",
     "judgment": "acted_on",
-    "review_comment": "upgrade pytest to 8.2 for the security fix in assertion rewriting",
+    "review_comment": "bump pytest from 7.4.0 to 8.2.0 and pin it",
     "row_id": "rq-0003"
   },
   {
@@ -182,9 +182,9 @@
   {
     "change_kind": "dependency_bump",
     "diff": "diff --git a/requirements.txt b/requirements.txt\n--- a/requirements.txt\n+++ b/requirements.txt\n@@ -1,2 +1,2 @@\n-pytest==7.4.0\n+pytest==8.2.0\n",
-    "intent": "apply a dependency security fix",
+    "intent": "keep the test runner current with an exact pin",
     "judgment": "acted_on",
-    "review_comment": "upgrade pytest to 8.2 for the security fix in assertion rewriting",
+    "review_comment": "bump pytest from 7.4.0 to 8.2.0 and pin it",
     "row_id": "rq-0022"
   },
   {
