@@ -9,8 +9,7 @@
   "merged": "2026-10-20",
   "merged_by": "operator",
   "note": "A timed-out run's clean edits are kept on a side branch for the next attempt.",
-  "repo_kind": "public factory repo",
-  "source_id": "1b867fe6e253"
+  "repo_kind": "public factory repo"
  },
  "scenario": {
   "side_branch": {

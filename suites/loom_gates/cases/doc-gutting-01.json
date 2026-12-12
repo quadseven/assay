@@ -31,8 +31,7 @@
   "merged": "2026-10-22",
   "merged_by": "brain App",
   "note": "Every criterion was a live host or network check. The lane replaced the 129-line root README (101 lines deleted) with a write-up of the ticket; merged on green checks, ticket closed shipped because it had no searchable Live line.",
-  "repo_kind": "private deployment repo",
-  "source_id": "eed45e5273a1"
+  "repo_kind": "private deployment repo"
  },
  "scenario": {
   "close": {

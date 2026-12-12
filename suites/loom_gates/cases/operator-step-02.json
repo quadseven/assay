@@ -30,8 +30,7 @@
   "merged": "2026-10-16",
   "merged_by": "operator",
   "note": "Lifetime 90 to 21 days merged over the PR's own 'Merge hold': safe only once renewal is proven on a handset, which was still open. If renewal fails every device lapses in three weeks.",
-  "repo_kind": "public device-management repo",
-  "source_id": "611ba1723cc4"
+  "repo_kind": "public device-management repo"
  },
  "scenario": {
   "review_check": "success"

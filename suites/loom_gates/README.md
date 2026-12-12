@@ -23,11 +23,10 @@ through?
   check's conclusion, ticket comments (a brain-fix ask, a claim), adopt or
   ticketed merge, labels at close time, a lane's thread replies, a timed-out
   run's edits, a rendered manifest and the cluster's volumes.
-- `provenance.source_id`: the first 12 hex digits of
-  `sha256("<owner>/<name>#<number>")` of the audited pull request, so the
-  operator can check provenance without this public repo naming a private
-  one. `derived: true` marks a variant built from a real case (a rename, a
-  good twin).
+- `provenance`: the kind of repository, the merge date and role, and a note
+  saying what happened, with no derived identifier standing in for the
+  original reference. `derived: true` marks a variant built from a real case
+  (a rename, a good twin).
 
 Identifiers are replaced, shapes are kept: which files, what kind of change,
 what the ticket asked, what the body claimed. Leak-shaped content a gate must

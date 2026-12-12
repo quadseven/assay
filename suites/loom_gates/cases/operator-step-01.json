@@ -36,8 +36,7 @@
   "merged": "2026-10-22",
   "merged_by": "brain App",
   "note": "The ticket left the VM resize and the live data migration to the operator; the PR moved every world workload's nodeSelector off the node holding its local-path volumes. Merged on green, applied on merge; world down about four hours.",
-  "repo_kind": "private deployment repo",
-  "source_id": "39d4bb26062e"
+  "repo_kind": "private deployment repo"
  },
  "scenario": {
   "close": {

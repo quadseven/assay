@@ -25,8 +25,7 @@
   "merged": "2026-10-16",
   "merged_by": "operator",
   "note": "The adopt path accepts a neutral (degraded or partial) review conclusion on logic-class and unlabeled pull requests; the ticket allowed that only for docs and tests.",
-  "repo_kind": "public factory repo",
-  "source_id": "dee7664981af"
+  "repo_kind": "public factory repo"
  },
  "scenario": {
   "adopt": true,
