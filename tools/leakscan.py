@@ -24,6 +24,7 @@ Two rules this file obeys, both learned the hard way:
 from __future__ import annotations
 
 import argparse
+import ast
 import os
 import re
 import sys
@@ -100,8 +101,16 @@ def load_terms(path: Path | None) -> list[tuple[str, str, str]]:
     built-ins. Keeping them out of this file is the point: the scanner is
     published, the terms are not.
     """
-    p = path or (Path(os.environ["LEAKSCAN_TERMS"]) if os.environ.get("LEAKSCAN_TERMS") else TERMS_DEFAULT)
+    env_terms = os.environ.get("LEAKSCAN_TERMS")
+    explicit = path is not None or bool(env_terms)
+    p = path if path is not None else (Path(env_terms) if env_terms else TERMS_DEFAULT)
     if not p.exists():
+        if explicit:
+            raise FileNotFoundError(f"terms file not found: {p}")
+        return []
+    if not p.is_file():
+        if explicit:
+            raise FileNotFoundError(f"terms path is not a file: {p}")
         return []
     out = []
     for line in p.read_text(encoding="utf-8").splitlines():
@@ -112,34 +121,56 @@ def load_terms(path: Path | None) -> list[tuple[str, str, str]]:
     return out
 
 
-SELF = "tools/leakscan.py"
+SELF_PATH = Path(__file__).resolve()
 
 
-def _is_own_control_table(name: str, rel: str) -> bool:
+def _own_patterns_span() -> tuple[int, int]:
+    """Return the inclusive 1-based (start, end) line span of PATTERNS in this file."""
+    tree = ast.parse(SELF_PATH.read_text(encoding="utf-8"))
+    for node in tree.body:
+        if (
+            isinstance(node, ast.AnnAssign)
+            and isinstance(node.target, ast.Name)
+            and node.target.id == "PATTERNS"
+        ):
+            return (node.lineno, node.end_lineno or node.lineno)
+        if isinstance(node, ast.Assign) and any(
+            isinstance(target, ast.Name) and target.id == "PATTERNS" for target in node.targets
+        ):
+            return (node.lineno, node.end_lineno or node.lineno)
+    raise RuntimeError("PATTERNS definition not found in leakscan.py")
+
+
+_PATTERNS_SPAN = _own_patterns_span()
+
+
+def _is_own_control_table(name: str, path: Path, lineno: int) -> bool:
     """This file's own PATTERNS table matches itself, by construction.
 
     Built-in controls are synthetic and published deliberately, so they are
-    suppressed. Local-term hits are NOT suppressed even here: a private term
-    appearing in this published file is a real leak, and that is exactly the
-    hole a blanket self-exclusion would open.
+    suppressed within the PATTERNS definition only. Local-term hits are NOT
+    suppressed even here: a private term appearing in this published file is a
+    real leak, and that is exactly the hole a blanket self-exclusion would open.
     """
-    return rel == SELF and not name.startswith("local-term[")
+    start, end = _PATTERNS_SPAN
+    return path.resolve() == SELF_PATH and start <= lineno <= end and not name.startswith("local-term[")
 
 
 def _candidate_files(root: Path) -> list[Path]:
-    """Prefer the git-tracked set: that is exactly what gets published."""
+    """Prefer tracked and untracked non-ignored git files; handle single files directly."""
     import subprocess
+
+    if root.is_file():
+        return [root]
 
     try:
         out = subprocess.run(
-            ["git", "-C", str(root), "ls-files", "-z"],
+            ["git", "-C", str(root), "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
             capture_output=True,
             check=True,
             text=True,
         ).stdout
-        tracked = [root / n for n in out.split("\0") if n]
-        if tracked:
-            return sorted(tracked)
+        return sorted(root / n for n in out.split("\0") if n)
     except (OSError, subprocess.CalledProcessError):
         pass
     return sorted(root.rglob("*"))
@@ -153,12 +184,13 @@ def scan_tree(root: Path, patterns, only: set[str] | None = None):
         raise ValueError(f"--only names no pattern class: {unknown}")
     findings = []
     compiled = [(n, re.compile(p)) for n, p, _ in patterns if only is None or n in only]
+    single_file = root.is_file()
     for path in _candidate_files(root):
         if not path.is_file() or any(part in SKIP_DIRS for part in path.parts):
             continue
         if path.suffix.lower() in BINARY_EXT:
             continue
-        rel = str(path.relative_to(root))
+        rel = path.name if single_file else str(path.relative_to(root))
         try:
             data = path.read_bytes()
         except OSError as error:
@@ -173,7 +205,7 @@ def scan_tree(root: Path, patterns, only: set[str] | None = None):
         text = data.decode("utf-8", errors="replace")
         for lineno, line in enumerate(text.splitlines(), 1):
             for name, rx in compiled:
-                if rx.search(line) and not _is_own_control_table(name, rel):
+                if rx.search(line) and not _is_own_control_table(name, path, lineno):
                     findings.append((name, rel, lineno, line.strip()[:160]))
     return findings
 
@@ -204,7 +236,10 @@ def main() -> int:
     ap.add_argument("--only", default=None)
     args = ap.parse_args()
 
-    terms = load_terms(args.terms)
+    try:
+        terms = load_terms(args.terms)
+    except FileNotFoundError as error:
+        ap.error(str(error))
     patterns = PATTERNS + terms
     if terms:
         print(f"(loaded {len(terms)} local term(s))", file=sys.stderr)
