@@ -47,6 +47,7 @@ import re
 import sys
 import threading
 import time
+import weakref
 from collections import Counter
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
@@ -110,6 +111,7 @@ class ReplyCache:
         self._rows: dict[str, dict] = {}
         self._seen: Counter = Counter()
         self._file: TextIO | None = None
+        self._finalizer: weakref.finalize | None = None
         self.hits = 0
         self.misses = 0
         self.models: Counter = Counter()
@@ -150,15 +152,23 @@ class ReplyCache:
             self._count(key, row)
             self.misses += 1
             if self._file is None or self._file.closed:
+                if self._finalizer is not None:
+                    self._finalizer.detach()
                 self._file = self.path.open("a", encoding="utf-8")
+                self._finalizer = weakref.finalize(self, self._file.close)
             self._file.write(line)
             self._file.flush()
 
     def close(self) -> None:
         with self._lock:
-            if self._file is not None:
-                self._file.close()
-                self._file = None
+            finalizer = self._finalizer
+            self._finalizer = None
+            handle = self._file
+            self._file = None
+            if finalizer is not None:
+                finalizer()
+            elif handle is not None:
+                handle.close()
 
     def __enter__(self) -> ReplyCache:
         return self

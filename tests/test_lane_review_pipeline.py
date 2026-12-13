@@ -5,6 +5,7 @@ A stub grug checkout stands in for the real one. Its `dispatch_code_review`
 touches every seam the replay patches, so a seam that stops being patched
 shows up here as a leaked call or a lost verdict, with no network."""
 
+import gc
 import json
 import os
 import sys
@@ -295,7 +296,7 @@ def test_index_keeps_rows_whose_run_json_is_gone(tmp_path):
     assert page.index(old_row) < page.index("2026-02-02-new.json")
 
 
-def test_context_executor_runs_nested_pools_concurrently_and_cleans_up():
+def test_context_executor_runs_nested_pools_concurrently():
     sentinel = object()
     caller_tid = threading.get_ident()
     outer_barrier = threading.Barrier(2, timeout=5)
@@ -327,7 +328,10 @@ def test_context_executor_runs_nested_pools_concurrently_and_cleans_up():
         assert [run for _, run in nested] == [sentinel, sentinel]
         assert len({nested_tid for nested_tid, _ in nested}) == 2
 
-    # A reused worker thread must not retain stale `_CURRENT.run` after return or exception.
+
+def test_context_executor_cleans_up_reused_worker_thread():
+    sentinel = object()
+
     with lr_pipeline._ContextThreadPoolExecutor(max_workers=1) as pool:
         lr_pipeline._CURRENT.run = sentinel
         try:
@@ -419,18 +423,39 @@ def test_patched_nested_executor_and_published_appends_are_thread_safe(grug, tmp
     }
 
 
-def test_reply_cache_reuses_flushed_handle_and_handles_concurrent_puts(tmp_path):
+def test_reply_cache_lazily_opens_reuses_flushes_and_closes_handle(tmp_path):
+    path = tmp_path / "replies.jsonl"
+
+    with lr_pipeline.ReplyCache(path) as cache:
+        assert cache._file is None
+        first_key = cache.next_key(cache.digest("cave:/v1", [{"role": "user", "content": "init"}]))
+        cache.put(first_key, {"body": {"n": 1}, "model": "m0"})
+        handle = cache._file
+        assert handle is not None and not handle.closed
+
+        second_key = cache.next_key(cache.digest("cave:/v1", [{"role": "user", "content": "second"}]))
+        cache.put(second_key, {"body": {"n": 2}, "model": "m1"})
+        assert cache._file is handle and not handle.closed
+
+        # Every put is flushed immediately, so a reader sees all lines before close().
+        reloaded = lr_pipeline.ReplyCache(path)
+        assert reloaded.get(first_key)["body"] == {"n": 1}
+        assert reloaded.get(second_key)["body"] == {"n": 2}
+
+    assert cache._file is None
+    assert handle.closed
+
+
+def test_reply_cache_handles_concurrent_puts_with_single_handle(tmp_path):
     path = tmp_path / "replies.jsonl"
     threads = 8
     per_thread = 25
     barrier = threading.Barrier(threads, timeout=5)
 
     with lr_pipeline.ReplyCache(path) as cache:
-        assert cache._file is None
         first_key = cache.next_key(cache.digest("cave:/v1", [{"role": "user", "content": "init"}]))
         cache.put(first_key, {"body": {"n": -1}, "model": "m0"})
         handle = cache._file
-        assert handle is not None and not handle.closed
 
         def writer(tid):
             barrier.wait()
@@ -446,10 +471,19 @@ def test_reply_cache_reuses_flushed_handle_and_handles_concurrent_puts(tmp_path)
         assert cache._file is handle and not handle.closed
         assert cache.misses == 1 + threads * per_thread
 
-        # Every put is flushed immediately, so a reader sees all lines before close().
-        reloaded = lr_pipeline.ReplyCache(path)
-        assert len(reloaded._rows) == 1 + threads * per_thread
-        assert reloaded.get(first_key)["body"] == {"n": -1}
+    reloaded = lr_pipeline.ReplyCache(path)
+    assert len(reloaded._rows) == 1 + threads * per_thread
+    assert reloaded.get(first_key)["body"] == {"n": -1}
 
-    assert cache._file is None
+
+def test_reply_cache_finalizer_closes_handle_without_context_manager(tmp_path):
+    path = tmp_path / "replies.jsonl"
+    cache = lr_pipeline.ReplyCache(path)
+    key = cache.next_key(cache.digest("cave:/v1", [{"role": "user", "content": "gc"}]))
+    cache.put(key, {"body": {"n": 1}, "model": "m0"})
+    handle = cache._file
+    assert handle is not None and not handle.closed
+
+    del cache
+    gc.collect()
     assert handle.closed
