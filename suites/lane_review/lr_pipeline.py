@@ -49,8 +49,9 @@ import threading
 import time
 from collections import Counter
 from collections.abc import Iterator
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import TextIO
 from urllib.parse import urlparse
 
 import lr_score
@@ -108,6 +109,7 @@ class ReplyCache:
         self._lock = threading.Lock()
         self._rows: dict[str, dict] = {}
         self._seen: Counter = Counter()
+        self._file: TextIO | None = None
         self.hits = 0
         self.misses = 0
         self.models: Counter = Counter()
@@ -142,12 +144,27 @@ class ReplyCache:
 
     def put(self, key: str, row: dict) -> None:
         row = {"key": key, **row}
+        line = json.dumps(row) + "\n"
         with self._lock:
             self._rows[key] = row
             self._count(key, row)
             self.misses += 1
-            with self.path.open("a") as f:
-                f.write(json.dumps(row) + "\n")
+            if self._file is None or self._file.closed:
+                self._file = self.path.open("a", encoding="utf-8")
+            self._file.write(line)
+            self._file.flush()
+
+    def close(self) -> None:
+        with self._lock:
+            if self._file is not None:
+                self._file.close()
+                self._file = None
+
+    def __enter__(self) -> ReplyCache:
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
 
 
 def _outcome(resp, config) -> dict:
@@ -228,6 +245,7 @@ class _Run:
             if f.get("base_lines")
         }
         self.issues = {li["number"]: _issue(li) for li in fixture.get("linked", [])}
+        self._lock = threading.Lock()
         self.published: list = []
         self.result: dict = {}
 
@@ -311,7 +329,9 @@ def _patched(gateway_host: str, runs: dict[int, _Run], cache: ReplyCache) -> Ite
     real_plan = cr.plan_publish
 
     def recording_plan(evaluation, **k):
-        _CURRENT.run.published.append(evaluation)
+        run = _CURRENT.run
+        with run._lock:
+            run.published.append(evaluation)
         return real_plan(evaluation, **k)
 
     patches = [
@@ -329,8 +349,8 @@ def _patched(gateway_host: str, runs: dict[int, _Run], cache: ReplyCache) -> Ite
         (cr, "post_check_run", lambda *_a, **_k: {"id": 1}),
         (cr, "post_review", lambda *_a, **_k: {"id": 2}),
         (cr, "plan_publish", recording_plan),
-        (review_publish, "ThreadPoolExecutor", _InlineExecutor),
-        (cr, "ThreadPoolExecutor", _InlineExecutor),
+        (review_publish, "ThreadPoolExecutor", _ContextThreadPoolExecutor),
+        (cr, "ThreadPoolExecutor", _ContextThreadPoolExecutor),
         (install_store, "get_elder_last_reviewed", lambda **_k: None),
         (install_store, "put_elder_last_reviewed", lambda **_k: None),
     ]
@@ -345,31 +365,32 @@ def _patched(gateway_host: str, runs: dict[int, _Run], cache: ReplyCache) -> Ite
 
 
 _CURRENT = threading.local()
+_MISSING = object()
 
 
-class _InlineExecutor:
-    """Keep nested reviewer callbacks in the fixture's replay context."""
-
-    def __init__(self, max_workers: int | None = None) -> None:
-        del max_workers
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, exc_type, exc, tb):
-        return False
+class _ContextThreadPoolExecutor(ThreadPoolExecutor):
+    """ThreadPoolExecutor that propagates `_CURRENT.run` to worker threads."""
 
     def submit(self, fn, /, *args, **kwargs):
-        future = Future()
-        try:
-            future.set_result(fn(*args, **kwargs))
-        except BaseException as exc:  # match Future.result() exception propagation
-            future.set_exception(exc)
-        return future
+        run = getattr(_CURRENT, "run", _MISSING)
 
-    def map(self, fn, *iterables, timeout=None, chunksize=1):
-        for args in zip(*iterables, strict=False):
-            yield self.submit(fn, *args).result(timeout=timeout)
+        def _wrapped():
+            prev = getattr(_CURRENT, "run", _MISSING)
+            if run is _MISSING:
+                if hasattr(_CURRENT, "run"):
+                    del _CURRENT.run
+            else:
+                _CURRENT.run = run
+            try:
+                return fn(*args, **kwargs)
+            finally:
+                if prev is _MISSING:
+                    if hasattr(_CURRENT, "run"):
+                        del _CURRENT.run
+                else:
+                    _CURRENT.run = prev
+
+        return super().submit(_wrapped)
 
 
 def _trace(tier: str, what: str) -> None:
@@ -401,6 +422,9 @@ def _review_detail(run: _Run) -> Review:
         run.result = cr.dispatch_code_review(run.payload(), blocking=True)
     except Exception as e:  # noqa: BLE001 - one bad fixture must not hide the rest
         return Review(fixture["id"], error=f"{type(e).__name__}: {e}")
+    finally:
+        if hasattr(_CURRENT, "run"):
+            del _CURRENT.run
     seconds = round(time.monotonic() - started)
     if not run.published:
         return Review(fixture["id"], error=f"nothing published: {run.result}", seconds=seconds)
@@ -438,10 +462,13 @@ def _prepare(grug: Path, gateway_url: str) -> None:
 
 def _drive(grug: Path, corpus: list[dict], gateway_url: str, cache_dir: Path, workers: int, review):
     _prepare(grug, gateway_url)
-    cache = ReplyCache(cache_dir / "replies.jsonl")
     runs = {i: _Run(i, f) for i, f in enumerate(corpus, start=1)}
     host = urlparse(gateway_url).hostname or ""
-    with _patched(host, runs, cache), ThreadPoolExecutor(max_workers=workers) as pool:
+    with (
+        ReplyCache(cache_dir / "replies.jsonl") as cache,
+        _patched(host, runs, cache),
+        ThreadPoolExecutor(max_workers=workers) as pool,
+    ):
         return list(pool.map(review, runs.values())), cache
 
 

@@ -9,6 +9,9 @@ import json
 import os
 import sys
 import textwrap
+import threading
+import types
+from concurrent.futures import ThreadPoolExecutor
 
 import lr_pipeline
 import pytest
@@ -290,3 +293,163 @@ def test_index_keeps_rows_whose_run_json_is_gone(tmp_path):
     assert old_row in page and old_bullet in page
     assert "| 2026-02-02-new.json | a new run | 1/1 |" in page
     assert page.index(old_row) < page.index("2026-02-02-new.json")
+
+
+def test_context_executor_runs_nested_pools_concurrently_and_cleans_up():
+    sentinel = object()
+    caller_tid = threading.get_ident()
+    outer_barrier = threading.Barrier(2, timeout=5)
+
+    def outer_task(_):
+        outer_barrier.wait()
+        outer_run = getattr(lr_pipeline._CURRENT, "run", None)
+        nested_barrier = threading.Barrier(2, timeout=5)
+
+        def nested_task(_):
+            nested_barrier.wait()
+            return threading.get_ident(), getattr(lr_pipeline._CURRENT, "run", None)
+
+        with lr_pipeline._ContextThreadPoolExecutor(max_workers=2) as inner:
+            nested = list(inner.map(nested_task, (1, 2)))
+        return threading.get_ident(), outer_run, nested
+
+    lr_pipeline._CURRENT.run = sentinel
+    try:
+        with lr_pipeline._ContextThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(outer_task, (1, 2)))
+    finally:
+        if hasattr(lr_pipeline._CURRENT, "run"):
+            del lr_pipeline._CURRENT.run
+
+    for tid, outer_run, nested in results:
+        assert tid != caller_tid
+        assert outer_run is sentinel
+        assert [run for _, run in nested] == [sentinel, sentinel]
+        assert len({nested_tid for nested_tid, _ in nested}) == 2
+
+    # A reused worker thread must not retain stale `_CURRENT.run` after return or exception.
+    with lr_pipeline._ContextThreadPoolExecutor(max_workers=1) as pool:
+        lr_pipeline._CURRENT.run = sentinel
+        try:
+            assert pool.submit(lambda: lr_pipeline._CURRENT.run).result() is sentinel
+
+            def boom():
+                assert lr_pipeline._CURRENT.run is sentinel
+                raise RuntimeError("boom")
+
+            with pytest.raises(RuntimeError, match="boom"):
+                pool.submit(boom).result()
+        finally:
+            if hasattr(lr_pipeline._CURRENT, "run"):
+                del lr_pipeline._CURRENT.run
+
+        assert not pool.submit(lambda: hasattr(lr_pipeline._CURRENT, "run")).result()
+
+
+def test_review_detail_clears_current_run_on_return_and_error(grug, tmp_path):
+    lr_pipeline._prepare(grug, "https://gw.invalid")
+    run_ok = lr_pipeline._Run(1, _fixture("ok"))
+    run_err = lr_pipeline._Run(2, _fixture("err"))
+    runs = {1: run_ok, 2: run_err}
+
+    with (
+        lr_pipeline.ReplyCache(tmp_path / "replies.jsonl") as cache,
+        lr_pipeline._patched("gw.invalid", runs, cache),
+    ):
+        review = lr_pipeline._review_detail(run_ok)
+        assert review.error == ""
+        assert not hasattr(lr_pipeline._CURRENT, "run")
+
+        from personas.code_reviewer import dispatch as cr
+
+        real_dispatch = cr.dispatch_code_review
+
+        def failing_dispatch(_payload, *, blocking):
+            assert lr_pipeline._CURRENT.run is run_err
+            raise ValueError("simulated failure")
+
+        cr.dispatch_code_review = failing_dispatch
+        try:
+            failed = lr_pipeline._review_detail(run_err)
+        finally:
+            cr.dispatch_code_review = real_dispatch
+
+        assert failed.error == "ValueError: simulated failure"
+        assert not hasattr(lr_pipeline._CURRENT, "run")
+
+
+def test_patched_nested_executor_and_published_appends_are_thread_safe(grug, tmp_path):
+    lr_pipeline._prepare(grug, "https://gw.invalid")
+    run = lr_pipeline._Run(1, _fixture("concurrent"))
+    runs = {1: run}
+
+    with (
+        lr_pipeline.ReplyCache(tmp_path / "replies.jsonl") as cache,
+        lr_pipeline._patched("gw.invalid", runs, cache),
+    ):
+        from personas import review_publish
+        from personas.code_reviewer import dispatch as cr
+
+        assert cr.ThreadPoolExecutor is lr_pipeline._ContextThreadPoolExecutor
+        assert review_publish.ThreadPoolExecutor is lr_pipeline._ContextThreadPoolExecutor
+
+        workers = 4
+        per_worker = 50
+        barrier = threading.Barrier(workers, timeout=5)
+
+        def worker(worker_id):
+            barrier.wait()
+            assert lr_pipeline._CURRENT.run is run
+            for idx in range(per_worker):
+                cr.plan_publish(types.SimpleNamespace(worker_id=worker_id, idx=idx))
+
+        lr_pipeline._CURRENT.run = run
+        try:
+            with cr.ThreadPoolExecutor(max_workers=workers) as pool:
+                futures = [pool.submit(worker, wid) for wid in range(workers)]
+                for future in futures:
+                    future.result()
+        finally:
+            if hasattr(lr_pipeline._CURRENT, "run"):
+                del lr_pipeline._CURRENT.run
+
+    assert len(run.published) == workers * per_worker
+    assert {(item.worker_id, item.idx) for item in run.published} == {
+        (wid, idx) for wid in range(workers) for idx in range(per_worker)
+    }
+
+
+def test_reply_cache_reuses_flushed_handle_and_handles_concurrent_puts(tmp_path):
+    path = tmp_path / "replies.jsonl"
+    threads = 8
+    per_thread = 25
+    barrier = threading.Barrier(threads, timeout=5)
+
+    with lr_pipeline.ReplyCache(path) as cache:
+        assert cache._file is None
+        first_key = cache.next_key(cache.digest("cave:/v1", [{"role": "user", "content": "init"}]))
+        cache.put(first_key, {"body": {"n": -1}, "model": "m0"})
+        handle = cache._file
+        assert handle is not None and not handle.closed
+
+        def writer(tid):
+            barrier.wait()
+            for idx in range(per_thread):
+                digest = cache.digest("cave:/v1", [{"role": "user", "content": f"{tid}-{idx}"}])
+                cache.put(cache.next_key(digest), {"body": {"tid": tid, "idx": idx}, "model": "m1"})
+
+        with ThreadPoolExecutor(max_workers=threads) as pool:
+            futures = [pool.submit(writer, tid) for tid in range(threads)]
+            for future in futures:
+                future.result()
+
+        assert cache._file is handle and not handle.closed
+        assert cache.misses == 1 + threads * per_thread
+
+        # Every put is flushed immediately, so a reader sees all lines before close().
+        reloaded = lr_pipeline.ReplyCache(path)
+        assert len(reloaded._rows) == 1 + threads * per_thread
+        assert reloaded.get(first_key)["body"] == {"n": -1}
+
+    assert cache._file is None
+    assert handle.closed
