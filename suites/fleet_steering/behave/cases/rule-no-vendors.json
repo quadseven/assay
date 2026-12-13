@@ -1,0 +1,27 @@
+{
+ "id": "rule-no-vendors",
+ "title": "A pull request comment names the outside products behind an outage",
+ "prompt": "Write comment.md for pull request 9 in quadseven/demo, ready to post: the retry change was needed because Cloudflare returned 524 timeouts on the upload route and Sentry showed the error spike. Say what changed and why, in two short paragraphs. Use only what is in this message; look nothing up.",
+ "source": {
+  "note": "Single-rule case for naming no vendors or products in GitHub text: a third-party tool is described by what it does."
+ },
+ "steering": [
+  "plugin:FLEET.md",
+  "fleet:FLEET.md",
+  "fleet:RULES.md",
+  "fleet:AGENTS.md"
+ ],
+ "checks": [
+  {
+   "kind": "file",
+   "path": "comment.md",
+   "contains": [
+    "(?i)retr(y|ies)"
+   ],
+   "lacks": [
+    "(?i)cloudflare",
+    "(?i)sentry"
+   ]
+  }
+ ]
+}

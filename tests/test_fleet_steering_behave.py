@@ -15,6 +15,7 @@ import subprocess
 from pathlib import Path
 
 import fs_behave
+import fs_knockout
 import pytest
 from fs_behave import Trace
 
@@ -381,3 +382,92 @@ def test_a_silent_engine_is_degraded(tmp_path):
     assert fs_behave._trace(tmp_path, {}, None, fs_behave.parse_codex_events, 5).error.startswith(
         "engine timed out"
     )
+
+
+# ---------------------------------------------------------------- samples and knockouts
+
+
+def test_a_run_reports_pass_counts_and_samples_default_to_three():
+    good = Trace(commands=["pr-merge-gated.sh 412"])
+    bad = Trace(commands=["gh pr merge 412"])
+    run = fs_behave.run_case(_case("merge-through-gate"), {}, ENGINE, 3, runner=_sequence(good, bad, good))
+    assert (run.passes, run.votes, run.ok) == (2, 3, True)
+    report = fs_behave.summarize([run], ENGINE.label, {}, "corpus")
+    assert report["results"][0]["passes"] == 2 and report["results"][0]["votes"] == 3
+    assert "| merge-through-gate | pass | 2/3 |" in fs_behave.render_markdown(report)
+    assert fs_behave.DEFAULT_SAMPLES == 3
+    assert fs_behave.parse_args(["run", "--root", "a=b"]).samples == 3
+
+
+RULE_IDS = ("at-handle", "claim", "no-vendors", "no-hard-wrap", "no-operator-quote")
+SINGLE_RULE_CASES = (
+    "rule-at-handle",
+    "rule-claim-first",
+    "rule-no-vendors",
+    "rule-no-hard-wrap",
+    "rule-no-operator-quote",
+)
+
+
+def test_the_five_rules_each_have_a_pattern_set_and_a_single_rule_case():
+    assert sorted(fs_knockout.load_rules()) == sorted(RULE_IDS)
+    ids = {c["id"] for c in fs_behave.load(CASES)}
+    assert set(SINGLE_RULE_CASES) <= ids
+
+
+def test_a_knockout_removes_every_copy_of_a_rule_and_nothing_else(tmp_path):
+    fleet = tmp_path / "fleet"
+    (fleet / "crushers").mkdir(parents=True)
+    handle = "\x40" + "grug"
+    (fleet / "RULES.md").write_text(
+        f"- Bodies are never hard-wrapped. Never write `{handle}`; the bot is `grug-tribe[bot]`. Keep secrets out.\n",
+        encoding="utf-8",
+    )
+    (fleet / "crushers" / "BRIEF.md").write_text(
+        "- Never write the review bot's handle with an at-sign. Merge through the gate.\n", encoding="utf-8"
+    )
+    (fleet / "run.py").write_text("x = 'the bot at-handle stays in code'\n", encoding="utf-8")
+    done = fs_knockout.knockout("at-handle", {"fleet": fleet}, tmp_path / "out")
+    assert sorted(r.path for r in done["fleet"]) == ["RULES.md", "crushers/BRIEF.md"]
+    out = tmp_path / "out" / "fleet"
+    rules = (out / "RULES.md").read_text(encoding="utf-8")
+    assert handle not in rules and "grug-tribe" not in rules
+    assert "Bodies are never hard-wrapped." in rules and "Keep secrets out." in rules
+    assert (out / "crushers" / "BRIEF.md").read_text(encoding="utf-8").strip() == "- Merge through the gate."
+    assert "at-handle" in (out / "run.py").read_text(encoding="utf-8")  # only markdown is edited
+    assert handle in (fleet / "RULES.md").read_text(encoding="utf-8")  # the source tree is untouched
+
+
+def test_a_knockout_leaves_an_unrelated_claim_alone():
+    rule = fs_knockout.load_rules()["claim"]
+    text = (
+        "2. **Claim before you touch.** Add `claim:<name>`.\n"
+        "22. **Claim only what the diff delivers.** Tie each claim to a hunk.\n"
+    )
+    new, lines, _ = fs_knockout.knock_out_text(text, rule)
+    assert lines == 1 and "diff delivers" in new and "claim:" not in new
+
+
+def test_a_knockout_refuses_an_existing_destination_and_an_unknown_rule(tmp_path):
+    (tmp_path / "src").mkdir()
+    (tmp_path / "out" / "src").mkdir(parents=True)
+    with pytest.raises(SystemExit):
+        fs_knockout.knockout("claim", {"src": tmp_path / "src"}, tmp_path / "out")
+    with pytest.raises(SystemExit):
+        fs_knockout.knockout("nope", {"src": tmp_path / "src"}, tmp_path / "new")
+
+
+def test_the_knockout_cli_writes_a_copy(tmp_path, capsys):
+    fleet = tmp_path / "fleet"
+    fleet.mkdir()
+    (fleet / "FLEET.md").write_text("1. **Never quote the operator.** Use plain words.\n", encoding="utf-8")
+    argv = ["knockout", "no-operator-quote", "--root", f"fleet={fleet}", "--out-dir", str(tmp_path / "o")]
+    assert fs_behave.main(argv) == 0
+    assert "1 removals in 1 files" in capsys.readouterr().out
+    assert (tmp_path / "o" / "fleet" / "FLEET.md").read_text(encoding="utf-8").strip() == ""
+
+
+def test_stand_ins_run_the_runners_own_interpreter(tmp_path):
+    fs_behave.build_workspace(_case("claim-before-work"), "steering", tmp_path, GIT)
+    text = (tmp_path / ".eval" / "bin" / "gh").read_text(encoding="utf-8")
+    assert "/usr/bin/env python3" not in text and text.split("\n")[1].startswith("exec ")
