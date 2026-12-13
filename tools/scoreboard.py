@@ -98,6 +98,11 @@ def render(suites: list[dict]) -> str:
     the legend defines as NOT RUN -- never as a poor result. A reader supplies
     the harsher reading for free, so it has to be stated."""
     cols = [s["column"] for s in suites]
+    seen_cols: set[str] = set()
+    for col in cols:
+        if col in seen_cols:
+            raise ValueError(f"duplicate scoreboard column: {col!r}")
+        seen_cols.add(col)
     # Keyed on the MODEL alone, never on (model, where). The same model reached
     # by two access paths -- vLLM directly and vLLM through the Anthropic
     # bridge -- is one model, and keying on both split it into two rows that
@@ -105,8 +110,19 @@ def render(suites: list[dict]) -> str:
     by_model: dict[str, dict[str, str]] = {}
     where_of: dict[str, str] = {}
     for s in suites:
+        col = s["column"]
+        seen_models: dict[str, str] = {}
         for m in s["measurements"]:
             model = m["model"]
+            measured = str(m.get("measured") or "")
+            if model in seen_models:
+                prev = seen_models[model]
+                if not prev or not measured or measured <= prev:
+                    raise ValueError(
+                        f"duplicate model {model!r} in column {col!r} "
+                        f"(measured {measured!r} does not supersede {prev!r})"
+                    )
+            seen_models[model] = measured
             # A run that measured the server or the harness instead of the
             # model is VOID: its reason is the cell, and the number it
             # produced is never rendered. Two rows shipped as 0/6 and 3/6
@@ -116,7 +132,7 @@ def render(suites: list[dict]) -> str:
                 cell = f"void: {m['void']}"
             else:
                 cell = m["value"] + (f", {m['detail']}" if m.get("detail") else "")
-            by_model.setdefault(model, {})[s["column"]] = cell
+            by_model.setdefault(model, {})[col] = cell
             # Shortest wins: a longer `where` is the same host plus how it was
             # reached, which belongs in the suite's own results, not here.
             if model not in where_of or len(m["where"]) < len(where_of[model]):
@@ -145,13 +161,20 @@ def render(suites: list[dict]) -> str:
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--check", action="store_true")
-    ap.add_argument("--write", action="store_true")
+    mode = ap.add_mutually_exclusive_group()
+    mode.add_argument("--check", action="store_true")
+    mode.add_argument("--write", action="store_true")
     args = ap.parse_args()
 
     table = render(load_suites())
     for t in load_tables():
-        table += "\n\n" + TABLE_RENDERERS[t["suite"]](t)
+        suite_name = t.get("suite")
+        renderer = TABLE_RENDERERS.get(suite_name)
+        if renderer is None:
+            known = ", ".join(sorted(TABLE_RENDERERS))
+            print(f"unknown table suite {suite_name!r} (known: {known})", file=sys.stderr)
+            return 2
+        table += "\n\n" + renderer(t)
     readme = ROOT / "README.md"
     s = readme.read_text()
 

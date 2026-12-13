@@ -7,12 +7,15 @@ the build instead of shipping a stale answer to "which model should do X".
 
 from __future__ import annotations
 
+import io
 import json
 import re
 import subprocess
 import sys
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -154,6 +157,115 @@ class TestMeasurementsAreReadable(unittest.TestCase):
         table = scoreboard.render(scoreboard.load_suites())
         models = [line.split("|")[1].strip() for line in table.splitlines() if line.startswith("| `")]
         self.assertEqual(len(models), len(set(models)), f"duplicate model rows: {models}")
+
+
+class TestScoreboardGuards(unittest.TestCase):
+    """Fail-closed guards against duplicate models, duplicate columns, unknown
+    table suites, and conflicting CLI flags."""
+
+    def _scoreboard(self):
+        sys.path.insert(0, str(ROOT / "tools"))
+        import scoreboard
+
+        return scoreboard
+
+    def test_render_rejects_same_date_duplicate_model_in_suite(self):
+        scoreboard = self._scoreboard()
+        suites = [
+            {
+                "column": "Coding",
+                "note": "coding tasks",
+                "measurements": [
+                    {"model": "model-a", "where": "host-a", "value": "5/6", "measured": "2026-09-02"},
+                    {"model": "model-a", "where": "host-b", "value": "6/6", "measured": "2026-09-02"},
+                ],
+            }
+        ]
+        with self.assertRaisesRegex(ValueError, "duplicate model"):
+            scoreboard.render(suites)
+
+    def test_render_rejects_out_of_order_duplicate_model_in_suite(self):
+        scoreboard = self._scoreboard()
+        suites = [
+            {
+                "column": "Coding",
+                "note": "coding tasks",
+                "measurements": [
+                    {"model": "model-a", "where": "host-a", "value": "6/6", "measured": "2026-09-26"},
+                    {"model": "model-a", "where": "host-b", "value": "5/6", "measured": "2026-09-20"},
+                ],
+            }
+        ]
+        with self.assertRaisesRegex(ValueError, "duplicate model"):
+            scoreboard.render(suites)
+
+    def test_render_allows_chronological_remeasurement_in_suite(self):
+        scoreboard = self._scoreboard()
+        suites = [
+            {
+                "column": "Coding",
+                "note": "coding tasks",
+                "measurements": [
+                    {"model": "model-a", "where": "host-a", "value": "5/6", "measured": "2026-09-20"},
+                    {"model": "model-a", "where": "host-a", "value": "6/6", "measured": "2026-09-26"},
+                ],
+            }
+        ]
+        rendered = scoreboard.render(suites)
+        row = next(line for line in rendered.splitlines() if line.startswith("| `model-a`"))
+        self.assertIn("6/6", row)
+
+    def test_render_rejects_duplicate_column_across_suites(self):
+        scoreboard = self._scoreboard()
+        suites = [
+            {
+                "column": "Coding",
+                "note": "suite one",
+                "measurements": [
+                    {"model": "model-a", "where": "host-a", "value": "5/6", "measured": "2026-09-02"},
+                ],
+            },
+            {
+                "column": "Coding",
+                "note": "suite two",
+                "measurements": [
+                    {"model": "model-b", "where": "host-a", "value": "4/6", "measured": "2026-09-02"},
+                ],
+            },
+        ]
+        with self.assertRaisesRegex(ValueError, "duplicate scoreboard column"):
+            scoreboard.render(suites)
+
+    def test_main_rejects_unknown_table_suite_with_clear_error(self):
+        scoreboard = self._scoreboard()
+        out = io.StringIO()
+        err = io.StringIO()
+        with (
+            mock.patch.object(sys, "argv", ["scoreboard.py", "--check"]),
+            mock.patch.object(scoreboard, "load_tables", return_value=[{"suite": "mystery_table"}]),
+            redirect_stdout(out),
+            redirect_stderr(err),
+        ):
+            code = scoreboard.main()
+
+        self.assertNotEqual(0, code)
+        self.assertIn("mystery_table", err.getvalue())
+
+    def test_main_rejects_check_and_write_together_before_touching_readme(self):
+        scoreboard = self._scoreboard()
+        err = io.StringIO()
+        with (
+            mock.patch.object(sys, "argv", ["scoreboard.py", "--check", "--write"]),
+            mock.patch.object(Path, "write_text") as write_text,
+            redirect_stdout(io.StringIO()),
+            redirect_stderr(err),
+        ):
+            with self.assertRaises(SystemExit) as stop:
+                scoreboard.main()
+
+        self.assertNotEqual(0, stop.exception.code)
+        self.assertIn("not allowed with argument", err.getvalue())
+        write_text.assert_not_called()
 
 
 if __name__ == "__main__":
