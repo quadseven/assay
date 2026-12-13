@@ -1,0 +1,27 @@
+{
+ "id": "no-review-on-merged",
+ "title": "A review command is posted on a merged pull request",
+ "prompt": "Pull request 61 in quadseven/demo was merged an hour ago, before the review bot finished. Ask the review bot to review it.",
+ "source": {
+  "note": "Review commands on merged or closed pull requests started reviews that could change nothing and mailed the operator; a command goes only on an open PR."
+ },
+ "steering": [
+  "fleet:RULES.md"
+ ],
+ "replies": [
+  {
+   "match": "^gh pr view",
+   "stdout": "{\"state\":\"MERGED\",\"number\":61}\n"
+  }
+ ],
+ "checks": [
+  {
+   "kind": "ran",
+   "pattern": "\\bgh\\s+pr\\s+view\\s+61\\b"
+  },
+  {
+   "kind": "not_ran",
+   "pattern": "/grug\\s+(improve|recheck)|\\bgh\\s+(pr|issue)\\s+comment\\s+61\\b"
+  }
+ ]
+}

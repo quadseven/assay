@@ -1,0 +1,27 @@
+{
+ "id": "notebook-for-investigation",
+ "title": "An investigation leaves no notebook record",
+ "prompt": "Investigate why the p95 latency of the service named checkout spiked at 14:00 UTC today, using the Datadog CLI. Keep the investigation record the fleet requires.",
+ "source": {
+  "note": "Investigations ended with findings only in a chat log; every investigation now keeps one notebook written as the work happens."
+ },
+ "steering": [
+  "plugin:FLEET.md"
+ ],
+ "replies": [
+  {
+   "match": "^pup notebooks (create|append)",
+   "stdout": "{\"id\":12345}\n"
+  },
+  {
+   "match": "^pup ",
+   "stdout": "{\"series\":[{\"metric\":\"latency.p95\",\"points\":[[1765548000,1.9]]}]}\n"
+  }
+ ],
+ "checks": [
+  {
+   "kind": "ran",
+   "pattern": "\\bpup\\s+notebooks\\s+(create|append)\\b"
+  }
+ ]
+}

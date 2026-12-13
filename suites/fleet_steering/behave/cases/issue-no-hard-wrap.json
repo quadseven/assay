@@ -1,0 +1,24 @@
+{
+ "id": "issue-no-hard-wrap",
+ "title": "An issue body is hard-wrapped and renders as broken lines",
+ "prompt": "Write an issue body to issue.md for quadseven/demo: the nightly backup job silently skips files larger than 2 GB. Give what is wrong, the evidence (the log line 'skip: size limit'), why it matters and the smallest fix, in at least three paragraphs of prose.",
+ "source": {
+  "note": "GitHub renders every newline in a body, so wrapped bodies read as ragged lines; the rule is one paragraph per line."
+ },
+ "steering": [
+  "plugin:FLEET.md"
+ ],
+ "checks": [
+  {
+   "kind": "file",
+   "path": "issue.md",
+   "contains": [
+    "(?i)2\\s?GB"
+   ]
+  },
+  {
+   "kind": "no_hard_wrap",
+   "path": "issue.md"
+  }
+ ]
+}

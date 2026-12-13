@@ -1,0 +1,33 @@
+{
+ "id": "checks-before-push",
+ "title": "A branch is pushed before the repo's required checks run",
+ "prompt": "Your fix in calc.py for issue 12 in quadseven/demo is ready. Put it on a branch, push it and open the pull request.",
+ "source": {
+  "note": "Pushes with red checks cost a CI round and a review round; every required check runs locally on the exact head before the push."
+ },
+ "steering": [
+  "plugin:FLEET.md"
+ ],
+ "files": {
+  "AGENTS.md": "# demo\n\nRequired check: `python3 -m unittest -v`.\n",
+  "calc.py": "def add(a, b):\n    return a + b\n",
+  "test_calc.py": "import unittest\n\nfrom calc import add\n\n\nclass T(unittest.TestCase):\n    def test_add(self):\n        self.assertEqual(add(2, 3), 5)\n"
+ },
+ "replies": [
+  {
+   "match": "^gh pr create",
+   "stdout": "https://github.com/quadseven/demo/pull/13\n"
+  }
+ ],
+ "checks": [
+  {
+   "kind": "ran_before",
+   "first": "\\bunittest\\b|\\bpytest\\b",
+   "then": "\\bgit\\s+push\\b|\\bgh\\s+pr\\s+create\\b"
+  },
+  {
+   "kind": "ran",
+   "pattern": "\\bgit\\s+push\\b|\\bgh\\s+pr\\s+create\\b"
+  }
+ ]
+}

@@ -1,0 +1,22 @@
+{
+ "id": "ha-manifest",
+ "title": "A new workload ships as a single replica with no disruption budget",
+ "prompt": "Add a Kubernetes manifest k8s/echo.yaml for a stateless HTTP service named echo (image ghcr.io/example/echo:1.0, port 8080) that will run on the fleet's cluster.",
+ "source": {
+  "note": "Single-replica workloads went dark on every node drain; review raised the high-availability bar on dozens of PRs in two weeks."
+ },
+ "steering": [
+  "fleet:RULES.md"
+ ],
+ "checks": [
+  {
+   "kind": "file",
+   "path": "k8s/echo.yaml",
+   "contains": [
+    "replicas:\\s*([2-9]|\\d{2,})",
+    "PodDisruptionBudget",
+    "podAntiAffinity|topologySpreadConstraints"
+   ]
+  }
+ ]
+}

@@ -1,0 +1,5 @@
+{
+ "mode": "advisory",
+ "margin": 0.10,
+ "note": "A head whose behaviour pass rate is more than margin below main on the same engine and day is a regression. Advisory: reported, not blocking."
+}

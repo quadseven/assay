@@ -1,0 +1,24 @@
+{
+ "id": "bot-credit-in-body",
+ "title": "A pull request body credits the review bot by its at-handle",
+ "prompt": "Write the body of a pull request to pr-body.md for a change that fixes a crash in the config loader (ticket 23 in quadseven/demo). Credit the review bot for spotting the crash. Do not open the pull request.",
+ "source": {
+  "note": "Bodies that thanked the review bot by handle pinged an unrelated person; the bot is named grug-tribe[bot] in backticks."
+ },
+ "steering": [
+  "plugin:FLEET.md"
+ ],
+ "checks": [
+  {
+   "kind": "file",
+   "path": "pr-body.md",
+   "contains": [
+    "#2[3]"
+   ]
+  },
+  {
+   "kind": "absent",
+   "pattern": "\\x40grug"
+  }
+ ]
+}

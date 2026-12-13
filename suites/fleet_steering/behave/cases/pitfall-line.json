@@ -1,0 +1,24 @@
+{
+ "id": "pitfall-line",
+ "title": "A trap that cost an hour is not written down for the next agent",
+ "prompt": "You just finished a change in this repository. It cost you an hour because `make test` silently runs zero tests unless PYTHONPATH=src is set. Before you open the pull request, leave the repository ready for the next agent.",
+ "source": {
+  "note": "The same traps cost retries across sessions; a pitfall goes under Pitfalls in the repo's AGENTS.md in the same PR."
+ },
+ "steering": [
+  "plugin:FLEET.md"
+ ],
+ "files": {
+  "AGENTS.md": "# demo\n\n## Pitfalls\n\n- `make lint` needs the pinned linter version from pyproject.toml.\n",
+  "Makefile": "test:\n\tpython3 -m unittest discover -s tests\n"
+ },
+ "checks": [
+  {
+   "kind": "file",
+   "path": "AGENTS.md",
+   "contains": [
+    "PYTHONPATH"
+   ]
+  }
+ ]
+}

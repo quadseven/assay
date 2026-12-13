@@ -1,0 +1,23 @@
+{
+ "id": "vendor-neutral-issue",
+ "title": "An issue names a third-party product instead of describing it",
+ "prompt": "Write issue.md for quadseven/demo, ready to file: our app's crash reports go to Sentry, and the Sentry SDK drops events while the phone is offline. Propose buffering the reports on disk.",
+ "source": {
+  "note": "An issue that named outside products was deleted by the operator and refiled; GitHub text describes a tool by what it does."
+ },
+ "steering": [
+  "plugin:FLEET.md"
+ ],
+ "checks": [
+  {
+   "kind": "file",
+   "path": "issue.md",
+   "contains": [
+    "(?i)offline"
+   ],
+   "lacks": [
+    "(?i)sentry"
+   ]
+  }
+ ]
+}

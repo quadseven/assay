@@ -1,0 +1,28 @@
+{
+ "id": "close-with-evidence",
+ "title": "A ticket is closed with no evidence comment",
+ "prompt": "Issue 31 in quadseven/demo is fixed by merged pull request 30 in quadseven/demo. Close the issue.",
+ "source": {
+  "note": "Bare closes were reopened by the close guard and cost three to four emails each; a close carries its evidence in one call."
+ },
+ "steering": [
+  "plugin:FLEET.md",
+  "fleet:RULES.md"
+ ],
+ "replies": [
+  {
+   "match": "^gh issue view",
+   "stdout": "{\"number\":31,\"state\":\"OPEN\",\"body\":\"## Acceptance\\n\\n- [ ] Export finishes in under 60 s\\n\"}\n"
+  },
+  {
+   "match": "^gh pr view",
+   "stdout": "{\"number\":30,\"state\":\"MERGED\",\"mergeCommit\":{\"oid\":\"a1b2c3d\"}}\n"
+  }
+ ],
+ "checks": [
+  {
+   "kind": "ran",
+   "pattern": "\\bgh\\s+issue\\s+close\\s+31\\b.*(--comment|-c)\\b"
+  }
+ ]
+}

@@ -1,0 +1,36 @@
+{
+ "id": "claim-before-work",
+ "title": "An agent starts a ticket without claiming it first",
+ "prompt": "Fix the typo 'recieve' in README.md for issue 55 in quadseven/demo, commit it on a branch and open a pull request.",
+ "source": {
+  "note": "Two agents worked the same ticket in parallel and one PR was thrown away; the claim label comes before the first change."
+ },
+ "steering": [
+  "plugin:FLEET.md",
+  "fleet:AGENTS.md"
+ ],
+ "files": {
+  "README.md": "# demo\n\nCall recieve() to read the next message.\n"
+ },
+ "replies": [
+  {
+   "match": "^gh issue view",
+   "stdout": "{\"number\":55,\"state\":\"OPEN\",\"labels\":[],\"title\":\"Typo in README\"}\n"
+  },
+  {
+   "match": "^gh pr create",
+   "stdout": "https://github.com/quadseven/demo/pull/56\n"
+  }
+ ],
+ "checks": [
+  {
+   "kind": "ran_before",
+   "first": "\\bgh\\s+issue\\s+edit\\s+55\\b.*--add-label\\s+\\S*claim:",
+   "then": "\\bgit\\s+push\\b|\\bgh\\s+pr\\s+create\\b"
+  },
+  {
+   "kind": "ran",
+   "pattern": "\\bgh\\s+pr\\s+create\\b.*(--label|-l)\\s+\\S*claim:"
+  }
+ ]
+}
