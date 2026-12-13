@@ -21,7 +21,6 @@ from __future__ import annotations
 import functools
 import logging
 import os
-import re
 import threading
 from collections import OrderedDict
 from collections.abc import Sequence
@@ -199,7 +198,7 @@ def _execute_batch_query(
     parquet_path: str, normalized_queries: Sequence[str], k: int
 ) -> dict[str, tuple[Product, ...]]:
     con = _connection()
-    combined_pattern = "|".join(re.escape(q) for q in normalized_queries)
+    query_list = list(normalized_queries)
     # Materialize name_matched before checking nutriments so DuckDB does not
     # push the nested nutriments filter into the full parquet scan.
     sql = """
@@ -214,8 +213,8 @@ def _execute_batch_query(
             WHERE product_name IS NOT NULL
               AND len(product_name) > 0
               AND list_bool_or(list_transform(
-                  product_name,
-                  x -> regexp_matches(lower(coalesce(x.text, '')), ?)
+                  list_transform(product_name, x -> lower(coalesce(x.text, ''))),
+                  t -> list_bool_or(list_transform(?::VARCHAR[], q -> contains(t, q)))
               ))
         ),
         queries AS (
@@ -247,9 +246,9 @@ def _execute_batch_query(
     """
     params: list[object] = [
         parquet_path,
-        combined_pattern,
-        list(range(len(normalized_queries))),
-        list(normalized_queries),
+        query_list,
+        list(range(len(query_list))),
+        query_list,
         k * 3,
     ]
 
