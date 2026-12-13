@@ -34,6 +34,7 @@ from pathlib import Path
 import fs_corpus
 import fs_engine
 import fs_grade
+import fs_paths
 
 HERE = Path(__file__).resolve().parent
 DEFAULT_BASELINE = HERE / "baseline.json"
@@ -49,15 +50,13 @@ def collect_roots(roots: list[Path]) -> list[fs_grade.File]:
         if not root.is_dir():
             raise SystemExit(f"root is not a directory: {root}")
         for path in sorted(root.rglob("*")):
-            if not path.is_file() or any(part in SKIP_DIRS for part in path.parts):
+            rel = path.relative_to(root)
+            if path.is_symlink() or any(part in SKIP_DIRS for part in rel.parts) or not path.is_file():
                 continue
-            try:
-                if path.stat().st_size > MAX_FILE_BYTES:
-                    continue
-                text = path.read_text(encoding="utf-8")
-            except (UnicodeDecodeError, OSError):
+            text = fs_paths.read_contained_text(root, path, max_bytes=MAX_FILE_BYTES)
+            if text is None:
                 continue
-            files.append(fs_grade.File(root=root.name, path=path.relative_to(root).as_posix(), text=text))
+            files.append(fs_grade.File(root=root.name, path=rel.as_posix(), text=text))
     return files
 
 

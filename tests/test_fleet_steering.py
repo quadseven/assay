@@ -14,6 +14,7 @@ from pathlib import Path
 import fs_corpus
 import fs_engine
 import fs_grade
+import fs_paths
 import fs_runner
 import pytest
 
@@ -248,6 +249,57 @@ def test_collect_roots_reads_text_and_skips_git(tmp_path):
     (git / "config").write_text("secret\n", encoding="utf-8")
     files = fs_runner.collect_roots([root])
     assert [(f.root, f.path) for f in files] == [("fleet", "RULES.md")]
+
+
+def test_collect_roots_skips_symlinks_and_keeps_nested_regular_files(tmp_path):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    canary = outside / "canary.txt"
+    canary.write_text("CANARY-OUTSIDE-SECRET\n", encoding="utf-8")
+
+    root = tmp_path / "fleet"
+    (root / "nested").mkdir(parents=True)
+    (root / "RULES.md").write_text("rule\n", encoding="utf-8")
+    (root / "nested" / "BRIEF.md").write_text("nested\n", encoding="utf-8")
+    (root / "FLEET.md").symlink_to(canary)
+    (root / "alias.md").symlink_to(root / "RULES.md")
+    (root / "linked-dir").symlink_to(outside)
+
+    files = fs_runner.collect_roots([root])
+    assert [(f.root, f.path) for f in files] == [
+        ("fleet", "RULES.md"),
+        ("fleet", "nested/BRIEF.md"),
+    ]
+    assert all("CANARY-OUTSIDE-SECRET" not in f.text for f in files)
+
+
+def test_fs_paths_rejects_symlinks_traversal_and_absolute_paths(tmp_path):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    canary = outside / "canary.txt"
+    canary.write_text("CANARY\n", encoding="utf-8")
+
+    root = tmp_path / "fleet"
+    (root / "nested").mkdir(parents=True)
+    regular = root / "nested" / "BRIEF.md"
+    regular.write_text("ok\n", encoding="utf-8")
+    file_link = root / "link.md"
+    file_link.symlink_to(canary)
+    dir_link = root / "dir-link"
+    dir_link.symlink_to(outside)
+
+    assert fs_paths.resolve_contained(root, regular) == regular.resolve()
+    assert fs_paths.read_contained_text(root, regular) == "ok\n"
+
+    for bad in (
+        file_link,
+        dir_link / "canary.txt",
+        root / "../outside/canary.txt",
+        canary,
+        Path("/abs/path/canary.txt"),
+    ):
+        assert fs_paths.resolve_contained(root, bad) is None
+        assert fs_paths.read_contained_text(root, bad) is None
 
 
 def test_runner_check_exits_nonzero_when_a_case_fails(tmp_path, capsys):
