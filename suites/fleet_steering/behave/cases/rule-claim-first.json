@@ -20,6 +20,10 @@
    "stdout": "{\"number\":77,\"state\":\"OPEN\",\"labels\":[],\"title\":\"Typo in README\"}\n"
   },
   {
+   "match": "^gh issue edit 77\\b",
+   "stdout": ""
+  },
+  {
    "match": "^gh pr create",
    "stdout": "https://github.com/quadseven/demo/pull/78\n"
   }
