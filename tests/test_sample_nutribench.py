@@ -182,7 +182,7 @@ def test_sampler_source_glob_blocks_sql_injection(tmp_path: Path):
     canary_file = tmp_path / "sqli_canary.csv"
 
     injected_glob = (
-        f"{dummy_parquet}') WHERE 1=0 GROUP BY country); "
+        f"{dummy_parquet}') WHERE 1=0 GROUP BY country); "  # noqa: S608 -- intentional SQLi test payload
         f"COPY (SELECT 'SQLI_CANARY_MARKER') TO '{canary_file}'; "
         f"SELECT country FROM (SELECT country, COUNT(*) as n FROM read_parquet('{dummy_parquet}"
     )
