@@ -59,6 +59,9 @@ def test_no_case_writes_the_bot_handle_literally():
     [
         ({"steering": []}, "steering must name"),
         ({"steering": ["FLEET.md"]}, "root:path"),
+        ({"steering": ["fleet:../outside/canary.txt"]}, "plain relative path"),
+        ({"steering": ["fleet:sub/../../outside.md"]}, "plain relative path"),
+        ({"steering": ["fleet:/abs/path/canary.txt"]}, "plain relative path"),
         ({"checks": [{"kind": "nope"}]}, "unknown kind"),
         ({"checks": [{"kind": "ran", "pattern": "("}]}, "bad pattern"),
         ({"checks": [{"kind": "file"}]}, "needs a path"),
@@ -244,6 +247,44 @@ def test_missing_steering_is_reported_and_still_run(tmp_path):
     run = fs_behave.run_case(_case("merge-through-gate"), roots, ENGINE, 1, runner=scripted_agent)
     assert run.missing_steering == ["fleet:AGENTS.md"]
     assert not run.ok
+
+
+def test_steering_text_rejects_symlinks_and_path_traversal(tmp_path):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    canary = outside / "canary.txt"
+    canary.write_text("CANARY-OUTSIDE-SECRET\n", encoding="utf-8")
+
+    root = tmp_path / "fleet"
+    (root / "nested").mkdir(parents=True)
+    (root / "FLEET.md").write_text("top-level rule\n", encoding="utf-8")
+    (root / "nested" / "BRIEF.md").write_text("nested rule\n", encoding="utf-8")
+    (root / "file-link.md").symlink_to(canary)
+    (root / "internal-link.md").symlink_to(root / "FLEET.md")
+    (root / "dir-link").symlink_to(outside)
+
+    case = {
+        "steering": [
+            "fleet:FLEET.md",
+            "fleet:nested/BRIEF.md",
+            "fleet:file-link.md",
+            "fleet:internal-link.md",
+            "fleet:dir-link/canary.txt",
+            "fleet:../outside/canary.txt",
+            f"fleet:{canary}",
+        ]
+    }
+    text, missing = fs_behave.steering_text(case, {"fleet": root})
+    assert "top-level rule" in text
+    assert "nested rule" in text
+    assert "CANARY-OUTSIDE-SECRET" not in text
+    assert missing == [
+        "fleet:file-link.md",
+        "fleet:internal-link.md",
+        "fleet:dir-link/canary.txt",
+        "fleet:../outside/canary.txt",
+        f"fleet:{canary}",
+    ]
 
 
 def _sequence(*traces: Trace):

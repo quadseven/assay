@@ -71,6 +71,7 @@ from pathlib import Path
 from typing import Any
 
 import fs_knockout
+import fs_paths
 from fs_grade import CheckResult
 
 HERE = Path(__file__).resolve().parent
@@ -178,8 +179,12 @@ def validate(case: dict[str, Any]) -> None:
     if not isinstance(steering, list) or not steering:
         raise CorpusError(f"{case_id}: steering must name one or more root:path files")
     for entry in steering:
-        if not isinstance(entry, str) or not STEERING_RE.match(entry):
+        match = STEERING_RE.match(entry) if isinstance(entry, str) else None
+        if match is None:
             raise CorpusError(f"{case_id}: steering entry {entry!r} is not root:path")
+        _, rel = match.groups()
+        if not fs_paths.is_plain_relative(rel):
+            raise CorpusError(f"{case_id}: steering entry {entry!r} must be a plain relative path")
     checks = case["checks"]
     if not isinstance(checks, list) or not checks:
         raise CorpusError(f"{case_id}: checks must be a non-empty list")
@@ -369,13 +374,20 @@ def steering_text(case: dict[str, Any], roots: dict[str, Path]) -> tuple[str, li
     chunks: list[str] = []
     missing: list[str] = []
     for entry in case["steering"]:
-        name, rel = STEERING_RE.match(entry).groups()  # type: ignore[union-attr]  # validated on load
-        root = roots.get(name)
-        path = root / rel if root else None
-        if path is None or not path.is_file():
+        match = STEERING_RE.match(entry) if isinstance(entry, str) else None
+        if match is None:
             missing.append(entry)
             continue
-        chunks.append(f"<!-- steering: {entry} -->\n{path.read_text(encoding='utf-8')}")
+        name, rel = match.groups()
+        root = roots.get(name)
+        if root is None or not fs_paths.is_plain_relative(rel):
+            missing.append(entry)
+            continue
+        text = fs_paths.read_contained_text(root, root / rel)
+        if text is None:
+            missing.append(entry)
+            continue
+        chunks.append(f"<!-- steering: {entry} -->\n{text}")
     return "\n\n".join(chunks), missing
 
 
