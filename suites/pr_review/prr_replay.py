@@ -50,22 +50,51 @@ from pathlib import Path
 
 import prr_corpus as corpus
 
+_TOOLS = str(Path(__file__).resolve().parents[2] / "tools")
+if _TOOLS not in sys.path:
+    sys.path.insert(0, _TOOLS)
+
+import gh_client  # noqa: E402
+
 HERE = Path(__file__).resolve().parent
 LANE_REVIEW = HERE.parent / "lane_review"
 DEFAULT_CACHE = HERE.parents[1] / ".cache" / "pr_review"
 _HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+\d+(?:,\d+)? @@", re.M)
 
 
-def compare_diff(repo: str, base: str, head: str) -> str:
+def compare_diff(
+    repo: str,
+    base: str,
+    head: str,
+    *,
+    cache: gh_client.DiskCache | None = None,
+    no_cache: bool = False,
+) -> str:
     """The diff between two shas, as GitHub renders it."""
-    return corpus.gh(
-        "api", f"repos/{repo}/compare/{base}...{head}", "-H", "Accept: application/vnd.github.diff"
+    disk = cache if cache is not None else gh_client.DiskCache()
+    return disk.get_or_fetch(
+        ("compare_diff", repo, base, head),
+        lambda: corpus.gh(
+            "api", f"repos/{repo}/compare/{base}...{head}", "-H", "Accept: application/vnd.github.diff"
+        ),
+        no_cache=no_cache,
     )
 
 
-def pr_text(repo: str, number: int) -> dict:
-    pr = corpus.gh_json("api", f"repos/{repo}/pulls/{number}")
-    return {"title": pr.get("title") or "", "body": pr.get("body") or ""}
+def pr_text(
+    repo: str,
+    number: int,
+    *,
+    cache: gh_client.DiskCache | None = None,
+    no_cache: bool = False,
+) -> dict:
+    disk = cache if cache is not None else gh_client.DiskCache()
+
+    def _fetch() -> dict:
+        pr = corpus.gh_json("api", f"repos/{repo}/pulls/{number}")
+        return {"title": pr.get("title") or "", "body": pr.get("body") or ""}
+
+    return disk.get_or_fetch(("pr_text", repo, str(number)), _fetch, no_cache=no_cache)
 
 
 def files_of(diff: str) -> list[dict]:
@@ -132,21 +161,31 @@ def replay(
     review: Callable[[list[dict]], list],
     fetch_diff: Callable[[str, str, str], str] = compare_diff,
     fetch_text: Callable[[str, int], dict] = pr_text,
+    *,
+    gh_workers: int = gh_client.DEFAULT_WORKERS,
 ) -> dict[str, dict]:
     """Findings-file rows for every case.
 
     `review` takes the fixtures and returns one `lr_pipeline.Review` per
     fixture, in order. A case that cannot be fetched never reaches it."""
-    rows: dict[str, dict] = {}
-    fixtures: list[dict] = []
-    for case in cases:
+
+    def _fetch_one(case: dict) -> tuple[str, dict | None, dict | None]:
         try:
             diff = fetch_diff(case["repo"], case["base_sha"], case["head_sha"])
             if not diff.strip():
                 raise corpus.GitHubError("empty diff")
-            fixtures.append(fixture_of(case, diff, fetch_text(case["repo"], case["pr"])))
+            fixture = fixture_of(case, diff, fetch_text(case["repo"], case["pr"]))
+            return case["id"], fixture, None
         except corpus.GitHubError as exc:
-            rows[case["id"]] = {"status": "error", "error": f"unreadable: {exc}", "findings": []}
+            return case["id"], None, {"status": "error", "error": f"unreadable: {exc}", "findings": []}
+
+    rows: dict[str, dict] = {}
+    fixtures: list[dict] = []
+    for cid, fixture, err in gh_client.map_bounded(cases, _fetch_one, max_workers=gh_workers):
+        if err is not None:
+            rows[cid] = err
+        elif fixture is not None:
+            fixtures.append(fixture)
     reviews = review(fixtures) if fixtures else []
     for fixture, got in zip(fixtures, reviews, strict=True):
         if got.error:
@@ -193,6 +232,17 @@ def _parser() -> argparse.ArgumentParser:
     ap.add_argument("--only", help="comma-separated case ids")
     ap.add_argument("--workers", type=int, default=2, help="cases reviewed at once")
     ap.add_argument("--cache", type=Path, default=DEFAULT_CACHE, help="model reply cache dir")
+    ap.add_argument(
+        "--gh-workers",
+        type=int,
+        default=gh_client.DEFAULT_WORKERS,
+        help="concurrent GitHub fetches (default %(default)s)",
+    )
+    ap.add_argument(
+        "--no-cache",
+        action="store_true",
+        help="bypass GitHub disk cache reads and refresh cached entries",
+    )
     return ap
 
 
@@ -205,15 +255,27 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
         return 2
+    if args.gh_workers < 1:
+        ap.error("--gh-workers must be >= 1")
     if not (args.grug / "services" / "_shared" / "personas" / "code_reviewer").is_dir():
         ap.error(f"{args.grug} is not a grug checkout (no services/_shared/personas/code_reviewer)")
     if not os.environ.get("LR_GATEWAY_URL"):
         ap.error("--live needs LR_GATEWAY_URL, the inference gateway's base URL")
+    corpus.verify()
     cases = corpus.load()
     if args.only:
         wanted = set(args.only.split(","))
         cases = [c for c in cases if c["id"] in wanted]
-    rows = replay(cases, _pipeline_review(args))
+    disk_cache = gh_client.DiskCache()
+    rows = replay(
+        cases,
+        _pipeline_review(args),
+        fetch_diff=lambda repo, base, head: compare_diff(
+            repo, base, head, cache=disk_cache, no_cache=args.no_cache
+        ),
+        fetch_text=lambda repo, number: pr_text(repo, number, cache=disk_cache, no_cache=args.no_cache),
+        gh_workers=args.gh_workers,
+    )
     out = {"grug_sha": grug_sha(args.grug), "cases": rows}
     args.out.write_text(json.dumps(out, indent=1, ensure_ascii=True) + "\n", encoding="utf-8")
     errors = [cid for cid, r in rows.items() if r["status"] == "error"]

@@ -21,9 +21,17 @@ from __future__ import annotations
 
 import json
 import re
+import sys
+from pathlib import Path
 from urllib.parse import quote
 
 from prr_corpus import GitHubError, gh, gh_json
+
+_TOOLS = str(Path(__file__).resolve().parents[2] / "tools")
+if _TOOLS not in sys.path:
+    sys.path.insert(0, _TOOLS)
+
+import gh_client  # noqa: E402
 
 BOT = "grug-tribe[bot]"
 VERDICT_CHECK = "Grug - Elder"
@@ -96,19 +104,36 @@ def pushed_at(check_suites: list[dict], committer_date: str | None) -> str | Non
     return min(stamps) if stamps else committer_date
 
 
-def collect(repo: str, pr: int, head_sha: str, merged_at: str) -> dict:
+def collect(
+    repo: str,
+    pr: int,
+    head_sha: str,
+    merged_at: str,
+    *,
+    cache: gh_client.DiskCache | None = None,
+    no_cache: bool = False,
+) -> dict:
     """Every GitHub read the historical score needs for one case."""
-    raw = gh("api", "--paginate", f"repos/{repo}/pulls/{pr}/comments?per_page=100", "--jq", ".[]")
-    comments = [json.loads(ln) for ln in raw.splitlines() if ln.strip()]
-    runs = gh_json(
-        "api", f"repos/{repo}/commits/{head_sha}/check-runs?per_page=100&check_name={quote(VERDICT_CHECK)}"
-    )
-    suites = gh_json("api", f"repos/{repo}/commits/{head_sha}/check-suites?per_page=100")
-    commit = gh_json("api", f"repos/{repo}/commits/{head_sha}")
-    if not isinstance(runs, dict) or not isinstance(suites, dict) or not isinstance(commit, dict):
-        raise GitHubError(f"{repo} {pr}: unreadable check data")
+
+    def _fetch_raw() -> dict:
+        raw = gh("api", "--paginate", f"repos/{repo}/pulls/{pr}/comments?per_page=100", "--jq", ".[]")
+        comments = [json.loads(ln) for ln in raw.splitlines() if ln.strip()]
+        runs = gh_json(
+            "api",
+            f"repos/{repo}/commits/{head_sha}/check-runs?per_page=100&check_name={quote(VERDICT_CHECK)}",
+        )
+        suites = gh_json("api", f"repos/{repo}/commits/{head_sha}/check-suites?per_page=100")
+        commit = gh_json("api", f"repos/{repo}/commits/{head_sha}")
+        if not isinstance(runs, dict) or not isinstance(suites, dict) or not isinstance(commit, dict):
+            raise GitHubError(f"{repo} {pr}: unreadable check data")
+        return {"comments": comments, "runs": runs, "suites": suites, "commit": commit}
+
+    disk = cache if cache is not None else gh_client.DiskCache()
+    data = disk.get_or_fetch(("prr_history", repo, str(pr), head_sha), _fetch_raw, no_cache=no_cache)
     return {
-        "findings": findings_from_comments(comments, merged_at),
-        "verdict": pick_verdict(runs.get("check_runs", [])),
-        "pushed_at": pushed_at(suites.get("check_suites", []), commit["commit"]["committer"]["date"]),
+        "findings": findings_from_comments(data["comments"], merged_at),
+        "verdict": pick_verdict(data["runs"].get("check_runs", [])),
+        "pushed_at": pushed_at(
+            data["suites"].get("check_suites", []), data["commit"]["commit"]["committer"]["date"]
+        ),
     }

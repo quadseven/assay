@@ -24,51 +24,73 @@ import argparse
 import json
 import subprocess
 import sys
+import threading
 import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import lanes_score
 
+_TOOLS = str(Path(__file__).resolve().parents[2] / "tools")
+if _TOOLS not in sys.path:
+    sys.path.insert(0, _TOOLS)
+
+import gh_client  # noqa: E402
+
 HERE = Path(__file__).resolve().parent
 RESULTS = HERE / "results"
 DEFAULT_BOT = "grug-tribe[bot]"
 LIMIT = "1000"
 GH_ATTEMPTS = 3
-TRANSIENT_GH_ERRORS = (
-    "HTTP 500:",
-    "HTTP 502:",
-    "HTTP 503:",
-    "HTTP 504:",
-    "unexpected end of JSON input",
-)
 
 
 def gh(*args: str) -> str:
-    for attempt in range(GH_ATTEMPTS):
-        proc = subprocess.run(["gh", *args], capture_output=True, text=True)
-        if proc.returncode == 0:
-            return proc.stdout
-        error = proc.stderr.strip()
-        retryable = any(marker in error for marker in TRANSIENT_GH_ERRORS)
-        if retryable and attempt + 1 < GH_ATTEMPTS:
-            time.sleep(0.5 * (2**attempt))
-            continue
-        raise SystemExit(f"gh {' '.join(args[:3])} failed: {error}")
-    raise AssertionError("unreachable")
+    try:
+        return gh_client.gh(
+            *args,
+            attempts=GH_ATTEMPTS,
+            run_fn=subprocess.run,
+            sleep_fn=time.sleep,
+        )
+    except gh_client.GitHubError as exc:
+        raise SystemExit(str(exc)) from exc
 
 
 def gh_json(*args: str):
-    return json.loads(gh(*args) or "null")
+    try:
+        return gh_client.gh_json(
+            *args,
+            attempts=GH_ATTEMPTS,
+            run_fn=subprocess.run,
+            sleep_fn=time.sleep,
+        )
+    except gh_client.GitHubError as exc:
+        raise SystemExit(str(exc)) from exc
 
 
-def collect_repo(repo: str, since: str, bot: str) -> dict:
-    visibility = gh_json("repo", "view", repo, "--json", "isPrivate")
+def collect_repo(
+    repo: str,
+    since: str,
+    bot: str,
+    *,
+    gh_workers: int = gh_client.DEFAULT_WORKERS,
+    semaphore: threading.Semaphore | None = None,
+) -> dict:
+    if gh_workers < 1:
+        raise ValueError("gh_workers must be >= 1")
+    sem = semaphore if semaphore is not None else threading.Semaphore(gh_workers)
+
+    def _guarded(fn, *args: str):
+        with sem:
+            return fn(*args)
+
+    visibility = _guarded(gh_json, "repo", "view", repo, "--json", "isPrivate")
     if not isinstance(visibility, dict) or not isinstance(visibility.get("isPrivate"), bool):
         raise ValueError("gh repo view did not return repository visibility")
     private = visibility["isPrivate"]
     search = f"updated:>={since[:10]}"
-    prs = gh_json(
+    fields = "number,title,body,comments,createdAt,url"
+    pr_args = (
         "pr",
         "list",
         "-R",
@@ -82,9 +104,7 @@ def collect_repo(repo: str, since: str, bot: str) -> dict:
         "--json",
         "number,title,headRefName,body,state,createdAt,mergedAt,url",
     )
-    prs = [p for p in prs if (p.get("headRefName") or "").startswith("loom/")]
-    fields = "number,title,body,comments,createdAt,url"
-    tickets = gh_json(
+    ticket_args = (
         "issue",
         "list",
         "-R",
@@ -100,28 +120,46 @@ def collect_repo(repo: str, since: str, bot: str) -> dict:
         "--json",
         fields,
     )
+    prs_raw, tickets = gh_client.map_bounded(
+        [pr_args, ticket_args],
+        lambda call_args: _guarded(gh_json, *call_args),
+        max_workers=min(2, gh_workers),
+    )
+    prs = [p for p in prs_raw if (p.get("headRefName") or "").startswith("loom/")]
     have = {t["number"] for t in tickets}
+    missing_issues: list[int] = []
     for p in prs:
         f = lanes_score.parse_footer(p.get("body"))
         if f and f["issue"] and f["issue"][0] == repo and f["issue"][1] not in have:
-            tickets.append(gh_json("issue", "view", str(f["issue"][1]), "-R", repo, "--json", fields))
+            missing_issues.append(f["issue"][1])
             have.add(f["issue"][1])
-    reviews = {}
-    for p in prs:
-        out = gh(
+    if missing_issues:
+        fetched = gh_client.map_bounded(
+            missing_issues,
+            lambda num: _guarded(gh_json, "issue", "view", str(num), "-R", repo, "--json", fields),
+            max_workers=gh_workers,
+        )
+        tickets.extend(fetched)
+
+    def _fetch_comments(p: dict) -> tuple[str, list[dict]]:
+        out = _guarded(
+            gh,
             "api",
             "--paginate",
             f"repos/{repo}/pulls/{p['number']}/comments",
             "--jq",
             ".[] | {login: .user.login, body: .body, reply: .in_reply_to_id}",
         )
-        reviews[str(p["number"])] = [
+        items = [
             c for c in (json.loads(line) for line in out.splitlines() if line.strip()) if c["login"] == bot
         ]
+        return str(p["number"]), items
+
+    reviews = dict(gh_client.map_bounded(prs, _fetch_comments, max_workers=gh_workers))
     return {"repo": repo, "private": private, "prs": prs, "tickets": tickets, "reviews": reviews}
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--repo", action="append", default=[], help="owner/name; repeat for each repo")
     ap.add_argument("--days", type=int, default=7, help="window length, ending now (default 7)")
@@ -134,7 +172,15 @@ def main() -> int:
     )
     ap.add_argument("--rescore", type=Path, help="score a saved collection instead of reading GitHub")
     ap.add_argument("--out", type=Path, default=RESULTS / "scoreboard.json")
-    args = ap.parse_args()
+    ap.add_argument(
+        "--gh-workers",
+        type=int,
+        default=gh_client.DEFAULT_WORKERS,
+        help="concurrent GitHub reads (default %(default)s)",
+    )
+    args = ap.parse_args(argv)
+    if args.gh_workers < 1:
+        ap.error("--gh-workers must be >= 1")
     trusted = set(args.trusted_author) if args.trusted_author else None
 
     if args.rescore:
@@ -150,7 +196,12 @@ def main() -> int:
             now.strftime("%Y-%m-%dT%H:%M:%SZ"),
         )
         measured, bot = now.date().isoformat(), args.bot
-        repos = [collect_repo(r, window[0], bot) for r in args.repo]
+        sem = threading.Semaphore(args.gh_workers)
+        repos = gh_client.map_bounded(
+            args.repo,
+            lambda r: collect_repo(r, window[0], bot, gh_workers=args.gh_workers, semaphore=sem),
+            max_workers=args.gh_workers,
+        )
         RESULTS.mkdir(exist_ok=True)
         raw = RESULTS / f"collected-{measured}.json"
         raw.write_text(

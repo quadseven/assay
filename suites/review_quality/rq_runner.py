@@ -18,6 +18,7 @@ import asyncio
 import json
 import os
 import statistics
+import sys
 import time
 import uuid
 from pathlib import Path
@@ -27,6 +28,12 @@ import rq_corpus
 import rq_grade
 import rq_history
 import rq_recommend
+
+_TOOLS = str(Path(__file__).resolve().parents[2] / "tools")
+if _TOOLS not in sys.path:
+    sys.path.insert(0, _TOOLS)
+
+import gh_client  # noqa: E402
 
 URL = "https://opencode.ai/zen/go/v1/chat/completions"
 TIMEOUT_S = 45.0
@@ -309,6 +316,17 @@ def _args() -> argparse.Namespace:
         help="also run the real pull requests of suites/pr_review/cases.json (diffs read with gh)",
     )
     ap.add_argument(
+        "--gh-workers",
+        type=int,
+        default=gh_client.DEFAULT_WORKERS,
+        help="concurrent GitHub reads in --historical mode (default %(default)s)",
+    )
+    ap.add_argument(
+        "--no-cache",
+        action="store_true",
+        help="bypass GitHub disk cache reads and refresh cached entries",
+    )
+    ap.add_argument(
         "--price",
         action="append",
         default=[],
@@ -328,7 +346,10 @@ def _args() -> argparse.Namespace:
         default="",
         help="use this file as the system prompt (e.g. a reviewer's real prompt, kept out of this repo)",
     )
-    return ap.parse_args()
+    args = ap.parse_args()
+    if args.gh_workers < 1:
+        ap.error("--gh-workers must be >= 1")
+    return args
 
 
 def _check_plan(names: list[str], reps: int, cases: list[rq_corpus.Case], max_share: float) -> None:
@@ -362,7 +383,7 @@ def main() -> None:
     sizes = args.sizes.split(",")
     cases = [c for c in rq_corpus.build_corpus() if c.size in sizes]
     if args.historical:
-        cases += rq_history.load_cases()
+        cases += rq_history.load_cases(gh_workers=args.gh_workers, no_cache=args.no_cache)
     _check_plan(names, args.reps, cases, args.max_plan_share)
     system = Path(args.system_file).read_text() if args.system_file else SYSTEM
     if args.warmup:

@@ -40,6 +40,12 @@ from pathlib import Path
 import prr_corpus as corpus
 import prr_score as score
 
+_TOOLS = str(Path(__file__).resolve().parents[2] / "tools")
+if _TOOLS not in sys.path:
+    sys.path.insert(0, _TOOLS)
+
+import gh_client  # noqa: E402
+
 HERE = Path(__file__).resolve().parent
 RESULTS = HERE / "results"
 
@@ -84,10 +90,22 @@ def grade(raw_case: dict, observed: dict, params: dict) -> score.CaseResult:
     return score.CaseResult(case=case, score=s, verdict_seconds=observed.get("verdict_seconds"))
 
 
-def observe_history(raw_case: dict) -> dict:
+def observe_history(
+    raw_case: dict,
+    *,
+    cache: gh_client.DiskCache | None = None,
+    no_cache: bool = False,
+) -> dict:
     import prr_history
 
-    got = prr_history.collect(raw_case["repo"], raw_case["pr"], raw_case["head_sha"], raw_case["merged_at"])
+    got = prr_history.collect(
+        raw_case["repo"],
+        raw_case["pr"],
+        raw_case["head_sha"],
+        raw_case["merged_at"],
+        cache=cache,
+        no_cache=no_cache,
+    )
     verdict = got["verdict"]
     if verdict is None and not got["findings"]:
         return {"status": "unreviewed", "findings": [], "verdict": None, "pushed_at": got["pushed_at"]}
@@ -138,21 +156,31 @@ def case_record(raw: dict, observed: dict, result: score.CaseResult) -> dict:
     return rec
 
 
-def run(cases: list[dict], observe, params: dict) -> tuple[list[dict], list[score.CaseResult], list[str]]:
-    records, results, errors = [], [], []
-    for raw in cases:
+def run(
+    cases: list[dict],
+    observe,
+    params: dict,
+    *,
+    workers: int = 1,
+) -> tuple[list[dict], list[score.CaseResult], list[str]]:
+    def _one(raw: dict) -> tuple[dict, score.CaseResult, str | None]:
+        err: str | None = None
         try:
             observed = observe(raw)
         except (corpus.GitHubError, KeyError, ValueError) as exc:
-            errors.append(f"{raw['id']}: {exc}")
+            err = f"{raw['id']}: {exc}"
             observed = {"status": "error", "findings": []}
         else:
             if observed.get("status") == "error":
                 # A replay that could not review the case: reported, never a miss.
-                errors.append(f"{raw['id']}: {observed.get('error', 'review failed')}")
+                err = f"{raw['id']}: {observed.get('error', 'review failed')}"
         result = grade(raw, observed, params)
-        records.append(case_record(raw, observed, result))
-        results.append(result)
+        return case_record(raw, observed, result), result, err
+
+    outcomes = gh_client.map_bounded(cases, _one, max_workers=workers)
+    records = [rec for rec, _, _ in outcomes]
+    results = [res for _, res, _ in outcomes]
+    errors = [err for _, _, err in outcomes if err is not None]
     return records, results, errors
 
 
@@ -196,15 +224,34 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--pr-threshold", default="high")
     ap.add_argument("--slack", type=int, default=3)
     ap.add_argument("--out", type=Path)
+    ap.add_argument(
+        "--gh-workers",
+        type=int,
+        default=gh_client.DEFAULT_WORKERS,
+        help="concurrent GitHub reads in --historical mode (default %(default)s)",
+    )
+    ap.add_argument(
+        "--no-cache",
+        action="store_true",
+        help="bypass GitHub disk cache reads and refresh cached entries",
+    )
     args = ap.parse_args(argv)
     if args.rescore:
         return rescore(args.rescore)
+    if args.gh_workers < 1:
+        ap.error("--gh-workers must be >= 1")
     if not args.out or not args.grug_sha:
         ap.error("--out and --grug-sha are required to record a run")
     params = {"threshold": args.threshold, "pr_threshold": args.pr_threshold, "slack": args.slack}
 
     if args.historical:
-        observe = observe_history
+        corpus.verify()
+        disk_cache = gh_client.DiskCache()
+
+        def observe(raw: dict) -> dict:
+            return observe_history(raw, cache=disk_cache, no_cache=args.no_cache)
+
+        workers = args.gh_workers
     else:
         replay = json.loads(args.findings.read_text(encoding="utf-8"))["cases"]
 
@@ -214,8 +261,10 @@ def main(argv: list[str] | None = None) -> int:
                 return {"status": "not-replayed", "findings": []}
             return {"status": "scored", **got}
 
+        workers = 1
+
     public_cases = corpus.load()
-    records, results, errors = run(public_cases, observe, params)
+    records, results, errors = run(public_cases, observe, params, workers=workers)
     out = {
         "suite": "pr_review",
         "mode": "historical" if args.historical else "replay",
@@ -227,7 +276,9 @@ def main(argv: list[str] | None = None) -> int:
         "cases": records,
     }
     if args.private and corpus.PRIVATE_CASES.exists():
-        p_records, p_results, p_errors = run(corpus.load(corpus.PRIVATE_CASES), observe, params)
+        p_records, p_results, p_errors = run(
+            corpus.load(corpus.PRIVATE_CASES), observe, params, workers=workers
+        )
         errors += [f"private case {i + 1}: read failed" for i, _ in enumerate(p_errors)]
         out["summary"]["private_overlay"] = summary_block(p_results)
         private_out = RESULTS / f"collected-private-{out['date']}.json"
