@@ -186,3 +186,250 @@ def test_concurrent_cache_misses_never_share_the_connection_at_once(monkeypatch)
         t.join()
     off_parquet.clear_search_cache()
     assert peak[0] == 1
+
+
+def _write_rich_parquet(path: Path) -> None:
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            """
+            CREATE TABLE items (
+                product_name STRUCT(lang VARCHAR, text VARCHAR)[],
+                brands VARCHAR,
+                code VARCHAR,
+                nutriments STRUCT(name VARCHAR, "100g" DOUBLE)[]
+            )
+            """
+        )
+        records = [
+            # Multi-language: English is in slot 2 (not slot 1)
+            (
+                [
+                    {"lang": "fr", "text": "Sucre Brun Bio"},
+                    {"lang": "en", "text": "Organic Brown Sugar"},
+                ],
+                "SweetCo",
+                "2001",
+                [
+                    {"name": "energy-kcal", "100g": 380.0},
+                    {"name": "proteins", "100g": 0.1},
+                    {"name": "carbohydrates", "100g": 98.0},
+                    {"name": "fat", "100g": 0.0},
+                ],
+            ),
+            # Empty brand -> defaults to " -- "
+            (
+                [{"lang": "en", "text": "Fresh Broccoli Florets"}],
+                "",
+                "2002",
+                [
+                    {"name": "energy-kcal", "100g": 34.0},
+                    {"name": "proteins", "100g": 2.8},
+                    {"name": "carbohydrates", "100g": 6.6},
+                    {"name": "fat", "100g": 0.4},
+                ],
+            ),
+            # NULL nutriments -> must be excluded
+            (
+                [{"lang": "en", "text": "Broccoli No Nutrients"}],
+                "NoNutr",
+                "2003",
+                None,
+            ),
+            # Zero kcal -> must be excluded
+            (
+                [{"lang": "en", "text": "Zero Cal Carrots"}],
+                "DietCo",
+                "2004",
+                [
+                    {"name": "energy-kcal", "100g": 0.0},
+                    {"name": "proteins", "100g": 0.0},
+                ],
+            ),
+            (
+                [{"lang": "en", "text": "Baby Carrots"}],
+                "FarmCo",
+                "2005",
+                [
+                    {"name": "energy-kcal", "100g": 41.0},
+                    {"name": "proteins", "100g": 0.9},
+                    {"name": "carbohydrates", "100g": 9.6},
+                    {"name": "fat", "100g": 0.2},
+                ],
+            ),
+            # Shared barcode across two keywords (e.g. "chicken" and "rice")
+            (
+                [{"lang": "en", "text": "Chicken Rice Bowl"}],
+                "BowlCo",
+                "2006",
+                [
+                    {"name": "energy-kcal", "100g": 180.0},
+                    {"name": "proteins", "100g": 15.0},
+                    {"name": "carbohydrates", "100g": 20.0},
+                    {"name": "fat", "100g": 4.0},
+                ],
+            ),
+            (
+                [{"lang": "en", "text": "Garden Peas"}],
+                "GreenCo",
+                "2007",
+                [
+                    {"name": "energy-kcal", "100g": 81.0},
+                    {"name": "proteins", "100g": 5.4},
+                    {"name": "carbohydrates", "100g": 14.5},
+                    {"name": "fat", "100g": 0.4},
+                ],
+            ),
+            (
+                [{"lang": "en", "text": "Sweet Corn Kernels"}],
+                "CornCo",
+                "2008",
+                [
+                    {"name": "energy-kcal", "100g": 86.0},
+                    {"name": "proteins", "100g": 3.3},
+                    {"name": "carbohydrates", "100g": 19.0},
+                    {"name": "fat", "100g": 1.4},
+                ],
+            ),
+        ]
+        con.executemany("INSERT INTO items VALUES (?, ?, ?, ?)", records)
+        con.table("items").write_parquet(str(path))
+    finally:
+        con.close()
+
+
+def test_retrieve_for_row_batches_five_uncached_keywords_in_one_execute(monkeypatch, tmp_path):
+    import nutribench_runner_rag
+
+    parquet_file = tmp_path / "food.parquet"
+    _write_rich_parquet(parquet_file)
+
+    real_con = duckdb.connect(":memory:")
+    counting_con = _CountingConnection(real_con)
+    monkeypatch.setattr(off_parquet, "PARQUET_PATH", parquet_file)
+    monkeypatch.setattr(off_parquet, "_connection", lambda: counting_con)
+
+    meal = "For lunch I had 100g broccoli, 20g brown sugar, 50g carrots, 80g garden peas, and 40g sweet corn."
+    keywords = nutribench_runner_rag.extract_food_keywords(meal)
+    assert len(keywords) == 5
+
+    try:
+        candidates, used_keywords = nutribench_runner_rag.retrieve_for_row(meal)
+        assert used_keywords == keywords
+        assert counting_con.execute_count == 1
+        assert len(candidates) >= 1
+        # Barcodes are unique and non-empty
+        barcodes = [p.barcode for p in candidates]
+        assert len(barcodes) == len(set(barcodes))
+        assert all(barcodes)
+
+        # Second call for the same meal hits the cache completely (0 additional executes)
+        candidates_again, _ = nutribench_runner_rag.retrieve_for_row(meal)
+        assert candidates_again == candidates
+        assert counting_con.execute_count == 1
+    finally:
+        real_con.close()
+
+
+def test_search_many_missing_file_optional_env_and_equivalence(monkeypatch, tmp_path):
+    missing_path = tmp_path / "does_not_exist.parquet"
+    monkeypatch.setattr(off_parquet, "PARQUET_PATH", missing_path)
+    monkeypatch.delenv("OFF_PARQUET_OPTIONAL", raising=False)
+
+    with pytest.raises(FileNotFoundError):
+        off_parquet.search_many(["chicken", "rice"], k=5)
+
+    monkeypatch.setenv("OFF_PARQUET_OPTIONAL", "1")
+    optional_res = off_parquet.search_many(["Chicken", "  RICE  ", ""], k=5)
+    assert optional_res == {"chicken": [], "rice": []}
+
+    # Equivalence with sequential search on rich fixture (multi-lang, NULL nutriments, 0 kcal, empty brand)
+    parquet_file = tmp_path / "rich.parquet"
+    _write_rich_parquet(parquet_file)
+    monkeypatch.setattr(off_parquet, "PARQUET_PATH", parquet_file)
+    monkeypatch.delenv("OFF_PARQUET_OPTIONAL", raising=False)
+
+    queries = ["Brown Sugar", "BROCCOLI", "carrots", "chicken", "nonexistent", "lang"]
+    off_parquet.clear_search_cache()
+    sequential = {q.strip().lower(): off_parquet.search(q, k=4) for q in queries}
+
+    off_parquet.clear_search_cache()
+    batched = off_parquet.search_many(queries, k=4)
+
+    assert batched == sequential
+    # Multi-language slot 2 English match worked
+    assert len(batched["brown sugar"]) == 1
+    assert batched["brown sugar"][0].name == "Organic Brown Sugar"
+    # Empty brand defaulted to " -- "
+    assert batched["broccoli"][0].brand == " -- "
+    # Struct field key "lang" must NOT match product_name struct wrapper
+    assert batched["lang"] == []
+    # Mutating returned lists does not corrupt cache
+    batched["brown sugar"].clear()
+    assert len(off_parquet.search("brown sugar", k=4)) == 1
+
+
+def test_search_many_uses_cache_for_partial_hits(monkeypatch, tmp_path):
+    parquet_file = tmp_path / "rich.parquet"
+    _write_rich_parquet(parquet_file)
+
+    real_con = duckdb.connect(":memory:")
+    counting_con = _CountingConnection(real_con)
+    monkeypatch.setattr(off_parquet, "PARQUET_PATH", parquet_file)
+    monkeypatch.setattr(off_parquet, "_connection", lambda: counting_con)
+
+    try:
+        # Warm one keyword via search
+        single = off_parquet.search("broccoli", k=4)
+        assert counting_con.execute_count == 1
+
+        # Batch with 1 cached + 2 uncached -> exactly 1 additional DuckDB execute
+        batch = off_parquet.search_many(["BROCCOLI", "carrots", "garden peas"], k=4)
+        assert counting_con.execute_count == 2
+        assert batch["broccoli"] == single
+        assert len(batch["carrots"]) == 1
+        assert len(batch["garden peas"]) == 1
+
+        # Subsequent single search for newly cached keyword hits cache
+        assert off_parquet.search("carrots", k=4) == batch["carrots"]
+        assert counting_con.execute_count == 2
+    finally:
+        real_con.close()
+
+
+def test_concurrent_search_many_never_shares_connection_at_once(monkeypatch, tmp_path):
+    import threading
+    import time
+
+    parquet_file = tmp_path / "dummy.parquet"
+    parquet_file.write_bytes(b"")
+    monkeypatch.setattr(off_parquet, "PARQUET_PATH", parquet_file)
+
+    active, peak, guard = [0], [0], threading.Lock()
+
+    class _Rows:
+        def fetchall(self):
+            return []
+
+    class _Con:
+        def execute(self, sql, params):
+            with guard:
+                active[0] += 1
+                peak[0] = max(peak[0], active[0])
+            time.sleep(0.02)
+            with guard:
+                active[0] -= 1
+            return _Rows()
+
+    monkeypatch.setattr(off_parquet, "_con", _Con())
+    off_parquet.clear_search_cache()
+    threads = [
+        threading.Thread(target=off_parquet.search_many, args=([f"a{i}", f"b{i}"],), kwargs={"k": 3})
+        for i in range(8)
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    off_parquet.clear_search_cache()
+    assert peak[0] == 1
