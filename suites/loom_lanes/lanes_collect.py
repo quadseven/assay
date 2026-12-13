@@ -68,6 +68,57 @@ def gh_json(*args: str):
         raise SystemExit(str(exc)) from exc
 
 
+def _fetch_missing_tickets(
+    repo: str,
+    prs: list[dict],
+    tickets: list[dict],
+    fields: str,
+    call,
+    gh_workers: int,
+) -> list[dict]:
+    have = {t["number"] for t in tickets}
+    missing_issues: list[int] = []
+    for pr in prs:
+        footer = lanes_score.parse_footer(pr.get("body"))
+        issue = footer["issue"] if footer else None
+        if issue and issue[0] == repo and issue[1] not in have:
+            missing_issues.append(issue[1])
+            have.add(issue[1])
+    if not missing_issues:
+        return []
+    return gh_client.map_bounded(
+        missing_issues,
+        lambda num: call(gh_json, "issue", "view", str(num), "-R", repo, "--json", fields),
+        max_workers=gh_workers,
+    )
+
+
+def _fetch_pr_reviews(
+    repo: str,
+    prs: list[dict],
+    bot: str,
+    call,
+    gh_workers: int,
+) -> dict[str, list[dict]]:
+    def _fetch_one(pr: dict) -> tuple[str, list[dict]]:
+        out = call(
+            gh,
+            "api",
+            "--paginate",
+            f"repos/{repo}/pulls/{pr['number']}/comments",
+            "--jq",
+            ".[] | {login: .user.login, body: .body, reply: .in_reply_to_id}",
+        )
+        items = [
+            comment
+            for comment in (json.loads(line) for line in out.splitlines() if line.strip())
+            if comment["login"] == bot
+        ]
+        return str(pr["number"]), items
+
+    return dict(gh_client.map_bounded(prs, _fetch_one, max_workers=gh_workers))
+
+
 def collect_repo(
     repo: str,
     since: str,
@@ -126,36 +177,8 @@ def collect_repo(
         max_workers=min(2, gh_workers),
     )
     prs = [p for p in prs_raw if (p.get("headRefName") or "").startswith("loom/")]
-    have = {t["number"] for t in tickets}
-    missing_issues: list[int] = []
-    for p in prs:
-        f = lanes_score.parse_footer(p.get("body"))
-        if f and f["issue"] and f["issue"][0] == repo and f["issue"][1] not in have:
-            missing_issues.append(f["issue"][1])
-            have.add(f["issue"][1])
-    if missing_issues:
-        fetched = gh_client.map_bounded(
-            missing_issues,
-            lambda num: _guarded(gh_json, "issue", "view", str(num), "-R", repo, "--json", fields),
-            max_workers=gh_workers,
-        )
-        tickets.extend(fetched)
-
-    def _fetch_comments(p: dict) -> tuple[str, list[dict]]:
-        out = _guarded(
-            gh,
-            "api",
-            "--paginate",
-            f"repos/{repo}/pulls/{p['number']}/comments",
-            "--jq",
-            ".[] | {login: .user.login, body: .body, reply: .in_reply_to_id}",
-        )
-        items = [
-            c for c in (json.loads(line) for line in out.splitlines() if line.strip()) if c["login"] == bot
-        ]
-        return str(p["number"]), items
-
-    reviews = dict(gh_client.map_bounded(prs, _fetch_comments, max_workers=gh_workers))
+    tickets.extend(_fetch_missing_tickets(repo, prs, tickets, fields, _guarded, gh_workers))
+    reviews = _fetch_pr_reviews(repo, prs, bot, _guarded, gh_workers)
     return {"repo": repo, "private": private, "prs": prs, "tickets": tickets, "reviews": reviews}
 
 

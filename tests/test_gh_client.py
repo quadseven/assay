@@ -362,7 +362,7 @@ def test_prr_runner_historical_verifies_corpus_before_fetching(tmp_path, monkeyp
     assert not called
 
 
-def test_prr_replay_caching_and_concurrent_ordering(tmp_path, monkeypatch):
+def test_prr_replay_caching_and_no_cache_refresh(tmp_path, monkeypatch):
     cache = gh_client.DiskCache(tmp_path)
     diff_calls = 0
     text_calls = 0
@@ -382,17 +382,20 @@ def test_prr_replay_caching_and_concurrent_ordering(tmp_path, monkeypatch):
 
     d1 = prr_replay.compare_diff("example/widgets", "b" * 40, "h" * 40, cache=cache)
     d2 = prr_replay.compare_diff("example/widgets", "b" * 40, "h" * 40, cache=cache)
-    assert d1 == d2 and diff_calls == 1
+    assert d1 == d2
+    assert diff_calls == 1
     prr_replay.compare_diff("example/widgets", "b" * 40, "h" * 40, cache=cache, no_cache=True)
     assert diff_calls == 2
 
     t1 = prr_replay.pr_text("example/widgets", 3, cache=cache)
     t2 = prr_replay.pr_text("example/widgets", 3, cache=cache)
-    assert t1 == t2 == {"title": "Fix", "body": "Details"} and text_calls == 1
+    assert t1 == t2 == {"title": "Fix", "body": "Details"}
+    assert text_calls == 1
     prr_replay.pr_text("example/widgets", 3, cache=cache, no_cache=True)
     assert text_calls == 2
 
-    # Concurrent replay preserves corpus order and isolates per-case errors.
+
+def test_prr_replay_concurrent_ordering_and_error_isolation():
     cases = [
         {
             "id": f"r{i}",
@@ -433,78 +436,87 @@ def test_prr_replay_caching_and_concurrent_ordering(tmp_path, monkeypatch):
 # --- loom_lanes: concurrent collection without cache -------------------------
 
 
-def test_lanes_collect_parallel_repos_tickets_comments_and_uncached(tmp_path, monkeypatch):
-    active = 0
-    peak = 0
-    lock = threading.Lock()
-    gh_calls: list[tuple[str, ...]] = []
+def _lanes_pr_list_response(repo: str) -> list[dict]:
+    return [
+        {
+            "number": 1,
+            "title": "PR 1",
+            "headRefName": "loom/1-a",
+            "body": f"Loom ticket {repo.replace('/', '.')}-5, lane codex, model m.",
+            "state": "MERGED",
+            "createdAt": "2026-10-05T00:00:00Z",
+            "mergedAt": "2026-10-05T01:00:00Z",
+            "url": f"https://github.com/{repo}/pull/1",
+        },
+        {
+            "number": 2,
+            "title": "PR 2",
+            "headRefName": "loom/2-b",
+            "body": f"Loom ticket {repo.replace('/', '.')}-6, lane codex, model m.",
+            "state": "MERGED",
+            "createdAt": "2026-10-05T00:00:00Z",
+            "mergedAt": "2026-10-05T01:00:00Z",
+            "url": f"https://github.com/{repo}/pull/2",
+        },
+    ]
 
-    def fake_gh_json(*args):
-        nonlocal active, peak
-        with lock:
-            active += 1
-            peak = max(peak, active)
-            gh_calls.append(args)
+
+def _lanes_issue_view_response(args: tuple[str, ...]) -> dict:
+    num = int(args[2])
+    return {
+        "number": num,
+        "title": f"Ticket {num}",
+        "body": "",
+        "comments": [],
+        "createdAt": "2026-10-05T00:00:00Z",
+        "url": f"https://github.com/{args[4]}/issues/{num}",
+    }
+
+
+_LANES_JSON_HANDLERS = {
+    ("repo", "view"): lambda args: {"isPrivate": args[2].endswith("b")},
+    ("pr", "list"): lambda args: _lanes_pr_list_response(args[3]),
+    ("issue", "list"): lambda args: [],
+    ("issue", "view"): _lanes_issue_view_response,
+}
+
+
+class _LanesCollectStub:
+    """Thread-safe stub tracking peak concurrency and call history for lanes_collect."""
+
+    def __init__(self) -> None:
+        self.active = 0
+        self.peak = 0
+        self.lock = threading.Lock()
+        self.gh_calls: list[tuple[str, ...]] = []
+
+    def _run_tracked(self, args: tuple[str, ...], fn):
+        with self.lock:
+            self.active += 1
+            self.peak = max(self.peak, self.active)
+            self.gh_calls.append(args)
         try:
             time.sleep(0.01)
-            if args[:2] == ("repo", "view"):
-                return {"isPrivate": args[2].endswith("b")}
-            if args[:2] == ("pr", "list"):
-                repo = args[3]
-                return [
-                    {
-                        "number": 1,
-                        "title": "PR 1",
-                        "headRefName": "loom/1-a",
-                        "body": f"Loom ticket {repo.replace('/', '.')}-5, lane codex, model m.",
-                        "state": "MERGED",
-                        "createdAt": "2026-10-05T00:00:00Z",
-                        "mergedAt": "2026-10-05T01:00:00Z",
-                        "url": f"https://github.com/{repo}/pull/1",
-                    },
-                    {
-                        "number": 2,
-                        "title": "PR 2",
-                        "headRefName": "loom/2-b",
-                        "body": f"Loom ticket {repo.replace('/', '.')}-6, lane codex, model m.",
-                        "state": "MERGED",
-                        "createdAt": "2026-10-05T00:00:00Z",
-                        "mergedAt": "2026-10-05T01:00:00Z",
-                        "url": f"https://github.com/{repo}/pull/2",
-                    },
-                ]
-            if args[:2] == ("issue", "list"):
-                return []
-            if args[:2] == ("issue", "view"):
-                num = int(args[2])
-                return {
-                    "number": num,
-                    "title": f"Ticket {num}",
-                    "body": "",
-                    "comments": [],
-                    "createdAt": "2026-10-05T00:00:00Z",
-                    "url": f"https://github.com/{args[4]}/issues/{num}",
-                }
+            return fn()
+        finally:
+            with self.lock:
+                self.active -= 1
+
+    def gh_json(self, *args: str):
+        handler = _LANES_JSON_HANDLERS.get(args[:2])
+        if handler is None:
             raise AssertionError(f"unexpected gh_json call: {args}")
-        finally:
-            with lock:
-                active -= 1
+        return self._run_tracked(args, lambda: handler(args))
 
-    def fake_gh(*args):
-        nonlocal active, peak
-        with lock:
-            active += 1
-            peak = max(peak, active)
-            gh_calls.append(args)
-        try:
-            time.sleep(0.01)
-            return json.dumps({"login": "review-bot", "body": "high | _bug_ | `r`", "reply": None}) + "\n"
-        finally:
-            with lock:
-                active -= 1
+    def gh(self, *args: str) -> str:
+        comment = json.dumps({"login": "review-bot", "body": "high | _bug_ | `r`", "reply": None}) + "\n"
+        return self._run_tracked(args, lambda: comment)
 
-    monkeypatch.setattr(lanes_collect, "gh_json", fake_gh_json)
-    monkeypatch.setattr(lanes_collect, "gh", fake_gh)
+
+def test_lanes_collect_parallel_repos_tickets_comments_and_uncached(tmp_path, monkeypatch):
+    stub = _LanesCollectStub()
+    monkeypatch.setattr(lanes_collect, "gh_json", stub.gh_json)
+    monkeypatch.setattr(lanes_collect, "gh", stub.gh)
     monkeypatch.setattr(lanes_collect, "HERE", tmp_path)
     monkeypatch.setattr(lanes_collect, "RESULTS", tmp_path / "results")
 
@@ -524,7 +536,7 @@ def test_lanes_collect_parallel_repos_tickets_comments_and_uncached(tmp_path, mo
         ]
     )
     assert code == 0
-    assert peak <= 3
+    assert stub.peak <= 3
 
     saved_files = list((tmp_path / "results").glob("collected-*.json"))
     assert len(saved_files) == 1
@@ -535,9 +547,9 @@ def test_lanes_collect_parallel_repos_tickets_comments_and_uncached(tmp_path, mo
     assert list(saved["repos"][0]["reviews"]) == ["1", "2"]
 
     # Live queries are uncached by default: a second collect_repo call hits gh again.
-    before = len(gh_calls)
+    before = len(stub.gh_calls)
     lanes_collect.collect_repo("example/repo-a", "2026-10-01", "review-bot", gh_workers=2)
-    assert len(gh_calls) > before
+    assert len(stub.gh_calls) > before
 
 
 # --- review_quality: retried diff, caching, concurrent load, CLI flags -------
