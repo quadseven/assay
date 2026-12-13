@@ -200,10 +200,9 @@ def _execute_batch_query(
 ) -> dict[str, tuple[Product, ...]]:
     con = _connection()
     combined_pattern = "|".join(re.escape(q) for q in normalized_queries)
-    query_values = ", ".join("(?, ?)" for _ in normalized_queries)
     # Materialize name_matched before checking nutriments so DuckDB does not
     # push the nested nutriments filter into the full parquet scan.
-    sql = f"""
+    sql = """
         WITH name_matched AS MATERIALIZED (
             SELECT
                 file_row_number,
@@ -219,7 +218,11 @@ def _execute_batch_query(
                   x -> regexp_matches(lower(coalesce(x.text, '')), ?)
               ))
         ),
-        queries(q_idx, q) AS (VALUES {query_values}),
+        queries AS (
+            SELECT
+                unnest(?::INTEGER[]) AS q_idx,
+                unnest(?::VARCHAR[]) AS q
+        ),
         expanded AS (
             SELECT
                 q.q_idx,
@@ -242,10 +245,13 @@ def _execute_batch_query(
         QUALIFY row_number() OVER (PARTITION BY q_idx ORDER BY file_row_number) <= ?
         ORDER BY q_idx, file_row_number
     """
-    params: list[object] = [parquet_path, combined_pattern]
-    for idx, q in enumerate(normalized_queries):
-        params.extend([idx, q])
-    params.append(k * 3)
+    params: list[object] = [
+        parquet_path,
+        combined_pattern,
+        list(range(len(normalized_queries))),
+        list(normalized_queries),
+        k * 3,
+    ]
 
     with _con_lock:
         rows = con.execute(sql, params).fetchall()

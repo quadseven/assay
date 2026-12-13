@@ -433,3 +433,54 @@ def test_concurrent_search_many_never_shares_connection_at_once(monkeypatch, tmp
         t.join()
     off_parquet.clear_search_cache()
     assert peak[0] == 1
+
+
+def test_search_many_matches_sequential_search_with_regex_metacharacters(monkeypatch, tmp_path):
+    parquet_file = tmp_path / "meta.parquet"
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            """
+            CREATE TABLE items (
+                product_name STRUCT(lang VARCHAR, text VARCHAR)[],
+                brands VARCHAR,
+                code VARCHAR,
+                nutriments STRUCT(name VARCHAR, "100g" DOUBLE)[]
+            )
+            """
+        )
+        nutr = [
+            {"name": "energy-kcal", "100g": 150.0},
+            {"name": "proteins", "100g": 5.0},
+            {"name": "carbohydrates", "100g": 20.0},
+            {"name": "fat", "100g": 2.0},
+        ]
+        records = [
+            ([{"lang": "en", "text": "Sugar (Brown) Raw"}], "SweetCo", "3001", nutr),
+            ([{"lang": "en", "text": "Sugar Brown Plain"}], "SweetCo", "3002", nutr),
+            ([{"lang": "en", "text": "Chicken+Drumstick Pack"}], "FarmCo", "3003", nutr),
+            ([{"lang": "en", "text": "Chicken Drumstick Plain"}], "FarmCo", "3004", nutr),
+            ([{"lang": "en", "text": "Oat|Barley Mix"}], "GrainCo", "3005", nutr),
+            ([{"lang": "en", "text": "Oat Cereal"}], "GrainCo", "3006", nutr),
+            ([{"lang": "en", "text": "100% Pure A.B* Juice"}], "JuiceCo", "3007", nutr),
+            ([{"lang": "en", "text": "100% Pure AxB Juice"}], "JuiceCo", "3008", nutr),
+        ]
+        con.executemany("INSERT INTO items VALUES (?, ?, ?, ?)", records)
+        con.table("items").write_parquet(str(parquet_file))
+    finally:
+        con.close()
+
+    monkeypatch.setattr(off_parquet, "PARQUET_PATH", parquet_file)
+    queries = ["sugar (brown)", "chicken+drumstick", "oat|barley", "a.b*"]
+
+    off_parquet.clear_search_cache()
+    sequential = {q: off_parquet.search(q, k=5) for q in queries}
+
+    off_parquet.clear_search_cache()
+    batched = off_parquet.search_many(queries, k=5)
+
+    assert batched == sequential
+    assert [p.barcode for p in batched["sugar (brown)"]] == ["3001"]
+    assert [p.barcode for p in batched["chicken+drumstick"]] == ["3003"]
+    assert [p.barcode for p in batched["oat|barley"]] == ["3005"]
+    assert [p.barcode for p in batched["a.b*"]] == ["3007"]
