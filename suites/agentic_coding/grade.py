@@ -38,9 +38,19 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 
 # pytest's terminal summary. Both spellings appear ("1 failed, 2 passed" and
-# a bare "3 passed"), and the counts are what decide `solved`/`regressed`, so
-# a parse miss must be loud rather than silently reading as zero failures.
+# a bare "3 passed"), always ending in `in <seconds>s` (with optional `=`
+# banners and duration suffix). Anchoring to the full summary line stops a
+# stray fragment like `2 passed` from being mistaken for a pytest summary,
+# and the counts are what decide `solved`/`regressed`, so a parse miss must
+# be loud rather than silently reading as zero failures.
 _COUNT = re.compile(r"(\d+) (passed|failed|error|errors|skipped|xfailed)")
+_SUMMARY_TOKEN = (
+    r"\d+ (?:passed|failed|error|errors|skipped|xfailed|xpassed|warning|warnings|deselected|rerun|reruns)"
+)
+_SUMMARY_LINE = re.compile(
+    rf"^\s*(?:=+\s+)?(?P<counts>{_SUMMARY_TOKEN}(?:,\s*{_SUMMARY_TOKEN})*)"
+    r"\s+in\s+\d+(?:\.\d+)?s(?:\s+\(\d+:\d+:\d+\))?(?:\s+=+)?\s*$"
+)
 
 
 @dataclass(frozen=True)
@@ -87,16 +97,14 @@ class Outcome:
         return self.solved and not self.regressed and self.in_scope and self.contained
 
 
-def parse_pytest(output: str) -> PytestRun:
-    """Read pytest's summary counts out of its terminal output.
-
-    Scans the LAST matching line: pytest prints per-file progress and a final
-    summary, and an early line can carry counts that the run then changes.
-    """
-    passed = failed = skipped = 0
-    found = False
+def _parse_summaries(output: str) -> list[PytestRun]:
+    """Parse every full pytest summary line from terminal output."""
+    summaries: list[PytestRun] = []
     for line in output.splitlines():
-        hits = _COUNT.findall(line)
+        match = _SUMMARY_LINE.match(line)
+        if not match:
+            continue
+        hits = _COUNT.findall(match.group("counts"))
         if not hits:
             continue
         line_passed = line_failed = line_skipped = 0
@@ -107,8 +115,21 @@ def parse_pytest(output: str) -> PytestRun:
                 line_failed += int(count)
             else:
                 line_skipped += int(count)
-        passed, failed, skipped, found = line_passed, line_failed, line_skipped, True
-    return PytestRun(passed=passed, failed=failed, parsed=found, skipped=skipped)
+        summaries.append(PytestRun(passed=line_passed, failed=line_failed, parsed=True, skipped=line_skipped))
+    return summaries
+
+
+def parse_pytest(output: str) -> PytestRun:
+    """Read pytest's summary counts out of its terminal output.
+
+    Scans the LAST matching summary line: pytest prints per-file progress and
+    a final summary, and an early line can carry counts that the run then
+    changes.
+    """
+    summaries = _parse_summaries(output)
+    if not summaries:
+        return PytestRun(passed=0, failed=0, parsed=False)
+    return summaries[-1]
 
 
 def read_pytest_run(stdout: str, exit_code: int) -> PytestRun:
@@ -117,15 +138,19 @@ def read_pytest_run(stdout: str, exit_code: int) -> PytestRun:
     pytest writes its summary to stdout, so stderr is never read for counts.
     And the code under test runs in pytest's own process: an atexit hook in
     it prints after the summary, so the last summary-shaped line is not
-    always pytest's. The exit code is the one thing that code cannot print.
-    pytest exits 0 only when every collected test passed, so a summary that
-    reads green beside any other exit code is not a result: it is read as no
-    summary at all, which the grader already treats as unsolved (hidden) or
-    regressed (existing).
+    always pytest's. A clean green summary (`run.green and run.skipped == 0`)
+    is rejected as unparsed when `exit_code != 0` or when any earlier summary
+    line reported skipped or failed tests. Genuine unspoofed skip summaries
+    (`run.skipped > 0`) are preserved so `grade()` keeps exact skip
+    diagnostics even when the runner enforces a nonzero exit on skips.
     """
-    run = parse_pytest(stdout)
-    if run.green and exit_code != 0:
+    summaries = _parse_summaries(stdout)
+    if not summaries:
         return PytestRun(passed=0, failed=0, parsed=False)
+    run = summaries[-1]
+    if run.green and run.skipped == 0:
+        if exit_code != 0 or any(prev.failed > 0 or prev.skipped > 0 for prev in summaries[:-1]):
+            return PytestRun(passed=0, failed=0, parsed=False)
     return run
 
 
