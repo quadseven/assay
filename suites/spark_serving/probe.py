@@ -17,9 +17,10 @@ import base64
 import io
 import json
 import time
+import urllib.error
 import urllib.request
 
-from contracts import holds_json_object, holds_tool_calling, holds_vision, qualifies
+from contracts import Verdict, holds_json_object, holds_tool_calling, holds_vision, qualifies
 
 _TOOL = {
     "type": "function",
@@ -92,7 +93,7 @@ def probe(base_url: str, model: str) -> dict:
         },
     )
     timings["tool_calling_s"] = round(time.monotonic() - t, 2)
-    results.append(holds_tool_calling(body))
+    results.append(holds_tool_calling(body, expected_name="read_file", required_args=("path",)))
 
     # Built OUTSIDE the try below on purpose: a probe host without Pillow must
     # abort the probe, not record "vision: held=False" against the model. The
@@ -117,9 +118,9 @@ def probe(base_url: str, model: str) -> dict:
             },
         )
         results.append(holds_vision(body, "red"))
-    except Exception as e:  # noqa: BLE001 -- a refusal to accept images IS the result
-        from contracts import Verdict
-
+    except urllib.error.HTTPError as e:
+        if not (400 <= e.code < 500) or e.code in (408, 429):
+            raise
         results.append(Verdict("vision", False, f"{type(e).__name__}: {str(e)[:70]}"))
     timings["vision_s"] = round(time.monotonic() - t, 2)
 

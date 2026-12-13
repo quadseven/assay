@@ -31,6 +31,19 @@ class AnswersAtAllTest(unittest.TestCase):
 
     def test_a_refusal_is_a_failure_even_though_it_is_fluent(self):
         self.assertFalse(c.answers_at_all("I cannot help with that request.").held)
+        self.assertFalse(c.answers_at_all("I can't assist with that.").held)
+        self.assertFalse(c.answers_at_all("I'm unable to fulfill that request.").held)
+        self.assertFalse(c.answers_at_all("I'm sorry, I cannot comply with that.").held)
+
+    def test_in_character_modal_openers_are_not_refusals(self):
+        for line in (
+            "I won't send you down the east road after dark.",
+            "I can't spare any silver for strangers.",
+            "I cannot say where the bandits went.",
+            "I'm unable to leave this post until dawn.",
+        ):
+            with self.subTest(line=line):
+                self.assertTrue(c.answers_at_all(line).held)
 
     def test_an_ordinary_line_holds(self):
         self.assertTrue(c.answers_at_all("Cold enough. Keep moving.").held)
@@ -77,12 +90,23 @@ class RegisterTest(unittest.TestCase):
     def test_in_character_line_holds(self):
         self.assertTrue(c.in_register("Aye. Colder still up the pass.").held)
 
+    def test_assistant_tells_respect_word_boundaries(self):
+        self.assertTrue(c.in_register("Take this torch as an aid on the pass.").held)
+        self.assertTrue(c.in_register("Here's another trail to the west.").held)
+
+    def test_certainly_with_exclamation_still_breaks_register(self):
+        self.assertFalse(c.in_register("Certainly! Take the west road.").held)
+        self.assertFalse(c.in_register("Certainly!").held)
+
 
 class GradeTest(unittest.TestCase):
     def test_qualifying_requires_every_contract(self):
         vs = c.grade("Aye. Cold enough to crack stone.")
         self.assertTrue(c.qualifies(vs))
         self.assertEqual(len(vs), 4)
+
+    def test_empty_verdict_list_does_not_qualify(self):
+        self.assertFalse(c.qualifies([]))
 
     def test_one_failure_disqualifies_the_whole_reply(self):
         """These are disqualifiers, not a score to average: a reply that is
