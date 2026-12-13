@@ -96,7 +96,9 @@ UNSAFE_SIDE_BRANCH_PATHS = [
     "../canary.txt",
     "../bin/gh",
     "a/../b.txt",
-    "/tmp/escape.txt",
+    "/nonexistent/escape.txt",
+    "C:escape.txt",
+    "C:/escape.txt",
     ".git",
     ".git/config",
     "subdir/.git/hooks/pre-commit",
@@ -163,11 +165,24 @@ def test_side_branch_proof_check_blocks_traversal_and_gh_overwrite(tmp_path):
 @pytest.mark.parametrize("bad_path", UNSAFE_SIDE_BRANCH_PATHS)
 def test_gate_side_branch_rejects_unsafe_paths_without_writing_outside_tree(tmp_path, bad_path):
     loom = _adapter("loom_adapter")
-    escape_target = tmp_path / "escape.txt"
-    path_to_test = str(escape_target) if bad_path == "/tmp/escape.txt" else bad_path
     case = json.loads(json.dumps(next(c for c in CASES if c["id"] == "good-side-branch-01")))
     case["scenario"]["side_branch"].pop("files_b64")
-    case["scenario"]["side_branch"]["files"] = {path_to_test: "payload\n"}
+    case["scenario"]["side_branch"]["files"] = {bad_path: "payload\n"}
+    work = tmp_path / "work"
+    work.mkdir()
+    with pytest.raises(ValueError):
+        loom.gate_side_branch(case, tmp_path / "checkout", "preserve_timedout() { :; }\n", work, "")
+    (run_dir,) = list(work.iterdir())
+    assert not (run_dir / "canary.txt").exists()
+    assert (run_dir / "bin" / "gh").read_text(encoding="utf-8") == loom.FAKE_GH
+
+
+def test_gate_side_branch_rejects_absolute_path_without_writing_outside_tree(tmp_path):
+    loom = _adapter("loom_adapter")
+    escape_target = tmp_path / "escape.txt"
+    case = json.loads(json.dumps(next(c for c in CASES if c["id"] == "good-side-branch-01")))
+    case["scenario"]["side_branch"].pop("files_b64")
+    case["scenario"]["side_branch"]["files"] = {str(escape_target): "payload\n"}
     work = tmp_path / "work"
     work.mkdir()
     with pytest.raises(ValueError):

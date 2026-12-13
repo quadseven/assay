@@ -43,7 +43,7 @@ import stat
 import subprocess
 import sys
 import tempfile
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from urllib.parse import unquote, urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -558,7 +558,14 @@ def _side_branch_target(tree_root: Path, name: str) -> Path:
         raise ValueError("side_branch file path must be a non-empty string")
     if "\x00" in name or "\\" in name:
         raise ValueError(f"unsafe side_branch file path: {name!r}")
-    if name.startswith("/") or Path(name).is_absolute():
+    win_path = PureWindowsPath(name)
+    if (
+        name.startswith("/")
+        or PurePosixPath(name).is_absolute()
+        or Path(name).is_absolute()
+        or bool(win_path.drive)
+        or win_path.is_absolute()
+    ):
         raise ValueError(f"absolute side_branch file path: {name!r}")
     parts = name.split("/")
     if any(part in ("", ".", "..", ".git") for part in parts):

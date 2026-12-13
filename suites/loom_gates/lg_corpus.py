@@ -16,7 +16,7 @@ import base64
 import difflib
 import hashlib
 import json
-from pathlib import Path, PurePosixPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
 HERE = Path(__file__).resolve().parent
@@ -130,7 +130,14 @@ def _validate_side_branch_path(name: Any, case_id: str) -> None:
         raise CorpusError(f"{case_id}: side_branch file path must be a non-empty string")
     if "\x00" in name or "\\" in name:
         raise CorpusError(f"{case_id}: unsafe side_branch file path {name!r}")
-    if name.startswith("/") or PurePosixPath(name).is_absolute() or Path(name).is_absolute():
+    win_path = PureWindowsPath(name)
+    if (
+        name.startswith("/")
+        or PurePosixPath(name).is_absolute()
+        or Path(name).is_absolute()
+        or bool(win_path.drive)
+        or win_path.is_absolute()
+    ):
         raise CorpusError(f"{case_id}: absolute side_branch file path {name!r}")
     parts = name.split("/")
     if any(part in ("", ".", "..", ".git") for part in parts):
