@@ -340,16 +340,19 @@ class PatternAnchorsAndParity(unittest.TestCase):
         self.assertEqual(expected, actual)
         self.assertGreaterEqual(len(actual), len(leakscan.PATTERNS) + 2)
 
+    def _control(self, rule_id: str) -> str:
+        return next(control for name, _, control in leakscan.PATTERNS if name == rule_id)
+
     def test_multi_hit_lines_and_false_positive_anchors_before_real_matches(self):
         email = CONTROLS["email"]
         issue_ref = CONTROLS["bare-issue-ref"]
-        secret = CONTROLS["secret-literal"]
+        fixture_line = self._control("secret-literal")
         content = "\n".join(
             [
                 f"{CONTROL} and {CONTROL}",
                 f"@leading-at foo@bar {email} and {email}",
                 f"#heading #1 {issue_ref} and {issue_ref}",
-                f"token = short {secret}",
+                f"token = short {fixture_line}",
             ]
         )
         (self.root / "multi.txt").write_text(content + "\n", encoding="utf-8")
@@ -360,9 +363,9 @@ class PatternAnchorsAndParity(unittest.TestCase):
         self.assertEqual(4, len(actual))
 
     def test_cross_newline_whitespace_does_not_produce_false_positives(self):
-        split_secret = CONTROLS["secret-literal"].replace(" = ", "\n= ")
+        split_fixture = self._control("secret-literal").replace(" = ", "\n= ")
         split_kubectl = CONTROLS["cluster-topology"].replace(" ", "\n", 1)
-        content = f"{split_kubectl}\n{split_secret}\n{CONTROLS['cluster-topology']}\n"
+        content = f"{split_kubectl}\n{split_fixture}\n{CONTROLS['cluster-topology']}\n"
         (self.root / "newlines.txt").write_text(content, encoding="utf-8")
 
         expected = _reference_scan_tree(self.root, leakscan.PATTERNS)

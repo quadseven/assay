@@ -96,6 +96,27 @@ class _AnchorSpec(NamedTuple):
     anchors: tuple[str, ...]
 
 
+def _derive_cluster_topology_anchors() -> dict[tuple[str, str], _AnchorSpec]:
+    """Derive cluster-topology's anchor spec from PATTERNS without duplicating its literals."""
+    for name, regex, _ in PATTERNS:
+        if name != "cluster-topology":
+            continue
+        match = re.fullmatch(r"\(\?i\)\\b\(\?:([^()]+)\)", regex)
+        if not match:
+            return {}
+        anchors: list[str] = []
+        for branch in match.group(1).split("|"):
+            prefix_match = re.match(r"[A-Za-z0-9 _-]+", branch)
+            if not prefix_match:
+                return {}
+            tail = branch[prefix_match.end() :]
+            if tail.startswith(("?", "*", "{0,")):
+                return {}
+            anchors.append(prefix_match.group(0).lower())
+        return {(name, regex): _AnchorSpec(True, "prefix", tuple(anchors))}
+    return {}
+
+
 # Keyed by (name, regex) so any regex edit in PATTERNS never silently drifts
 # from its literal anchors; unkeyed entries automatically fall back to per-line
 # regex matching.
@@ -112,10 +133,7 @@ PATTERN_ANCHORS: dict[tuple[str, str], _AnchorSpec] = {
         "tailnet-domain",
         r"(?i)\b[\w-]+\.(?:ts\.net|tailnet\.[\w-]+)\b",
     ): _AnchorSpec(True, "filter", (".ts.net", ".tailnet.")),
-    (
-        "cluster-topology",
-        r"(?i)\b(?:CNPG|postgres-rw|kubectl\s+-n\s|k3s\b|OKE cluster|DGX)",
-    ): _AnchorSpec(True, "prefix", ("cnpg", "postgres-rw", "kubectl", "k3s", "oke cluster", "dgx")),
+    **_derive_cluster_topology_anchors(),
     (
         "private-hostname-url",
         r"(?i)https?://(?:[a-z0-9-]+\.)*(?:local|lan|internal|home)\b",
