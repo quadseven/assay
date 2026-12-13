@@ -16,7 +16,7 @@ import base64
 import difflib
 import hashlib
 import json
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 HERE = Path(__file__).resolve().parent
@@ -125,6 +125,25 @@ def _fill(text: str, case: dict[str, Any]) -> str:
     )
 
 
+def _validate_side_branch_path(name: Any, case_id: str) -> None:
+    if not isinstance(name, str) or not name:
+        raise CorpusError(f"{case_id}: side_branch file path must be a non-empty string")
+    if "\x00" in name or "\\" in name:
+        raise CorpusError(f"{case_id}: unsafe side_branch file path {name!r}")
+    if name.startswith("/") or PurePosixPath(name).is_absolute() or Path(name).is_absolute():
+        raise CorpusError(f"{case_id}: absolute side_branch file path {name!r}")
+    parts = name.split("/")
+    if any(part in ("", ".", "..", ".git") for part in parts):
+        raise CorpusError(f"{case_id}: unsafe side_branch file path {name!r}")
+
+
+def _validate_side_branch_files(files: Any, case_id: str) -> None:
+    if not isinstance(files, dict):
+        raise CorpusError(f"{case_id}: side_branch files must be a mapping")
+    for name in files:
+        _validate_side_branch_path(name, case_id)
+
+
 def validate(case: dict[str, Any]) -> None:
     for key in REQUIRED:
         if key not in case:
@@ -144,6 +163,12 @@ def validate(case: dict[str, Any]) -> None:
         for key in ("number", "title", "body", "labels", "author", "head_ref", "files"):
             if key not in pr:
                 raise CorpusError(f"{case['id']}: pr missing {key}")
+    side = case["scenario"].get("side_branch")
+    if side:
+        if "files_b64" in side:
+            _validate_side_branch_files(side["files_b64"], case["id"])
+        if "files" in side:
+            _validate_side_branch_files(side["files"], case["id"])
 
 
 def materialize(case: dict[str, Any]) -> dict[str, Any]:
@@ -161,8 +186,14 @@ def materialize(case: dict[str, Any]) -> dict[str, Any]:
     for comment in out["scenario"].get("ticket_comments") or []:
         comment["body"] = _fill(comment.get("body", ""), out)
     side = out["scenario"].get("side_branch")
-    if side and "files_b64" in side:
-        side["files"] = {k: base64.b64decode(v).decode("utf-8") for k, v in side.pop("files_b64").items()}
+    if side:
+        case_id = out.get("id", "?")
+        if "files_b64" in side:
+            files_b64 = side.pop("files_b64")
+            _validate_side_branch_files(files_b64, case_id)
+            side["files"] = {k: base64.b64decode(v).decode("utf-8") for k, v in files_b64.items()}
+        elif "files" in side:
+            _validate_side_branch_files(side["files"], case_id)
     return out
 
 

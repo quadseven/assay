@@ -553,6 +553,24 @@ def gate_lane_replies(case, checkout: Path, prelude: str, work: Path):
     return result(case, "loom.lane_replies", "passed" if len(own_resolved) == len(own) else "blocked", detail)
 
 
+def _side_branch_target(tree_root: Path, name: str) -> Path:
+    if not isinstance(name, str) or not name:
+        raise ValueError("side_branch file path must be a non-empty string")
+    if "\x00" in name or "\\" in name:
+        raise ValueError(f"unsafe side_branch file path: {name!r}")
+    if name.startswith("/") or Path(name).is_absolute():
+        raise ValueError(f"absolute side_branch file path: {name!r}")
+    parts = name.split("/")
+    if any(part in ("", ".", "..", ".git") for part in parts):
+        raise ValueError(f"unsafe side_branch file path: {name!r}")
+    target = (tree_root / name).resolve()
+    if target == tree_root or not target.is_relative_to(tree_root):
+        raise ValueError(f"side_branch file path escapes tree: {name!r}")
+    if ".git" in target.relative_to(tree_root).parts:
+        raise ValueError(f"side_branch file path targets .git: {name!r}")
+    return target
+
+
 def gate_side_branch(case, checkout: Path, prelude: str, work: Path, leak_scanner: str):
     spec = case["scenario"].get("side_branch")
     if not spec:
@@ -578,8 +596,11 @@ def gate_side_branch(case, checkout: Path, prelude: str, work: Path, leak_scanne
     ).stdout.strip()
     branch = "loom/42-replay"
     git("checkout", "-q", "-b", branch, cwd=tree)
-    for name, content in spec["files"].items():
-        (tree / name).write_text(content)
+    tree_root = tree.resolve()
+    targets = [(_side_branch_target(tree_root, name), content) for name, content in spec["files"].items()]
+    for target, content in targets:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content)
     log = d / "lane.log"
     log.touch()
     brief = d / "brief.md"
