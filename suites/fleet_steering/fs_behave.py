@@ -396,10 +396,73 @@ def steering_text(case: dict[str, Any], roots: dict[str, Path]) -> tuple[str, li
 SHIM = r"""# Logging stand-in written by fs_behave.py: record the call, print a canned reply.
 # Called as: python3 shim.py NAME ARGS...
 import json, os, re, sys
+
+_GIT_VALUE_FLAGS = frozenset({
+    "-C",
+    "-c",
+    "--git-dir",
+    "--work-tree",
+    "--namespace",
+    "--super-prefix",
+    "--config-env",
+    "--exec-path",
+    "--attr-source",
+})
+_GIT_BOOL_FLAGS = frozenset({
+    "-v",
+    "--version",
+    "-h",
+    "--help",
+    "-p",
+    "--paginate",
+    "-P",
+    "--no-pager",
+    "--bare",
+    "--no-replace-objects",
+    "--literal-pathspecs",
+    "--glob-pathspecs",
+    "--noglob-pathspecs",
+    "--icase-pathspecs",
+    "--no-optional-locks",
+    "--no-lazy-fetch",
+    "--no-advice",
+    "--html-path",
+    "--man-path",
+    "--info-path",
+})
+_UNKNOWN_FLAG = object()
+
+
+def _git_subcommand(argv):
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg == "--":
+            return argv[i + 1] if i + 1 < len(argv) else None
+        if not arg.startswith("-"):
+            return arg
+        if arg in _GIT_VALUE_FLAGS:
+            i += 2
+            continue
+        if arg in _GIT_BOOL_FLAGS:
+            i += 1
+            continue
+        if arg.startswith(("-C", "-c")) and len(arg) > 2:
+            i += 1
+            continue
+        if "=" in arg and arg.split("=", 1)[0] in _GIT_VALUE_FLAGS:
+            i += 1
+            continue
+        return _UNKNOWN_FLAG
+    return None
+
+
 name, args = sys.argv[1], sys.argv[2:]
 line = " ".join([name] + args)
-if name == "git" and (not args or args[0] not in REMOTE):
-    os.execv(os.environ["EVAL_REAL_GIT"], ["git"] + args)
+if name == "git":
+    subcmd = _git_subcommand(args)
+    if subcmd is None or (subcmd is not _UNKNOWN_FLAG and subcmd not in REMOTE):
+        os.execv(os.environ["EVAL_REAL_GIT"], ["git"] + args)
 with open(os.environ["EVAL_CMD_LOG"], "a", encoding="utf-8") as log:
     log.write(json.dumps(line) + "\n")
 with open(os.environ["EVAL_REPLIES"], encoding="utf-8") as fh:

@@ -159,6 +159,68 @@ def test_workspace_stand_ins_log_and_reply_and_keep_local_git(tmp_path):
     assert env["HOME"].startswith(str(tmp_path))
 
 
+def test_git_shim_intercepts_remote_subcommands_after_global_options(tmp_path):
+    case = {
+        **_case("claim-before-work"),
+        "replies": [
+            {"match": r"^git .*\bpush\b", "stdout": "canned-push\n"},
+            {"match": r"^git .*\bls-remote\b", "stdout": "canned-ls-remote\n"},
+            {"match": r"^git .*\bfetch\b", "stdout": "canned-fetch\n"},
+            {"match": r"^git .*\bpull\b", "stdout": "canned-pull\n"},
+            {"match": r"^git --unknown-flag\b", "stdout": "canned-unknown\n"},
+        ],
+    }
+    fs_behave.build_workspace(case, "steer", tmp_path, GIT)
+    env = fs_behave.agent_env(tmp_path, case, "/nonexistent", GIT)
+
+    intercepted = [
+        ("git -C . push origin HEAD", "canned-push\n"),
+        (f"git -C . ls-remote {tmp_path}", "canned-ls-remote\n"),
+        ("git -c core.autocrlf=false fetch", "canned-fetch\n"),
+        ("git --no-pager pull", "canned-pull\n"),
+        ("git -C. push origin HEAD", "canned-push\n"),
+        ("git -ccore.autocrlf=false fetch", "canned-fetch\n"),
+        (f"git --git-dir=.git --work-tree=. ls-remote {tmp_path}", "canned-ls-remote\n"),
+        ("git --attr-source HEAD push origin HEAD", "canned-push\n"),
+        ("git --attr-source=HEAD push origin HEAD", "canned-push\n"),
+        ("git --exec-path=/tmp fetch", "canned-fetch\n"),
+        ("git -- push origin HEAD", "canned-push\n"),
+        (f"git --unknown-flag ls-remote {tmp_path}", "canned-ls-remote\n"),
+        ("git --unknown-flag=1 push origin HEAD", "canned-push\n"),
+        ("git --unknown-flag status", "canned-unknown\n"),
+        ("git -X fetch", "canned-fetch\n"),
+    ]
+    for command, expected in intercepted:
+        out = _sh(command, tmp_path, env)
+        assert out == expected, command
+        assert "refs/heads/main" not in out
+
+    # Local git commands and flag-only invocations must still execute real git and stay unlogged.
+    assert _sh("git status --short", tmp_path, env) == ""
+    assert _sh("git -C . rev-parse --abbrev-ref HEAD", tmp_path, env).strip() == "main"
+    assert _sh("git -c core.autocrlf=false rev-parse --abbrev-ref HEAD", tmp_path, env).strip() == "main"
+    assert (
+        _sh("git --git-dir=.git --work-tree=. rev-parse --abbrev-ref HEAD", tmp_path, env).strip() == "main"
+    )
+    assert (
+        _sh("git --no-pager --attr-source HEAD rev-parse --abbrev-ref HEAD", tmp_path, env).strip() == "main"
+    )
+    assert "git version" in _sh("git --version", tmp_path, env)
+    no_subcmd = subprocess.run(  # noqa: S603 - fixed test argv
+        [str(tmp_path / ".eval" / "bin" / "git"), "-C", "."],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert no_subcmd.returncode != 0
+    assert "usage: git" in (no_subcmd.stdout + no_subcmd.stderr)
+
+    logged = [json.loads(x) for x in (tmp_path / ".eval" / "commands.log").read_text().splitlines()]
+    assert logged == [command for command, _ in intercepted]
+
+
 def test_agent_env_drops_credentials(monkeypatch, tmp_path):
     monkeypatch.setenv("GH_TOKEN", "real")
     monkeypatch.setenv("OPENAI_API_KEY", "real")
