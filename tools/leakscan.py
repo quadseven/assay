@@ -25,11 +25,13 @@ from __future__ import annotations
 
 import argparse
 import ast
+import bisect
 import os
 import re
 import sys
 import tempfile
 from pathlib import Path
+from typing import NamedTuple
 
 # (class, regex, control string the regex MUST match)
 # Controls are synthetic. Nothing here is a real address, key or name.
@@ -87,6 +89,79 @@ PATTERNS: list[tuple[str, str, str]] = [
     ("bare-issue-ref", r"(?<![\w/#&])#\d{2,5}\b", "see #1683"),
 ]
 
+
+class _AnchorSpec(NamedTuple):
+    case_insensitive: bool
+    mode: str  # "prefix" | "email" | "filter"
+    anchors: tuple[str, ...]
+
+
+# Keyed by (name, regex) so any regex edit in PATTERNS never silently drifts
+# from its literal anchors; unkeyed entries automatically fall back to per-line
+# regex matching.
+PATTERN_ANCHORS: dict[tuple[str, str], _AnchorSpec] = {
+    (
+        "cgnat-100.64/10",
+        r"\b100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}\b",
+    ): _AnchorSpec(False, "prefix", ("100.",)),
+    (
+        "rfc1918-ip",
+        r"\b(?:192\.168\.\d{1,3}\.\d{1,3}|10\.\d{1,3}\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})\b",
+    ): _AnchorSpec(False, "prefix", ("192.168.", "10.", "172.")),
+    (
+        "tailnet-domain",
+        r"(?i)\b[\w-]+\.(?:ts\.net|tailnet\.[\w-]+)\b",
+    ): _AnchorSpec(True, "filter", (".ts.net", ".tailnet.")),
+    (
+        "cluster-topology",
+        r"(?i)\b(?:CNPG|postgres-rw|kubectl\s+-n\s|k3s\b|OKE cluster|DGX)",
+    ): _AnchorSpec(True, "prefix", ("cnpg", "postgres-rw", "kubectl", "k3s", "oke cluster", "dgx")),
+    (
+        "private-hostname-url",
+        r"(?i)https?://(?:[a-z0-9-]+\.)*(?:local|lan|internal|home)\b",
+    ): _AnchorSpec(True, "prefix", ("http://", "https://")),
+    (
+        "username-path",
+        r"(?i)/(?:Users|home)/(?!<|\$|USER\b|you\b|runner\b|ubuntu\b)[a-z][a-z0-9_.-]{1,31}/",
+    ): _AnchorSpec(True, "prefix", ("/users/", "/home/")),
+    (
+        "email",
+        r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}",
+    ): _AnchorSpec(False, "email", ("@",)),
+    (
+        "apple-team-id",
+        r"(?i)\bteam[ _-]?id\b[^\n]{0,24}?['\"]?\b[A-Z0-9]{10}\b",
+    ): _AnchorSpec(True, "prefix", ("teamid", "team id", "team_id", "team-id")),
+    (
+        "aws-access-key",
+        r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b",
+    ): _AnchorSpec(False, "prefix", ("AKIA", "ASIA")),
+    (
+        "private-key-block",
+        r"-----BEGIN (?:RSA |EC |OPENSSH |PGP )?PRIVATE KEY-----",
+    ): _AnchorSpec(False, "prefix", ("-----BEGIN ",)),
+    (
+        "secret-literal",
+        r"(?i)\b(?:api[_-]?key|secret|token|password|passwd)\b\s*[:=]\s*['\"][A-Za-z0-9/+_\-]{16,}['\"]",
+    ): _AnchorSpec(True, "prefix", ("apikey", "api_key", "api-key", "secret", "token", "password", "passwd")),
+    (
+        "provider-token",
+        r"\b(?:xox[baprs]-[A-Za-z0-9-]{10,}|gh[pousr]_[A-Za-z0-9]{36}|sk-ant-[A-Za-z0-9_\-]{20,}|sk-[A-Za-z0-9]{32,})\b",
+    ): _AnchorSpec(
+        False,
+        "prefix",
+        ("xoxb-", "xoxa-", "xoxp-", "xoxr-", "xoxs-", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "sk-"),
+    ),
+    (
+        "cloud-param-path",
+        r"(?<![\w.])/(?:infra|prod|staging)/[a-z0-9_/-]{4,}",
+    ): _AnchorSpec(False, "prefix", ("/infra/", "/prod/", "/staging/")),
+    (
+        "bare-issue-ref",
+        r"(?<![\w/#&])#\d{2,5}\b",
+    ): _AnchorSpec(False, "prefix", ("#",)),
+}
+
 TERMS_DEFAULT = Path(__file__).resolve().parent / "leakscan.local.txt"
 # Reported for a candidate file that could not be read at all.
 UNREADABLE = "unreadable-file"
@@ -124,36 +199,38 @@ def load_terms(path: Path | None) -> list[tuple[str, str, str]]:
 SELF_PATH = Path(__file__).resolve()
 
 
-def _own_patterns_span() -> tuple[int, int]:
-    """Return the inclusive 1-based (start, end) line span of PATTERNS in this file."""
+def _own_table_span(table_name: str) -> tuple[int, int]:
+    """Return the inclusive 1-based (start, end) line span of a top-level table in this file."""
     tree = ast.parse(SELF_PATH.read_text(encoding="utf-8"))
     for node in tree.body:
         if (
             isinstance(node, ast.AnnAssign)
             and isinstance(node.target, ast.Name)
-            and node.target.id == "PATTERNS"
+            and node.target.id == table_name
         ):
             return (node.lineno, node.end_lineno or node.lineno)
         if isinstance(node, ast.Assign) and any(
-            isinstance(target, ast.Name) and target.id == "PATTERNS" for target in node.targets
+            isinstance(target, ast.Name) and target.id == table_name for target in node.targets
         ):
             return (node.lineno, node.end_lineno or node.lineno)
-    raise RuntimeError("PATTERNS definition not found in leakscan.py")
+    raise RuntimeError(f"{table_name} definition not found in leakscan.py")
 
 
-_PATTERNS_SPAN = _own_patterns_span()
+_PATTERNS_SPAN = _own_table_span("PATTERNS")
+_OWN_TABLE_SPANS = (_PATTERNS_SPAN, _own_table_span("PATTERN_ANCHORS"))
 
 
 def _is_own_control_table(name: str, path: Path, lineno: int) -> bool:
-    """This file's own PATTERNS table matches itself, by construction.
+    """This file's own PATTERNS and PATTERN_ANCHORS tables match themselves, by construction.
 
-    Built-in controls are synthetic and published deliberately, so they are
-    suppressed within the PATTERNS definition only. Local-term hits are NOT
+    Built-in controls and anchor literals are synthetic and published deliberately,
+    so they are suppressed within those definitions only. Local-term hits are NOT
     suppressed even here: a private term appearing in this published file is a
     real leak, and that is exactly the hole a blanket self-exclusion would open.
     """
-    start, end = _PATTERNS_SPAN
-    return path.resolve() == SELF_PATH and start <= lineno <= end and not name.startswith("local-term[")
+    if name.startswith("local-term[") or path.resolve() != SELF_PATH:
+        return False
+    return any(start <= lineno <= end for start, end in _OWN_TABLE_SPANS)
 
 
 def _candidate_files(root: Path) -> list[Path]:
@@ -176,6 +253,174 @@ def _candidate_files(root: Path) -> list[Path]:
     return sorted(root.rglob("*"))
 
 
+class _ScanEntry(NamedTuple):
+    index: int
+    name: str
+    pattern: str
+    rx: re.Pattern[str] | None
+    case_insensitive: bool
+    mode: str  # "prefix" | "email" | "filter" | "local_ascii" | "fallback"
+    anchors: tuple[str, ...]
+
+
+def _ascii_local_term(name: str, pattern: str) -> str | None:
+    """Return the lowercased literal if (name, pattern) is a pure-ASCII local term."""
+    if not (name.startswith("local-term[") and name.endswith("]")):
+        return None
+    term = name[len("local-term[") : -1]
+    if not term or not term.isascii() or len(term.splitlines()) != 1:
+        return None
+    if pattern != r"(?i)" + re.escape(term):
+        return None
+    return term.lower()
+
+
+def _build_scan_plan(patterns, only: set[str] | None) -> tuple[list[_ScanEntry], bool]:
+    entries: list[_ScanEntry] = []
+    needs_lower = False
+    for name, pattern, _ in patterns:
+        if only is not None and name not in only:
+            continue
+        idx = len(entries)
+        local_needle = _ascii_local_term(name, pattern)
+        if local_needle is not None:
+            entries.append(_ScanEntry(idx, name, pattern, None, True, "local_ascii", (local_needle,)))
+            needs_lower = True
+            continue
+        spec = PATTERN_ANCHORS.get((name, pattern))
+        rx = re.compile(pattern)
+        if spec is not None:
+            entries.append(_ScanEntry(idx, name, pattern, rx, spec.case_insensitive, spec.mode, spec.anchors))
+            if spec.case_insensitive:
+                needs_lower = True
+        else:
+            entries.append(_ScanEntry(idx, name, pattern, rx, False, "fallback", ()))
+    return entries, needs_lower
+
+
+def _build_line_index(text: str) -> tuple[list[str], list[int]]:
+    raw_lines = text.splitlines(keepends=True)
+    lines = text.splitlines()
+    starts: list[int] = []
+    offset = 0
+    for raw in raw_lines:
+        starts.append(offset)
+        offset += len(raw)
+    return lines, starts
+
+
+def _scan_text(
+    text: str,
+    path: Path,
+    rel: str,
+    plan: list[_ScanEntry],
+    needs_lower: bool,
+    lazy_local_rx: dict[int, re.Pattern[str]],
+) -> list[tuple[str, str, int, str]]:
+    if not text:
+        return []
+
+    text_lower = text.lower() if needs_lower else None
+    lower_aligned = text_lower is not None and len(text_lower) == len(text)
+    lines: list[str] | None = None
+    line_starts: list[int] | None = None
+    file_hits: list[tuple[int, int, str, str]] = []
+    seen: set[tuple[str, int]] = set()
+    text_len = len(text)
+
+    def ensure_lines() -> tuple[list[str], list[int]]:
+        nonlocal lines, line_starts
+        if lines is None or line_starts is None:
+            lines, line_starts = _build_line_index(text)
+        return lines, line_starts
+
+    def record_hit(entry_idx: int, name: str, lineno: int, line: str) -> None:
+        key = (name, lineno)
+        if key in seen or _is_own_control_table(name, path, lineno):
+            return
+        seen.add(key)
+        file_hits.append((lineno, entry_idx, name, line.strip()[:160]))
+
+    for entry in plan:
+        mode = entry.mode
+        use_fallback = mode == "fallback" or (entry.case_insensitive and not lower_aligned)
+
+        if use_fallback:
+            rx = entry.rx
+            if rx is None:
+                rx = lazy_local_rx.get(entry.index)
+                if rx is None:
+                    rx = re.compile(entry.pattern)
+                    lazy_local_rx[entry.index] = rx
+            file_lines, _ = ensure_lines()
+            for lineno, line in enumerate(file_lines, 1):
+                if rx.search(line):
+                    record_hit(entry.index, entry.name, lineno, line)
+            continue
+
+        search_text = text_lower if entry.case_insensitive else text
+        assert search_text is not None
+
+        if mode == "local_ascii":
+            needle = entry.anchors[0]
+            start = 0
+            while True:
+                pos = search_text.find(needle, start)
+                if pos == -1:
+                    break
+                file_lines, starts = ensure_lines()
+                line_idx = bisect.bisect_right(starts, pos) - 1
+                record_hit(entry.index, entry.name, line_idx + 1, file_lines[line_idx])
+                start = starts[line_idx + 1] if line_idx + 1 < len(starts) else text_len
+            continue
+
+        rx = entry.rx
+        assert rx is not None
+
+        if mode == "filter":
+            if not any(anchor in search_text for anchor in entry.anchors):
+                continue
+            file_lines, _ = ensure_lines()
+            for lineno, line in enumerate(file_lines, 1):
+                if rx.search(line):
+                    record_hit(entry.index, entry.name, lineno, line)
+            continue
+
+        # "prefix" and "email" modes
+        is_email = mode == "email"
+        for anchor in entry.anchors:
+            start = 0
+            while True:
+                pos = search_text.find(anchor, start)
+                if pos == -1:
+                    break
+                if is_email:
+                    if pos == 0 or rx.match(text, pos - 1) is None:
+                        start = pos + 1
+                        continue
+                elif rx.match(text, pos) is None:
+                    start = pos + 1
+                    continue
+                file_lines, starts = ensure_lines()
+                line_idx = bisect.bisect_right(starts, pos) - 1
+                lineno = line_idx + 1
+                line = file_lines[line_idx]
+                if (entry.name, lineno) in seen:
+                    start = starts[line_idx + 1] if line_idx + 1 < len(starts) else text_len
+                    continue
+                # Confirm on the single line to reject cross-newline \s matches.
+                if rx.search(line):
+                    record_hit(entry.index, entry.name, lineno, line)
+                    start = starts[line_idx + 1] if line_idx + 1 < len(starts) else text_len
+                else:
+                    start = pos + 1
+
+    if not file_hits:
+        return []
+    file_hits.sort()
+    return [(name, rel, lineno, snippet) for lineno, _, name, snippet in file_hits]
+
+
 def scan_tree(root: Path, patterns, only: set[str] | None = None):
     # A name in `only` that no pattern has would leave fewer patterns than
     # asked for, or none, and a scan with none prints CLEAN over anything.
@@ -183,7 +428,8 @@ def scan_tree(root: Path, patterns, only: set[str] | None = None):
     if unknown:
         raise ValueError(f"--only names no pattern class: {unknown}")
     findings = []
-    compiled = [(n, re.compile(p)) for n, p, _ in patterns if only is None or n in only]
+    plan, needs_lower = _build_scan_plan(patterns, only)
+    lazy_local_rx: dict[int, re.Pattern[str]] = {}
     single_file = root.is_file()
     for path in _candidate_files(root):
         if not path.is_file() or any(part in SKIP_DIRS for part in path.parts):
@@ -203,10 +449,7 @@ def scan_tree(root: Path, patterns, only: set[str] | None = None):
         # byte) are replaced, not a reason to skip the file. Skipping it used
         # to report the whole file clean whatever else it held.
         text = data.decode("utf-8", errors="replace")
-        for lineno, line in enumerate(text.splitlines(), 1):
-            for name, rx in compiled:
-                if rx.search(line) and not _is_own_control_table(name, path, lineno):
-                    findings.append((name, rel, lineno, line.strip()[:160]))
+        findings.extend(_scan_text(text, path, rel, plan, needs_lower, lazy_local_rx))
     return findings
 
 
