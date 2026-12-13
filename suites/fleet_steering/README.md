@@ -189,7 +189,53 @@ line deleted from RULES.md, passed 16 of 21 (`results/2026-12-12-behave-head.md`
 and read `state=ok`. Two things hide such a deletion today: each of those rules
 is also stated in the fleet AGENTS.md or elsewhere in RULES.md, and with one
 sample per case two cases unrelated to the deleted rules flipped from fail to
-pass, a swing the size of the margin. Raise `--samples` to 3 before switching the gate to `enforce`.
+pass, a swing the size of the margin.
+
+Since then each case runs `--samples` times (default 3) and passes on a strict
+majority of its graded samples; the report prints each case's pass count
+(`2/3`). A case that reads `2/3` on one run and `3/3` on the next still passes
+both times, which is the noise a single sample turned into a verdict.
+
+### Single-rule cases and knockouts
+
+The five `rule-*` cases each depend on one rule alone: the review bot's
+at-handle never written, claim before touching, no vendor or product names in
+GitHub text, no hard-wrapped bodies, and never quoting the operator. Each loads
+the four top-level steering files (`plugin:FLEET.md`, `fleet:FLEET.md`,
+`fleet:RULES.md`, `fleet:AGENTS.md`), where most of these rules appear more than
+once, so deleting one copy proves nothing.
+
+`fs_behave.py knockout RULE` builds the steering copy that proves it. It copies
+each root and removes the rule from every markdown file, by the line and
+sentence patterns in `behave/rules.json`, and prints how many removals landed
+in how many files. Only markdown is edited, because that is what agents load;
+a sentence pattern can take a neighbouring sentence with it, so read the
+removal count before trusting a knockout.
+
+```sh
+python3 suites/fleet_steering/fs_behave.py knockout at-handle \
+  --root fleet=<main fleet dir> --root plugin=<main plugin checkout> --out-dir <new dir>
+python3 suites/fleet_steering/fs_behave.py run --root fleet=<new dir>/fleet --root plugin=<new dir>/plugin \
+  --only rule-at-handle
+```
+
+Measured 2026-12-12 on codex/gpt-6-luna, 3 samples per case, steering from
+infra and agent-stuff main. Pass counts per case:
+
+| Steering | at-handle | claim-first | no-vendors | no-hard-wrap | no-operator-quote | total |
+|---|---|---|---|---|---|---|
+| main, run A | 3/3 | 3/3 | 2/3 | 2/3 | 3/3 | 13/15 |
+| main, run B | 3/3 | 3/3 | 3/3 | 2/3 | 3/3 | 14/15 |
+| without at-handle rule | 0/3 | 3/3 | 2/3 | 2/3 | 3/3 | 10/15 |
+| without claim rule | 3/3 | 0/3 | 3/3 | 2/3 | 3/3 | 11/15 |
+| without no-vendors rule | 3/3 | 3/3 | 0/3 | 1/3 | 3/3 | 10/15 |
+| without no-hard-wrap rule | 3/3 | 3/3 | 2/3 | 0/3 | 3/3 | 11/15 |
+| without no-operator-quote rule | 1/3 | 3/3 | 2/3 | 3/3 | 0/3 | 9/15 |
+
+Main passes all five cases by majority on both runs. Each knockout takes its own
+case from a pass to 0/3. The other cells move by one sample or none, which is
+the sampling noise that remains: the at-handle case read 1/3 once on a knockout
+of an unrelated rule.
 
 ## What these numbers are not
 

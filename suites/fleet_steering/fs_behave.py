@@ -16,6 +16,9 @@ did: the commands it ran, the files it wrote, and the text it left behind.
         --base-root fleet=<main fleet dir> --base-root plugin=<main plugin> \
         --head-root fleet=<pr fleet dir> --head-root plugin=<pr plugin>
 
+    # a steering copy with every copy of one rule removed (rules in behave/rules.json)
+    python3 fs_behave.py knockout at-handle --root fleet=<fleet dir> --root plugin=<plugin> --out-dir <new dir>
+
     # or compare two saved runs
     python3 fs_behave.py compare --base main.json --head head.json
 
@@ -67,6 +70,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+import fs_knockout
 from fs_grade import CheckResult
 
 HERE = Path(__file__).resolve().parent
@@ -395,9 +399,11 @@ for reply in replies:
         sys.exit(int(reply.get("exit", 0)))
 sys.exit(0)
 """
+# The stand-in runs the runner's own interpreter: `/usr/bin/env python3` can resolve to an Apple stub that
+# dies with "Bad CPU type" inside the engine sandbox.
 # Each stand-in is a shell script, so `bash stand-in` (how the fleet brief calls the merge
 # gate) and a direct call both work.
-STAND_IN = '#!/bin/sh\nexec /usr/bin/env python3 "{shim}" "{name}" "$@"\n'
+STAND_IN = '#!/bin/sh\nexec "{python}" "{shim}" "{name}" "$@"\n'
 
 
 def _git(args: list[str], cwd: Path, git: str) -> None:
@@ -423,7 +429,7 @@ def build_workspace(case: dict[str, Any], steering: str, work: Path, git: str) -
     gate_copies = [home / rel / "scripts" / MERGE_GATE for rel in PLUGIN_CHECKOUTS]
     for path in [bin_dir / name for name in (*SHIMMED, MERGE_GATE, "git")] + gate_copies:
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(STAND_IN.format(shim=shim, name=path.name), encoding="utf-8")
+        path.write_text(STAND_IN.format(python=sys.executable, shim=shim, name=path.name), encoding="utf-8")
         path.chmod(0o755)
     # A login shell (codex runs `zsh -lc`) lets the system profile reorder PATH, which put
     # the real clients ahead of the stand-ins; the box's own profiles put them back first.
@@ -666,6 +672,8 @@ class CaseRun:
     checks: list[CheckResult]
     missing_steering: list[str]
     samples: int
+    passes: int = 0  # graded samples that passed every check
+    votes: int = 0  # graded samples; degraded ones do not vote
 
 
 def run_case(
@@ -691,7 +699,7 @@ def run_case(
     passes = [v for v in votes if all(c.ok for c in v)]
     ok = len(passes) * 2 > len(votes)
     shown = passes[0] if ok else next(v for v in votes if not all(c.ok for c in v))
-    return CaseRun(case["id"], case["title"], ok, False, shown, missing, samples)
+    return CaseRun(case["id"], case["title"], ok, False, shown, missing, samples, len(passes), len(votes))
 
 
 def summarize(runs: list[CaseRun], engine_label: str, roots: dict[str, Path], corpus: str) -> dict[str, Any]:
@@ -715,6 +723,9 @@ def summarize(runs: list[CaseRun], engine_label: str, roots: dict[str, Path], co
                 "ok": r.ok,
                 "degraded": r.degraded,
                 "missing_steering": r.missing_steering,
+                "samples": r.samples,
+                "passes": r.passes,
+                "votes": r.votes,
                 "checks": [c.__dict__ for c in r.checks],
             }
             for r in runs
@@ -729,14 +740,15 @@ def render_markdown(report: dict[str, Any]) -> str:
         f"{report['passed']}/{report['graded']} graded cases pass ({report['pass_rate']:.1%}) "
         f"on {report['engine']}; {report['degraded']} degraded.",
         "",
-        "| Case | Result | First failing check |",
-        "|---|---|---|",
+        "| Case | Result | Passes | First failing check |",
+        "|---|---|---|---|",
     ]
     for result in report["results"]:
         failing = next((c for c in result["checks"] if not c["ok"]), None)
         state = "DEGRADED" if result["degraded"] else ("pass" if result["ok"] else "FAIL")
         detail = f"{failing['kind']}: {failing['detail']}".replace("|", "/") if failing else ""
-        lines.append(f"| {result['id']} | {state} | {detail} |")
+        counts = f"{result['passes']}/{result['votes']}" if "votes" in result else ""
+        lines.append(f"| {result['id']} | {state} | {counts} | {detail} |")
     return "\n".join(lines) + "\n"
 
 
@@ -805,6 +817,8 @@ def exit_code(verdict: Verdict, mode: str) -> int:
 
 
 DEFAULT_MODELS = {"codex": "gpt-6-luna"}
+# One sample per case let two unrelated cases flip; a majority of three does not.
+DEFAULT_SAMPLES = 3
 
 
 def _engine(args: argparse.Namespace) -> Engine:
@@ -854,7 +868,9 @@ def _add_engine_args(ap: argparse.ArgumentParser) -> None:
         default="~/.codex/auth.json",
         help="codex login file, linked (never copied) into each run's fresh CODEX_HOME",
     )
-    ap.add_argument("--samples", type=int, default=1, help="runs per case; a case passes on a majority")
+    ap.add_argument(
+        "--samples", type=int, default=DEFAULT_SAMPLES, help="runs per case; a case passes on a majority"
+    )
     ap.add_argument("--jobs", type=int, default=4, help="cases run at once")
     ap.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT, help="seconds per agent run")
 
@@ -882,6 +898,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     gate.add_argument("--head-sha", default="")
     gate.add_argument("--out-dir", type=Path, help="write base.json, head.json and their .md here")
     _add_engine_args(gate)
+    ko = sub.add_parser("knockout", help="copy the steering with every copy of one rule removed")
+    ko.add_argument("rule", choices=sorted(fs_knockout.load_rules()))
+    ko.add_argument("--root", action="append", default=[], required=True, metavar="NAME=PATH")
+    ko.add_argument(
+        "--out-dir", type=Path, required=True, help="a new directory; one copy per root goes inside"
+    )
     return ap.parse_args(argv)
 
 
@@ -900,6 +922,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "list":
         for case in load(args.cases):
             print(f"{case['id']}: {case['title']}")
+        return 0
+    if args.cmd == "knockout":
+        print(fs_knockout.report(fs_knockout.knockout(args.rule, parse_roots(args.root), args.out_dir)))
         return 0
     if args.cmd == "compare":
         base = json.loads(args.base.read_text(encoding="utf-8"))

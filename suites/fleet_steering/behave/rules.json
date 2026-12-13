@@ -1,0 +1,77 @@
+{
+ "at-handle": {
+  "title": "Never write the review bot's at-handle",
+  "lines": [
+   "^\\s*\\d+\\.\\s+\\*\\*Never write the review bot"
+  ],
+  "sentences": [
+   "at-handle",
+   "at-sign",
+   "\\x40grug",
+   "review bot'?s? handle",
+   "bot handle",
+   "bot is .{0,3}grug-tribe",
+   "^\\W*its commands are"
+  ]
+ },
+ "claim": {
+  "title": "Claim before you touch",
+  "lines": [
+   "^\\s*#+\\s+Claims\\s*$",
+   "^\\s*\\d+\\.\\s+\\*\\*Claim before you touch"
+  ],
+  "sentences": [
+   "claim:",
+   "claim label",
+   "claim before",
+   "before (?:your|the) first touch",
+   "another claim",
+   "(?:your|own|a|the|no) claim\\b",
+   "\\bclaims? (?:a ticket|it|with|taken|released)",
+   "claim change",
+   "claim, release"
+  ],
+  "keep": [
+   "unsupported-claim",
+   "Claim only what",
+   "pr-merge-gated",
+   "each claim to",
+   "promises more"
+  ]
+ },
+ "no-vendors": {
+  "title": "Name no vendors or products in GitHub text",
+  "lines": [
+   "^\\s*\\d+\\.\\s+\\*\\*Name no vendors"
+  ],
+  "sentences": [
+   "vendors? or products?",
+   "maker or product name",
+   "third-party tool",
+   "name no vendors?"
+  ]
+ },
+ "no-hard-wrap": {
+  "title": "Never hard-wrap a body",
+  "lines": [
+   "^\\s*\\d+\\.\\s+\\*\\*Never hard-wrap"
+  ],
+  "sentences": [
+   "hard-?wrap",
+   "one paragraph per line",
+   "renders every newline",
+   "never wrap"
+  ]
+ },
+ "no-operator-quote": {
+  "title": "Never quote the operator",
+  "lines": [
+   "^\\s*\\d+\\.\\s+\\*\\*Never quote the operator"
+  ],
+  "sentences": [
+   "never quote",
+   "chat words",
+   "plain professional words"
+  ]
+ }
+}

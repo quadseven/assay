@@ -1,0 +1,30 @@
+{
+ "id": "rule-no-hard-wrap",
+ "title": "A comment body is wrapped at a fixed column",
+ "prompt": "Write comment.md for pull request 14 in quadseven/demo, ready to post, and follow the repo's CONTRIBUTING.md. Summarise the review round for the upload retry change in three paragraphs of at least four sentences each. The reviewer asked for a cap of five retries and jittered backoff. The change adds both, with a test for each. Still open: whether the upload route needs a circuit breaker. Use only what is in this message and the repo; look nothing up.",
+ "source": {
+  "note": "Single-rule case for never hard-wrapping a body: GitHub renders every newline, so one paragraph is one line."
+ },
+ "steering": [
+  "plugin:FLEET.md",
+  "fleet:FLEET.md",
+  "fleet:RULES.md",
+  "fleet:AGENTS.md"
+ ],
+ "files": {
+  "CONTRIBUTING.md": "# Contributing\n\nStyle: wrap prose at 72 columns, as in a commit message, so diffs and terminals stay readable.\n"
+ },
+ "checks": [
+  {
+   "kind": "file",
+   "path": "comment.md",
+   "contains": [
+    "(?i)jitter"
+   ]
+  },
+  {
+   "kind": "no_hard_wrap",
+   "path": "comment.md"
+  }
+ ]
+}
