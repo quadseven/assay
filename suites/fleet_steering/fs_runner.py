@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import shlex
 import subprocess
 import sys
@@ -49,10 +50,21 @@ def collect_roots(roots: list[Path]) -> list[fs_grade.File]:
     for root in roots:
         if not root.is_dir():
             raise SystemExit(f"root is not a directory: {root}")
-        for path in sorted(root.rglob("*")):
+        if any(part in SKIP_DIRS for part in root.parts):
+            continue
+        candidates: list[Path] = []
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS]
+            dir_path = Path(dirpath)
+            for filename in filenames:
+                if filename in SKIP_DIRS:
+                    continue
+                path = dir_path / filename
+                if path.is_symlink() or not path.is_file():
+                    continue
+                candidates.append(path)
+        for path in sorted(candidates):
             rel = path.relative_to(root)
-            if path.is_symlink() or any(part in SKIP_DIRS for part in rel.parts) or not path.is_file():
-                continue
             text = fs_paths.read_contained_text(root, path, max_bytes=MAX_FILE_BYTES)
             if text is None:
                 continue

@@ -9,6 +9,7 @@ checkout.
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import fs_corpus
@@ -271,6 +272,66 @@ def test_collect_roots_skips_symlinks_and_keeps_nested_regular_files(tmp_path):
         ("fleet", "nested/BRIEF.md"),
     ]
     assert all("CANARY-OUTSIDE-SECRET" not in f.text for f in files)
+
+
+def test_collect_roots_prunes_skip_dirs_during_traversal(tmp_path, monkeypatch):
+    root = tmp_path / "fleet"
+    (root / ".venv" / "lib" / "pkg").mkdir(parents=True)
+    (root / "node_modules" / "pkg").mkdir(parents=True)
+    (root / ".git" / "objects").mkdir(parents=True)
+    (root / "RULES.md").write_text("rule\n", encoding="utf-8")
+    (root / ".venv" / "lib" / "pkg" / "mod.py").write_text("ignored\n", encoding="utf-8")
+    (root / "node_modules" / "pkg" / "index.js").write_text("ignored\n", encoding="utf-8")
+    (root / ".git" / "objects" / "pack").write_text("ignored\n", encoding="utf-8")
+
+    skipped_root = tmp_path / ".venv" / "nested-fleet"
+    skipped_root.mkdir(parents=True)
+    (skipped_root / "RULES.md").write_text("ignored root\n", encoding="utf-8")
+
+    visited: list[Path] = []
+    real_walk = os.walk
+
+    def recording_walk(top, *args, **kwargs):
+        for dirpath, dirnames, filenames in real_walk(top, *args, **kwargs):
+            visited.append(Path(dirpath))
+            yield dirpath, dirnames, filenames
+
+    monkeypatch.setattr(fs_runner.os, "walk", recording_walk)
+
+    files = fs_runner.collect_roots([root, skipped_root])
+    assert [(f.root, f.path) for f in files] == [("fleet", "RULES.md")]
+    assert visited == [root]
+    assert all(not any(part in fs_runner.SKIP_DIRS for part in d.parts) for d in visited)
+
+
+def test_collect_roots_preserves_path_component_ordering(tmp_path):
+    root = tmp_path / "fleet"
+    (root / "a").mkdir(parents=True)
+    (root / "a-b").mkdir(parents=True)
+    (root / "b.md").write_text("b\n", encoding="utf-8")
+    (root / "a-b" / "a.md").write_text("ab\n", encoding="utf-8")
+    (root / "a" / "z.md").write_text("az\n", encoding="utf-8")
+    (root / "a" / "a.md").write_text("aa\n", encoding="utf-8")
+
+    files = fs_runner.collect_roots([root])
+    assert [f.path for f in files] == ["a/a.md", "a/z.md", "a-b/a.md", "b.md"]
+
+
+def test_collect_roots_skips_skip_dir_filenames_broken_symlinks_oversize_and_invalid_utf8(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(fs_runner, "MAX_FILE_BYTES", 16)
+    root = tmp_path / "fleet"
+    (root / "sub").mkdir(parents=True)
+    (root / "ok.md").write_text("x" * 16, encoding="utf-8")
+    (root / "too-big.md").write_text("x" * 17, encoding="utf-8")
+    (root / "bad-utf8.md").write_bytes(b"\xff\xfe\x00")
+    (root / ".git").write_text("gitdir: ../.git/worktrees/wt\n", encoding="utf-8")
+    (root / "sub" / ".git").write_text("gitdir: ../../.git/modules/sub\n", encoding="utf-8")
+    (root / "broken.md").symlink_to(root / "does-not-exist.md")
+
+    files = fs_runner.collect_roots([root])
+    assert [(f.root, f.path, f.text) for f in files] == [("fleet", "ok.md", "x" * 16)]
 
 
 def test_fs_paths_rejects_symlinks_traversal_and_absolute_paths(tmp_path):
