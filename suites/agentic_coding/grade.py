@@ -44,11 +44,11 @@ from dataclasses import dataclass
 # and the counts are what decide `solved`/`regressed`, so a parse miss must
 # be loud rather than silently reading as zero failures.
 _COUNT = re.compile(r"(\d+) (passed|failed|error|errors|skipped|xfailed)")
-_SUMMARY_TOKEN = (
+_SUMMARY_PART = (
     r"\d+ (?:passed|failed|error|errors|skipped|xfailed|xpassed|warning|warnings|deselected|rerun|reruns)"
 )
 _SUMMARY_LINE = re.compile(
-    rf"^\s*(?:=+\s+)?(?P<counts>{_SUMMARY_TOKEN}(?:,\s*{_SUMMARY_TOKEN})*)"
+    rf"^\s*(?:=+\s+)?(?P<counts>{_SUMMARY_PART}(?:,\s*{_SUMMARY_PART})*)"
     r"\s+in\s+\d+(?:\.\d+)?s(?:\s+\(\d+:\d+:\d+\))?(?:\s+=+)?\s*$"
 )
 
@@ -141,7 +141,8 @@ def read_pytest_run(stdout: str, exit_code: int) -> PytestRun:
     always pytest's. A clean green summary (`run.green and run.skipped == 0`)
     is rejected as unparsed when `exit_code != 0` or when any earlier summary
     line reported skipped or failed tests. Genuine unspoofed skip summaries
-    (`run.skipped > 0`) are preserved so `grade()` keeps exact skip
+    (where the final summary has `run.skipped > 0` and is not followed by a
+    trailing green summary) are preserved so `grade()` keeps exact skip
     diagnostics even when the runner enforces a nonzero exit on skips.
     """
     summaries = _parse_summaries(stdout)

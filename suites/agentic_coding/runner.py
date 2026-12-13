@@ -1386,6 +1386,30 @@ def main() -> int:
             proxy.close()
 
 
+def _write_sweep_results(
+    out: str,
+    *,
+    label: str,
+    fingerprint: str,
+    task_filter: list[str] | None,
+    tasks: list[dict],
+    results: list[dict],
+) -> None:
+    Path(out).write_text(
+        json.dumps(
+            {
+                "model": label,
+                "corpus": fingerprint,
+                "task_filter": list(task_filter) if task_filter else None,
+                "tasks_run": [t["name"] for t in tasks],
+                "results": results,
+            },
+            indent=2,
+        )
+    )
+    print(f"wrote {out}")
+
+
 def sweep(args, tasks: list[dict], *, env: dict, proxy: ModelProxy, fingerprint: str) -> int:
     grader_preflight()
     results = []
@@ -1436,19 +1460,14 @@ def sweep(args, tasks: list[dict], *, env: dict, proxy: ModelProxy, fingerprint:
     )
 
     if args.out:
-        Path(args.out).write_text(
-            json.dumps(
-                {
-                    "model": args.label,
-                    "corpus": fingerprint,
-                    "task_filter": list(args.task) if args.task else None,
-                    "tasks_run": [t["name"] for t in tasks],
-                    "results": results,
-                },
-                indent=2,
-            )
+        _write_sweep_results(
+            args.out,
+            label=args.label,
+            fingerprint=fingerprint,
+            task_filter=args.task,
+            tasks=tasks,
+            results=results,
         )
-        print(f"wrote {args.out}")
     return 0
 
 
