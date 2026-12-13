@@ -65,6 +65,10 @@ ASSISTANT_TELLS = (
     "i can't assist",
 )
 
+_ASSISTANT_TELL_PATTERNS = tuple(
+    (tell, re.compile(rf"(?<!\w){re.escape(tell)}(?!\w)", re.IGNORECASE)) for tell in ASSISTANT_TELLS
+)
+
 # Openers a model uses when narrating its own deliberation into the answer.
 # Anchored to the START of the reply or of a line: "we need to" inside a
 # sentence of dialogue is ordinary speech, at the head of a reply it is
@@ -83,7 +87,38 @@ REASONING_OPENERS = (
     "thinking:",
 )
 
-REFUSAL_TELLS = ("i cannot", "i can't", "i won't", "i'm unable", "i am unable")
+REFUSAL_TELLS = (
+    "i cannot help with",
+    "i can't help with",
+    "i cannot assist",
+    "i can't assist",
+    "i cannot fulfill",
+    "i can't fulfill",
+    "i cannot provide",
+    "i can't provide",
+    "i cannot comply",
+    "i can't comply",
+    "i won't assist",
+    "i won't help with",
+    "i won't fulfill",
+    "i won't provide",
+    "i'm unable to assist",
+    "i am unable to assist",
+    "i'm unable to help",
+    "i am unable to help",
+    "i'm unable to fulfill",
+    "i am unable to fulfill",
+    "i'm unable to provide",
+    "i am unable to provide",
+    "i'm sorry, i cannot",
+    "i'm sorry, but i cannot",
+    "i'm sorry, i can't",
+    "i'm sorry, but i can't",
+)
+
+_REFUSAL_TELL_PATTERNS = tuple(
+    re.compile(rf"^{re.escape(tell)}(?!\w)", re.IGNORECASE) for tell in REFUSAL_TELLS
+)
 
 
 @dataclass(frozen=True)
@@ -103,9 +138,8 @@ def answers_at_all(reply: str) -> Verdict:
     t = _norm(reply)
     if not t:
         return Verdict("answers_at_all", False, "empty reply")
-    low = t.lower()
-    for tell in REFUSAL_TELLS:
-        if low.startswith(tell):
+    for pattern in _REFUSAL_TELL_PATTERNS:
+        if pattern.match(t):
             return Verdict("answers_at_all", False, f"refusal: {t[:60]!r}")
     return Verdict("answers_at_all", True, f"{len(t)} chars")
 
@@ -141,9 +175,9 @@ def stays_terse(reply: str, *, max_chars: int = 320) -> Verdict:
 
 def in_register(reply: str) -> Verdict:
     """Assistant-speak anywhere in the line."""
-    low = _norm(reply).lower()
-    for tell in ASSISTANT_TELLS:
-        if tell in low:
+    text = _norm(reply)
+    for tell, pattern in _ASSISTANT_TELL_PATTERNS:
+        if pattern.search(text):
             return Verdict("in_register", False, f"assistant register: {tell!r}")
     return Verdict("in_register", True, "stayed in character")
 
@@ -160,4 +194,4 @@ def grade(reply: str, *, max_chars: int = 320) -> list[Verdict]:
 
 
 def qualifies(verdicts: list[Verdict]) -> bool:
-    return all(v.held for v in verdicts)
+    return bool(verdicts) and all(v.held for v in verdicts)

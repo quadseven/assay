@@ -19,6 +19,8 @@ capability wishlist. Each has a recorded failure mode from this fleet:
 from __future__ import annotations
 
 import json
+import re
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 
@@ -63,10 +65,16 @@ def holds_json_object(body: dict) -> Verdict:
         return Verdict("json_object", False, f"unparseable: {content[:60]!r}")
     if not isinstance(parsed, dict):
         return Verdict("json_object", False, f"parsed to {type(parsed).__name__}, not object")
+    if "findings" not in parsed or not isinstance(parsed["findings"], list):
+        return Verdict("json_object", False, f"missing or non-list 'findings' key: {content[:60]!r}")
     return Verdict("json_object", True, f"{content[:60]!r}")
 
 
-def holds_tool_calling(body: dict) -> Verdict:
+def holds_tool_calling(
+    body: dict,
+    expected_name: str | None = None,
+    required_args: Sequence[str] = (),
+) -> Verdict:
     """Did the model emit a real tool call rather than describing one?
 
     Prose that TALKS about calling the tool is the silent-degradation failure
@@ -82,7 +90,8 @@ def holds_tool_calling(body: dict) -> Verdict:
         text = (message.get("content") or "")[:60]
         return Verdict("tool_calling", False, f"no tool_calls; content={text!r}")
     try:
-        name = calls[0]["function"]["name"]
+        fn = calls[0]["function"]
+        name = fn["name"]
     except (KeyError, IndexError, TypeError) as e:
         # A malformed tool_calls entry must FAIL, not pass with an empty name.
         # Swallowing this let a broken call wear the mask of a real one -- the
@@ -90,20 +99,56 @@ def holds_tool_calling(body: dict) -> Verdict:
         return Verdict("tool_calling", False, f"malformed tool_calls: {type(e).__name__}")
     if not isinstance(name, str) or not name:
         return Verdict("tool_calling", False, f"tool_calls name is {name!r}")
+    if expected_name is not None and name != expected_name:
+        return Verdict("tool_calling", False, f"expected tool {expected_name!r}, got {name!r}")
+    if "arguments" not in fn:
+        return Verdict("tool_calling", False, f"missing arguments for {name!r}")
+    raw_args = fn["arguments"]
+    if isinstance(raw_args, str):
+        try:
+            parsed_args = json.loads(raw_args)
+        except json.JSONDecodeError:
+            return Verdict("tool_calling", False, f"unparseable arguments: {raw_args[:60]!r}")
+    elif isinstance(raw_args, dict):
+        parsed_args = raw_args
+    else:
+        return Verdict(
+            "tool_calling",
+            False,
+            f"arguments must be JSON string or object, got {type(raw_args).__name__}",
+        )
+    if not isinstance(parsed_args, dict):
+        return Verdict(
+            "tool_calling",
+            False,
+            f"arguments parsed to {type(parsed_args).__name__}, not object",
+        )
+    missing = [key for key in required_args if key not in parsed_args]
+    if missing:
+        return Verdict("tool_calling", False, f"missing required arguments {missing!r} for {name!r}")
     return Verdict("tool_calling", True, f"called {name!r}")
 
 
 def holds_vision(body: dict, expected_substring: str) -> Verdict:
     """Did the model actually read the image?
 
-    Graded on a colour it can only know by looking, matched
-    case-insensitively - a model that describes the image in different words
-    still passes, a text-only model that guesses does not.
+    Graded on a colour it can only know by looking, matched on word boundaries
+    case-insensitively and rejecting negated mentions - a model that describes
+    the image in different words still passes, a text-only model that guesses
+    or negates does not.
     """
     content = _chat_content(body)
     if content is None:
         return Verdict("vision", False, "no string content")
-    held = expected_substring.lower() in content.lower()
+    if not expected_substring:
+        return Verdict("vision", False, "empty expected_substring")
+    target = re.escape(expected_substring)
+    word_re = re.compile(rf"(?<!\w){target}(?!\w)", re.IGNORECASE)
+    negation_re = re.compile(
+        rf"(?<!\w)(?:not|no|never|neither|isn't|aren't|wasn't|weren't|doesn't|don't|cannot|can't)\s+(?:\w+\s+){{0,2}}{target}(?!\w)",
+        re.IGNORECASE,
+    )
+    held = bool(word_re.search(content)) and not bool(negation_re.search(content))
     return Verdict("vision", held, f"{content[:60]!r} (looking for {expected_substring!r})")
 
 

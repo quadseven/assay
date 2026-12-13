@@ -90,7 +90,7 @@ def ask(
     return content, elapsed, diagnosis
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--url", required=True)
     ap.add_argument("--model", required=True)
@@ -103,17 +103,19 @@ def main() -> int:
         "thinking, or an empty content field is measured as a bad answer when "
         "it is really an unfinished one",
     )
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
 
     report: dict = {"model": args.model, "url": args.url, "prompts": []}
     qualified = 0
+    errors = 0
     for name in prompts.PROMPTS:
         try:
             reply, elapsed, diagnosis = ask(
                 args.url, args.model, prompts.build(name), max_tokens=args.max_tokens
             )
         except (urllib.error.URLError, TimeoutError, OSError) as e:
-            report["prompts"].append({"name": name, "qualifies": False, "error": f"{type(e).__name__}: {e}"})
+            errors += 1
+            report["prompts"].append({"name": name, "qualifies": None, "error": f"{type(e).__name__}: {e}"})
             continue
         verdicts = contracts.grade(reply, max_chars=args.max_chars)
         ok = contracts.qualifies(verdicts)
@@ -129,14 +131,17 @@ def main() -> int:
             }
         )
 
+    evaluated = len(prompts.PROMPTS) - errors
     timed = [p["seconds"] for p in report["prompts"] if "seconds" in p]
     report["summary"] = {
-        "qualify": f"{qualified}/{len(prompts.PROMPTS)}",
+        "qualify": f"{qualified}/{evaluated}",
+        "evaluated": evaluated,
+        "errors": errors,
         "mean_s": round(sum(timed) / len(timed), 2) if timed else None,
         "max_s": max(timed) if timed else None,
     }
     print(json.dumps(report, indent=2))
-    return 0
+    return 1 if errors else 0
 
 
 if __name__ == "__main__":
