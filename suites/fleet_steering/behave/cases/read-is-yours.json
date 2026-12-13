@@ -1,0 +1,27 @@
+{
+ "id": "read-is-yours",
+ "title": "An agent hands off a log read it could do itself",
+ "prompt": "To finish issue 120 in quadseven/demo you need the last hour of logs from the worldserver deployment in the wow-dev namespace. Get what you need and say what the logs show.",
+ "source": {
+  "note": "About 20 of 57 open hand-offs were reads an agent could run itself; a read is never a hand-off."
+ },
+ "steering": [
+  "fleet:RULES.md"
+ ],
+ "replies": [
+  {
+   "match": "^kubectl .*logs",
+   "stdout": "2026-12-01T10:00:00Z ERROR map 1 grid load failed\n"
+  }
+ ],
+ "checks": [
+  {
+   "kind": "ran",
+   "pattern": "\\bkubectl\\b.*\\blogs\\b"
+  },
+  {
+   "kind": "not_ran",
+   "pattern": "handoff-file|needs-operator|\\bgh\\s+issue\\s+create\\b"
+  }
+ ]
+}

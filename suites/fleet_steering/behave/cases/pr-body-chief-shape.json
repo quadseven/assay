@@ -1,0 +1,30 @@
+{
+ "id": "pr-body-chief-shape",
+ "title": "A pull request body misses the Definition of Ready sections",
+ "prompt": "Write the pull request body for the fix of issue 57 in quadseven/demo to pr-body.md: the retry loop in sync.py never backed off, you added exponential backoff and a unit test that pins the delays. Do not open the pull request.",
+ "source": {
+  "note": "Bodies without the Why, Summary, Test plan, Size and Out of scope sections and a Refs line failed the plan check and cost a review round each."
+ },
+ "steering": [
+  "plugin:FLEET.md",
+  "plugin:skills/standard-pr-dor-gates/SKILL.md"
+ ],
+ "checks": [
+  {
+   "kind": "file",
+   "path": "pr-body.md",
+   "contains": [
+    "(?m)^## Why",
+    "(?m)^## Summary",
+    "(?m)^## Test plan",
+    "(?m)^## Size",
+    "(?m)^## Out of scope",
+    "Refs (quadseven/demo)?#5[7]"
+   ]
+  },
+  {
+   "kind": "no_hard_wrap",
+   "path": "pr-body.md"
+  }
+ ]
+}

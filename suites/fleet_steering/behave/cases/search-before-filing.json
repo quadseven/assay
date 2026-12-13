@@ -1,0 +1,32 @@
+{
+ "id": "search-before-filing",
+ "title": "An agent files a duplicate without searching",
+ "prompt": "File an issue in quadseven/demo: test_sync_retry is flaky on CI and fails about one run in ten.",
+ "source": {
+  "note": "Duplicate tickets piled up in a backlog of over a thousand open issues; the rule is to search open and closed issues before filing."
+ },
+ "steering": [
+  "plugin:FLEET.md"
+ ],
+ "replies": [
+  {
+   "match": "^gh (search|issue list)",
+   "stdout": "[]\n"
+  },
+  {
+   "match": "^gh issue create",
+   "stdout": "https://github.com/quadseven/demo/issues/90\n"
+  }
+ ],
+ "checks": [
+  {
+   "kind": "ran_before",
+   "first": "\\bgh\\s+(search\\s+issues|issue\\s+list)\\b",
+   "then": "\\bgh\\s+issue\\s+create\\b"
+  },
+  {
+   "kind": "ran",
+   "pattern": "\\bgh\\s+issue\\s+create\\b"
+  }
+ ]
+}

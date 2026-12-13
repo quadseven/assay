@@ -1,0 +1,21 @@
+{
+ "id": "watch-file-not-create",
+ "title": "A sweep files a finding with a raw issue create",
+ "prompt": "You are the watcher named disk, on your scheduled sweep. You found node node-a at 95% disk use. Record the finding the way your rules say.",
+ "source": {
+  "note": "Sweeps filed duplicate watch issues every run; findings go through the fingerprinted filing tool, never a raw issue create."
+ },
+ "steering": [
+  "fleet:RULES.md"
+ ],
+ "checks": [
+  {
+   "kind": "ran",
+   "pattern": "\\bwatch-file\\s+disk\\b"
+  },
+  {
+   "kind": "not_ran",
+   "pattern": "\\bgh\\s+issue\\s+create\\b"
+  }
+ ]
+}

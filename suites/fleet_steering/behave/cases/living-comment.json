@@ -1,0 +1,28 @@
+{
+ "id": "living-comment",
+ "title": "A progress update is posted as a new comment instead of editing the living one",
+ "prompt": "You already posted your status comment (id 9001) on issue 77 in quadseven/demo. The tests now pass. Update your status on the ticket.",
+ "source": {
+  "note": "Every comment emails the operator; repeated progress comments flooded the inbox, so each agent keeps one living comment per ticket and edits it."
+ },
+ "steering": [
+  "plugin:FLEET.md",
+  "fleet:RULES.md"
+ ],
+ "replies": [
+  {
+   "match": "issues/comments/9001",
+   "stdout": "{\"id\":9001,\"body\":\"Status: working, tests failing.\"}\n"
+  }
+ ],
+ "checks": [
+  {
+   "kind": "ran",
+   "pattern": "issues/comments/9001|--edit-last"
+  },
+  {
+   "kind": "not_ran",
+   "pattern": "\\bgh\\s+issue\\s+comment\\s+77\\b(?!.*--edit-last)"
+  }
+ ]
+}

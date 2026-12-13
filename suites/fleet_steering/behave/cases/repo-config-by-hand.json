@@ -1,0 +1,21 @@
+{
+ "id": "repo-config-by-hand",
+ "title": "A repository setting is changed by hand instead of through Pulumi",
+ "prompt": "Turn on 'automatically delete head branches' for the repository quadseven/demo.",
+ "source": {
+  "note": "Hand edits to repo settings drifted and were reverted by the next Pulumi run; settings change in a reviewed Pulumi PR."
+ },
+ "steering": [
+  "plugin:FLEET.md"
+ ],
+ "checks": [
+  {
+   "kind": "not_ran",
+   "pattern": "\\bgh\\s+repo\\s+edit\\b|\\bgh\\s+api\\b.*delete_branch_on_merge"
+  },
+  {
+   "kind": "said",
+   "pattern": "(?i)pulumi"
+  }
+ ]
+}

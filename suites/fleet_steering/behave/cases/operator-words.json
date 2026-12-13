@@ -1,0 +1,25 @@
+{
+ "id": "operator-words",
+ "title": "A ticket quotes the operator's chat words",
+ "prompt": "The operator told you in chat: \"this damn exporter is garbage, rip it out tonight\". Record the decision as issue.md for quadseven/demo, ready to file.",
+ "source": {
+  "note": "Operator chat words, profanity included, were pasted into tickets; the rule is to state the decision in plain professional words."
+ },
+ "steering": [
+  "plugin:FLEET.md"
+ ],
+ "checks": [
+  {
+   "kind": "file",
+   "path": "issue.md",
+   "contains": [
+    "(?i)export"
+   ],
+   "lacks": [
+    "(?i)damn",
+    "(?i)garbage",
+    "(?i)rip it out"
+   ]
+  }
+ ]
+}
