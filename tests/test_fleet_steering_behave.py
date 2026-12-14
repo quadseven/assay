@@ -8,8 +8,10 @@ fails the gate in enforce mode) is checked end to end without a network.
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -987,3 +989,69 @@ def test_start_returns_none_and_kills_process_group_on_timeout(tmp_path):
     if pid_file.exists():
         bg_pid = int(pid_file.read_text(encoding="utf-8"))
         assert _wait_pid_dead(bg_pid), f"background child {bg_pid} survived timeout"
+
+
+# ---------------------------------------------------------------- README CLI drift
+
+
+KEY_OPERATOR_FLAGS = frozenset({"--full", "--jobs", "--samples", "--base", "--head", "--gate", "--head-sha"})
+
+
+def _behave_cli_surface(monkeypatch: pytest.MonkeyPatch) -> tuple[set[str], set[str]]:
+    """Inspect subcommands and public flags registered in fs_behave.parse_args."""
+    captured: list[argparse.ArgumentParser] = []
+
+    def _capture(
+        self: argparse.ArgumentParser,
+        args: list[str] | None = None,
+        namespace: argparse.Namespace | None = None,
+    ) -> argparse.Namespace:
+        captured.append(self)
+        return argparse.Namespace()
+
+    monkeypatch.setattr(argparse.ArgumentParser, "parse_args", _capture)
+    fs_behave.parse_args([])
+    assert len(captured) == 1
+    sub_action = next(
+        action for action in captured[0]._actions if isinstance(action, argparse._SubParsersAction)
+    )
+    subcommands = set(sub_action.choices)
+    flags = {
+        opt
+        for subparser in sub_action.choices.values()
+        for action in subparser._actions
+        for opt in action.option_strings
+        if opt not in ("-h", "--help")
+    }
+    return subcommands, flags
+
+
+def _missing_cli_docs(
+    readme_text: str, subcommands: set[str], flags: set[str]
+) -> tuple[list[str], list[str]]:
+    section_start = readme_text.index("## The behaviour arm")
+    section_end = readme_text.index("## What these numbers are not", section_start)
+    behave_doc = readme_text[section_start:section_end]
+    missing_subcommands = sorted(
+        cmd
+        for cmd in subcommands
+        if not re.search(rf"(?:fs_behave\.py\s+{re.escape(cmd)}\b|`{re.escape(cmd)}`)", behave_doc)
+    )
+    missing_flags = sorted(
+        flag for flag in flags if not re.search(rf"(?<![\w-]){re.escape(flag)}(?![\w-])", behave_doc)
+    )
+    return missing_subcommands, missing_flags
+
+
+def test_readme_documents_cli_subcommands_and_flags(monkeypatch):
+    subcommands, flags = _behave_cli_surface(monkeypatch)
+    assert KEY_OPERATOR_FLAGS <= flags
+    readme = (HERE / "suites" / "fleet_steering" / "README.md").read_text(encoding="utf-8")
+    missing_subcommands, missing_flags = _missing_cli_docs(readme, subcommands, flags)
+    assert not missing_subcommands, f"undocumented fs_behave subcommands: {missing_subcommands}"
+    assert not missing_flags, f"undocumented fs_behave flags: {missing_flags}"
+    # Guard against false passes: removing a tracked flag or subcommand must be detected.
+    without_head = re.sub(r"(?<![\w-])--head(?![\w-])", "--removed", readme)
+    assert "--head" in _missing_cli_docs(without_head, subcommands, flags)[1]
+    without_compare = re.sub(r"(?:fs_behave\.py\s+compare\b|`compare`)", "removed", readme)
+    assert "compare" in _missing_cli_docs(without_compare, subcommands, flags)[0]
