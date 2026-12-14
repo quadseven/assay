@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import hashlib
 import io
 import json
 import re
@@ -44,7 +45,7 @@ sys.path.insert(0, str(HERE))
 import lg_corpus as corpus  # noqa: E402
 import lg_grade as grade  # noqa: E402
 
-IMAGE = "loom-gates-replay:2"
+IMAGE = "loom-gates-replay:3"
 # What each checkout contributes: only the paths the gates import or run.
 CHECKOUT_PATHS = {
     "grug": ["services/_shared", "services/webhook"],
@@ -86,6 +87,24 @@ def scrub(text: str) -> str:
     return re.sub(r"(\d)\s?%", r"\1 pct", text)
 
 
+def scrub_results(results: list[dict]) -> list[dict]:
+    """Apply scrub() only to gate detail strings and finding message strings."""
+    out = []
+    for row in results:
+        cleaned = dict(row)
+        if isinstance(cleaned.get("detail"), str):
+            cleaned["detail"] = scrub(cleaned["detail"])
+        if isinstance(cleaned.get("findings"), list):
+            cleaned["findings"] = [
+                {**f, "message": scrub(f["message"])}
+                if isinstance(f, dict) and isinstance(f.get("message"), str)
+                else f
+                for f in cleaned["findings"]
+            ]
+        out.append(cleaned)
+    return out
+
+
 def head_of(path: Path) -> str:
     out = subprocess.run(
         ["git", "-C", str(path), "rev-parse", "--short=12", "HEAD"], capture_output=True, text=True
@@ -115,7 +134,7 @@ def _add_archive(tar: tarfile.TarFile, checkout: Path, prefix: str, paths: list[
             tar.addfile(member, src.extractfile(member) if member.isfile() else None)
 
 
-def payload(cases: list[dict], checkouts: dict[str, Path], scanner: Path | None) -> bytes:
+def payload(cases: list[dict], checkouts: dict[str, Path], scanner_bytes: bytes | None) -> bytes:
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w") as tar:
         for path in sorted(HERE.rglob("*")):
@@ -125,8 +144,8 @@ def payload(cases: list[dict], checkouts: dict[str, Path], scanner: Path | None)
         _add_bytes(tar, "cases.json", json.dumps([corpus.materialize(c) for c in cases]).encode())
         for name, checkout in checkouts.items():
             _add_archive(tar, checkout, name, CHECKOUT_PATHS[name])
-        if scanner:
-            _add_bytes(tar, "scanner/check_private_leaks.py", scanner.read_bytes())
+        if scanner_bytes is not None:
+            _add_bytes(tar, "scanner/check_private_leaks.py", scanner_bytes)
     return buf.getvalue()
 
 
@@ -158,15 +177,17 @@ def main() -> int:
         )
     cases = corpus.load()
     checkouts = {"grug": args.grug, "loom": args.loom, **({"infra": args.infra} if args.infra else {})}
+    scanner_bytes = args.leak_scanner.read_bytes() if args.leak_scanner else None
+    scanner_sha256 = hashlib.sha256(scanner_bytes).hexdigest() if scanner_bytes is not None else None
     ensure_image()
-    out = run_in_container(payload(cases, checkouts, args.leak_scanner))
+    out = run_in_container(payload(cases, checkouts, scanner_bytes))
     elder, loom = out["elder"], out["loom"]
     placement = out["placement"]
     if not args.infra:
         for row in placement:
             if row["status"] == grade.ABSENT:
                 row["detail"] = "no deployment repo checkout given"
-    results = elder["results"] + loom["results"] + placement
+    results = scrub_results(elder["results"] + loom["results"] + placement)
 
     meta = {
         "date": dt.datetime.now(dt.UTC).strftime("%Y-%m-%d %H:%MZ"),
@@ -177,13 +198,14 @@ def main() -> int:
         "elder_unreplayable": elder["unreplayable"],
         "elder_comment_renderer": elder.get("renderer", False),
         "loom_planned_modules": loom["modules"],
+        "leak_scanner_sha256": scanner_sha256,
     }
     summary = grade.summarize(cases, results)
     report = {"meta": meta, "summary": summary, "results": results}
     markdown = grade.render_markdown(cases, results, meta)
     if args.out:
         args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.with_suffix(".json").write_text(scrub(json.dumps(report, indent=1, sort_keys=True)) + "\n")
+        args.out.with_suffix(".json").write_text(json.dumps(report, indent=1, sort_keys=True) + "\n")
         args.out.with_suffix(".md").write_text(scrub(markdown))
     sys.stdout.write(markdown)
     return 0
