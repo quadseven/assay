@@ -48,6 +48,24 @@ EXCLUDED_CONFIG_ENV_VARS = frozenset({"LOOM_GATES_CONTAINER", "PATH"})
 # not direct user entrypoints.
 EXCLUDED_CONFIG_PATHS = ("suites/loom_gates/adapters/",)
 
+# Optional / runtime-enforced CLI flags that are not declared `required=True` in
+# argparse (so static AST cannot distinguish them from ordinary optional flags)
+# but are still documented in the root README Configuration table.
+RUNTIME_OPTIONAL_FLAGS = (
+    "--env",
+    "--engine-url",
+    "--engine-model",
+    "--engine-key-env",
+    "--codex-auth",
+    "--grug-sha",
+    "--rescore",
+    "--live",
+    "--historical",
+    "--findings",
+)
+
+_ENV_KEY_NAME_RE = re.compile(r"^[A-Z][A-Z0-9_]+$")
+
 
 def _iter_entrypoint_files(root: Path = ROOT) -> list[Path]:
     """Return sorted Python files under suites/ and tools/, excluding internal adapters."""
@@ -140,6 +158,34 @@ def _extract_required_cli_flags(tree: ast.AST) -> set[str]:
     return found
 
 
+def _extract_provider_env_keys(tree: ast.AST) -> set[str]:
+    """Extract env-var names from structured provider key tables (`api_key_env` / `key_env`)."""
+    found: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            for kw in node.keywords:
+                if (
+                    kw.arg
+                    and "key_env" in kw.arg.lower()
+                    and isinstance(kw.value, ast.Constant)
+                    and isinstance(kw.value.value, str)
+                    and _ENV_KEY_NAME_RE.match(kw.value.value)
+                ):
+                    found.add(kw.value.value)
+        elif isinstance(node, ast.Dict):
+            for key_node, val_node in zip(node.keys, node.values, strict=True):
+                if (
+                    isinstance(key_node, ast.Constant)
+                    and isinstance(key_node.value, str)
+                    and "key_env" in key_node.value.lower()
+                    and isinstance(val_node, ast.Constant)
+                    and isinstance(val_node.value, str)
+                    and _ENV_KEY_NAME_RE.match(val_node.value)
+                ):
+                    found.add(val_node.value)
+    return found
+
+
 def _discover_config_settings(root: Path = ROOT) -> dict[str, list[str]]:
     """Map each discovered user env var or required CLI flag to defining relative paths."""
     discovered: dict[str, list[str]] = {}
@@ -147,7 +193,7 @@ def _discover_config_settings(root: Path = ROOT) -> dict[str, list[str]]:
         rel = path.relative_to(root).as_posix()
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=rel)
         settings = (
-            _extract_literal_env_reads(tree) - EXCLUDED_CONFIG_ENV_VARS
+            (_extract_literal_env_reads(tree) | _extract_provider_env_keys(tree)) - EXCLUDED_CONFIG_ENV_VARS
         ) | _extract_required_cli_flags(tree)
         for setting in sorted(settings):
             discovered.setdefault(setting, []).append(rel)
@@ -247,50 +293,13 @@ class ReadmeStandardTest(unittest.TestCase):
                 self.assertIn(line.strip(), body)
 
     def test_configuration_names_the_settings_the_suites_read(self):
-        # Covers dynamically read env vars (e.g. cloud provider keys, --engine-key-env)
-        # and runtime-enforced flags that static AST traversal cannot infer.
+        # Dynamically discovers all env vars (literal reads + structured provider
+        # key tables) and required CLI flags, plus verifies runtime-enforced
+        # optional flags so new settings require no manual test updates.
         body = self.sections.get("Configuration", "")
-        for setting in (
-            "OLLAMA_BASE_URL",
-            "OLLAMA_TIMEOUT",
-            "OFF_PARQUET_PATH",
-            "POOLSIDE_API_KEY",
-            "OPENROUTER_API_KEY",
-            "ANTHROPIC_API_KEY",
-            "GEMINI_API_KEY",
-            "OPENAI_API_KEY",
-            "OPENCODE_GO_API_KEY",
-            "LR_GATEWAY_URL",
-            "LR_DEBUG",
-            "OFF_PARQUET_OPTIONAL",
-            "DD_LLMOBS_ENABLED",
-            "DD_LLMOBS_ML_APP",
-            "DD_API_KEY",
-            "DD_SITE",
-            "OPENROUTER_REFERER",
-            "LEAKSCAN_TERMS",
-            "--endpoint",
-            "--env",
-            "--url",
-            "--engine-url",
-            "--engine-model",
-            "--engine-key-env",
-            "--codex-auth",
-            "--root",
-            "--base-root",
-            "--head-root",
-            "--base",
-            "--head",
-            "--out-dir",
-            "--out",
-            "--grug-sha",
-            "--rescore",
-            "--live",
-            "--historical",
-            "--findings",
-            "--after",
-            "--before",
-        ):
+        discovered = _discover_config_settings(ROOT)
+        self.assertTrue(discovered, "expected AST discovery to find suite settings")
+        for setting in sorted(set(discovered) | set(RUNTIME_OPTIONAL_FLAGS)):
             with self.subTest(setting=setting):
                 self.assertIn(setting, body)
                 self.assertIn(setting, self._source_text())
@@ -335,6 +344,7 @@ class ReadmeStandardTest(unittest.TestCase):
             script.write_text(
                 "import argparse, os\n"
                 'VAL = os.environ.get("TEST_UNDOCUMENTED_VAR")\n'
+                'CFG = dict(api_key_env="TEST_PROVIDER_API_KEY")\n'
                 "ap = argparse.ArgumentParser()\n"
                 'ap.add_argument("--test-undocumented", required=True)\n',
                 encoding="utf-8",
@@ -344,6 +354,7 @@ class ReadmeStandardTest(unittest.TestCase):
                 missing,
                 [
                     ("--test-undocumented", ["suites/demo/demo_runner.py"]),
+                    ("TEST_PROVIDER_API_KEY", ["suites/demo/demo_runner.py"]),
                     ("TEST_UNDOCUMENTED_VAR", ["suites/demo/demo_runner.py"]),
                 ],
             )

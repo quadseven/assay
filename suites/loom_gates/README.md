@@ -97,7 +97,7 @@ docker run --rm -i --network none --read-only --tmpfs /tmp:rw,exec,nosuid,size=1
 Nothing from the host is mounted and no host environment variable is passed:
 the image sets HOME under the tmpfs and holds no credential. Inside,
 `lg_inbox.py` and both adapters call `lg_guard.assert_contained()` first and
-exit unless they see that box (the container marker, a non-root user, only a
+exit unless they see that box (the `LOOM_GATES_CONTAINER` container marker, a non-root user, only a
 loopback interface, a read-only root). The JSON comes back on stdout; grading
 and the result files happen on the host. `tests/test_loom_gates.py` proves the
 guard refuses outside the container, and that inside it a probe cannot open a
