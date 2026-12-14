@@ -1,67 +1,147 @@
 # Suites
 
-A suite answers one question about model behavior against one corpus. It owns
-everything it needs to answer that question and shares nothing it does not
-have to.
+A suite answers one question about model behavior against one corpus or task
+set. It owns everything it needs to answer that question and shares nothing it
+does not have to.
 
-Three suites are implemented today (`nutrition/`, `spark_serving/`,
-`agentic_coding/`) plus one design note (`review_quality/`). There is still no
-framework here, and the reason has changed: the three answer different enough
-questions that the seam has not appeared. What they DO share is a convention,
-not code -- the grading rule is a pure module with no IO, the corpus is frozen,
-and results are published whether or not they flatter. Extracting an
-abstraction from three files that merely rhyme would cost more than it saves.
+Ten suites are implemented today, and there is still no shared framework here:
+they answer different enough questions (coding tasks, serving contracts, macro
+extraction, persona voice, PR review replay, fleet steering) that forcing a
+shared base class or identical CLI flags would cost more than it saves. What
+they DO share is a convention, not code -- the grading rule is a pure module
+with no IO, corpora are frozen and pinned, and results are published whether or
+not they flatter.
+
+## Suites
+
+| Suite | What it measures |
+|---|---|
+| [`agentic_coding/`](agentic_coding/README.md) | Unattended backlog ticket completion in a contained runner with hidden tests. |
+| [`fleet_steering/`](fleet_steering/README.md) | Whether fleet steering (briefs, rules, `AGENTS.md`, skills, hooks) still holds past incident guards. |
+| [`lane_review/`](lane_review/README.md) | Whether the review bot stops damaging lane pull requests without blocking clean ones. |
+| [`loom_gates/`](loom_gates/README.md) | Whether merge gates between a lane pull request and merge stop the right cases on replay. |
+| [`loom_lanes/`](loom_lanes/README.md) | Per-lane and per-model outcomes on real Loom tickets collected from GitHub (runs no model). |
+| [`nutrition/`](nutrition/README.md) | NutriBench macro extraction across base, RAG, chain-of-thought, and cloud arms. |
+| [`persona_chat/`](persona_chat/README.md) | In-character voice usability and reply latency over persona prompts. |
+| [`pr_review/`](pr_review/README.md) | Review-bot precision and recall on merged pull requests later reverted or hotfixed vs clean controls. |
+| [`review_quality/`](review_quality/README.md) | Hosted and served model comparison for pull-request code review quality, latency, and cost. |
+| [`spark_serving/`](spark_serving/README.md) | Serving contract compliance (`json_object`, `tool_calling`, `vision`) and decode throughput. |
 
 ## Layout
 
-```
-suites/<name>/
-  README.md          the question, the method, every result, and the caveats
-  <runners>.py       one module per arm; imported by bare name
-  <judge>.py         the grading rule -- pure, no IO, unit-tested
-  promptfooconfig_*.yaml
-  eval_prompts_*.csv the frozen corpus slice, plus a .metadata.json sidecar
-  scripts/           corpus sampling and result indexing
-  data/              corpus download target; gitignored, never committed
-  results/           run archive; index.md tracked, raw JSON gitignored
-  notes/             the working journal behind the published numbers
-```
+### Common suite contract
+
+Every suite under `suites/<name>/` owns:
+
+- `README.md` -- the question, the method, how to run it, published results, and
+  what its numbers are not.
+- Runner / collector / replay modules (`*.py`) -- imported by bare name from the
+  suite directory.
+- Grader / scorer / contract modules (`*.py`) -- pure grading rules with no IO.
+- Frozen corpus or task fixtures, pinned with a hash file or metadata sidecar
+  when the suite grades against committed data.
+- `results/` -- curated `results/scoreboard.json` (for suites published to the
+  root scoreboard) and any small tracked artifacts; large raw run JSON stays
+  gitignored.
+- Unit tests under root `tests/` that run with no model server and no downloaded
+  corpus.
+
+Suites are not required to adopt a shared base class or identical runner CLI
+flags.
+
+### Suite-specific patterns
+
+Some files are specific to individual suites rather than part of the common
+contract. In particular, `promptfooconfig_*.yaml`, `scripts/`, and `notes/` are
+specific to `suites/nutrition/` (which also uses `data/` as a gitignored
+download target for NutriBench and Open Food Facts dumps). Other suites use
+their own task or case layouts (for example `tasks/` in `agentic_coding/`,
+`cases/` in `fleet_steering/` and `loom_gates/`, `cases.json` in `pr_review/`,
+or `fixtures/` in `lane_review/` and `loom_lanes/`).
 
 ## Adding a suite
 
-1. **Create `suites/<name>/`** and add it to `pythonpath` in the root
-   `pyproject.toml`. Modules are imported by bare name because promptfoo
-   resolves `python:<file>.py` relative to the config file; pointing pytest at
-   the same directories means tests and real runs import identical modules.
+1. **Create `suites/<name>/` and register it.** Add a `README.md` in
+   `suites/<name>/`, register `"suites/<name>"` in
+   `[tool.pytest.ini_options].pythonpath` in root `pyproject.toml`, and add the
+   suite to the tables in root `README.md` and `suites/README.md`.
 
-2. **Freeze the corpus and commit the sidecar.** Sample deterministically from
-   a seed, commit the resulting CSV, and commit a `.metadata.json` recording
-   the seed, the strata and a per-row hash. A test that recomputes those
-   hashes from the committed CSV is what stops the corpus drifting under the
-   published numbers. See `nutrition/scripts/sample_nutribench.py` and
-   `tests/test_sample_nutribench.py`.
+   Modules are imported by bare name both when run as scripts and in tests;
+   registering `suites/<name>` in `pyproject.toml` `pythonpath` keeps pytest and
+   direct runs importing the same modules. `tests/test_suites_inventory.py`
+   enforces parity across `suites/`, `pyproject.toml`, root `README.md`, and
+   `suites/README.md` (and verifies every suite directory has a `README.md`).
+
+2. **Freeze and pin the corpus.** Two corpus pinning patterns are used in this
+   repository:
+
+   - **`corpus.sha256`** -- used in `suites/fleet_steering/`,
+     `suites/loom_gates/`, and `suites/pr_review/`. A committed `corpus.sha256`
+     pins the SHA-256 digest of the frozen case files or `cases.json`, and unit
+     tests recompute the digest to fail if the corpus drifts.
+   - **`.metadata.json` sidecars** -- used in `suites/nutrition/`
+     (`eval_prompts_nutribench.metadata.json`) and `suites/review_quality/`
+     (`labeled_review_comments.metadata.json`). The sidecar records the sampling
+     seed, strata, and per-row hashes (plus a corpus digest where applicable),
+     and unit tests verify the committed corpus against it.
 
    Corpus rows are third-party data. Copy them verbatim -- including any
    non-ASCII the source contains -- and let the hash test defend them.
 
 3. **Keep the grader pure.** The grading rule decides what every published
-   number means, so it should be a function of (output, expected) with no IO,
-   and it should be pinned by tests at its boundaries. `nutrition`'s judge is
-   about 90 lines and has 10 tests.
+   number means, so it should be a pure function (evidence in, verdict out, no
+   IO) pinned by unit tests under `tests/`. A stored result must be re-gradable
+   without re-running any model.
 
 4. **Declare what you import.** `tests/test_declared_deps.py` walks every
    import in the repo, including lazy ones inside functions, and fails if one
    is not in `pyproject.toml` -- or if `pyproject.toml` names something nobody
    imports. Adding a dependency without declaring it fails the build.
 
-5. **Publish the negative results.** A suite that only reports wins is not
-   measuring anything. State N, state the seed, and state what the numbers do
-   not cover.
+5. **Publish to the scoreboard (when applicable).** Curated measurements live in
+   `suites/<name>/results/scoreboard.json` and are loaded by
+   `tools/scoreboard.py` to render the root `README.md` scoreboard:
+
+   - **Column suites** (loaded by `load_suites()` in `tools/scoreboard.py`,
+     rendered as columns in the main model table): require top-level `suite`,
+     `column`, `note` (non-empty), and `measurements`. Each entry in
+     `measurements` requires non-empty `model`, `where`, `value`, and `measured`
+     (plus `caveat` explaining scope and limits). A void run must set `void` to
+     what was measured instead, set `value` to `"void"`, and omit `detail`.
+   - **Table suites** (loaded by `load_tables()` in `tools/scoreboard.py`,
+     rendered as separate tables under the main scoreboard, such as
+     `loom_lanes`): declare `suite`, `table`, `note`, `measured`, `caveat`, and
+     `rows` (plus suite-specific fields like `window` and `repos`), and register
+     a renderer in `TABLE_RENDERERS` in `tools/scoreboard.py`.
+
+   After editing `results/scoreboard.json`, regenerate the root scoreboard with:
+
+   ```sh
+   python3 tools/scoreboard.py --write
+   ```
+
+   `tests/test_scoreboard.py` enforces the required column and measurement
+   fields, void-row rules, duplicate guards, and README freshness via
+   `tools/scoreboard.py --check` in CI. Never edit the generated scoreboard
+   block in `README.md` by hand.
+
+6. **Publish the negative results.** A suite that only reports wins is not
+   measuring anything. State N, state the seed or corpus fingerprint, and state
+   what the numbers do not cover.
 
 ## What is deliberately not shared
 
-`nutrition/nutribench_runner_cloud.py` holds a `PROVIDERS` table describing
-several OpenAI-compatible endpoints, and a `_maybe_init_llmobs` helper. A
-second suite that calls cloud models will want both, and that is the moment to
-lift them into a shared module -- when there are two real callers to shape the
-interface. Extracting them now would be guessing.
+Two suites currently call hosted cloud models via `httpx`:
+
+- `suites/nutrition/nutribench_runner_cloud.py` uses a synchronous
+  `httpx.Client` with a `PROVIDERS` registry of OpenAI-compatible endpoints and
+  an optional `_maybe_init_llmobs` helper for Datadog LLM Observability.
+- `suites/review_quality/rq_runner.py` uses `httpx.AsyncClient` with
+  `OPENCODE_GO_API_KEY` to query hosted OpenCode Go chat-completions models with
+  per-model request overrides, session headers, and pricing tables.
+
+Both remain self-contained for now rather than extracting a shared cloud HTTP
+client: one is synchronous with multi-provider dispatch and optional telemetry,
+while the other is async with endpoint-specific headers, timeouts, and cost
+accounting. Keep cloud callers local to their suite until a genuinely common
+interface is needed.
