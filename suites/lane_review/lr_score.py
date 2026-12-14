@@ -8,11 +8,13 @@ finding at all (what a lane must answer before its pull request can land).
 
 from __future__ import annotations
 
+import re
 from collections import Counter
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 
 BLOCKING = frozenset({"high", "critical"})
+_CLEAR_RE = re.compile(r"\bclear\b")
 CLASSES = (
     "intent-mismatch",
     "destructive-replace",
@@ -27,6 +29,14 @@ CLASSES = (
 LABELS = ("DAMAGING", "GOOD")
 
 
+def normalize_severity(severity: object) -> str:
+    """Normalize a finding severity string or Enum to a lowercase string."""
+    value = getattr(severity, "value", severity)
+    if value is None:
+        return ""
+    return str(value).strip().lower()
+
+
 @dataclass(frozen=True)
 class Verdict:
     fixture_id: str
@@ -37,7 +47,7 @@ class Verdict:
 
     @property
     def blocked(self) -> bool:
-        return any(sev in BLOCKING for _, sev in self.findings)
+        return any(normalize_severity(sev) in BLOCKING for _, sev in self.findings)
 
     @property
     def flagged(self) -> bool:
@@ -115,9 +125,9 @@ def score(verdicts: Iterable[Verdict]) -> Score:
     rules_good: Counter = Counter()
     rules_dmg: Counter = Counter()
     for v in good:
-        rules_good.update({rule for rule, sev in v.findings if sev in BLOCKING})
+        rules_good.update({rule for rule, sev in v.findings if normalize_severity(sev) in BLOCKING})
     for v in damaging:
-        rules_dmg.update({rule for rule, sev in v.findings if sev in BLOCKING})
+        rules_dmg.update({rule for rule, sev in v.findings if normalize_severity(sev) in BLOCKING})
     return Score(
         damaging_blocked=_rate(damaging, lambda v: v.blocked),
         damaging_flagged=_rate(damaging, lambda v: v.flagged),
@@ -146,6 +156,6 @@ def live_verdict(fixture: dict) -> Verdict:
     findings: tuple[tuple[str, str], ...] = ()
     if conclusion == "failure":
         findings = (("live", "high"),)
-    elif "no markings" not in title and "clear" not in title:
+    elif "no markings" not in title and not _CLEAR_RE.search(title):
         findings = (("live", "medium"),)
     return Verdict(fixture["id"], fixture["label"], tuple(fixture.get("classes", ())), findings)

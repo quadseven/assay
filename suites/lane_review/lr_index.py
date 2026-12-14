@@ -19,6 +19,14 @@ def _rate(score: dict, key: str) -> str:
     return f"{score[key]['hits']}/{score[key]['total']}"
 
 
+def _normalize_kept_row(line: str) -> str:
+    cells = [c.strip() for c in line.strip().strip("|").split("|")]
+    if len(cells) == 7:
+        cells.append("-")
+        return "| " + " | ".join(cells) + " |"
+    return line
+
+
 def _kept(results: Path) -> tuple[dict[str, str], dict[str, str]]:
     """Table rows and per-class lines of the current index whose run JSON
     is gone. The JSONs are never committed, so the index is the only record
@@ -30,7 +38,7 @@ def _kept(results: Path) -> tuple[dict[str, str], dict[str, str]]:
     bullets: dict[str, str] = {}
     for line in index.read_text().splitlines():
         if line.startswith("| ") and line.split(" | ")[0][2:].endswith(".json"):
-            rows[line.split(" | ")[0][2:]] = line
+            rows[line.split(" | ")[0][2:]] = _normalize_kept_row(line)
         elif line.startswith("- `") and line.split("`")[1].endswith(".json"):
             bullets[line.split("`")[1]] = line
     present = {p.name for p in results.glob("*.json")}
@@ -62,6 +70,7 @@ def render(results: Path = RESULTS) -> str:
                     _rate(s, "damaging_flagged"),
                     _rate(s, "good_blocked"),
                     _rate(s, "good_flagged"),
+                    str(s.get("errors", 0)),
                 ],
             )
         )
@@ -73,8 +82,8 @@ def render(results: Path = RESULTS) -> str:
         "Before first, then each grug checkout replayed. Blocked = a high or critical finding;",
         "flagged = any finding. Structural = DAMAGING with any class but `semantic`.",
         "",
-        "| file | source | DAMAGING blocked | structural blocked | DAMAGING flagged | GOOD blocked | GOOD flagged |",
-        "|---|---|---|---|---|---|---|",
+        "| file | source | DAMAGING blocked | structural blocked | DAMAGING flagged | GOOD blocked | GOOD flagged | errors |",
+        "|---|---|---|---|---|---|---|---|",
     ]
     out += [kept_rows[name] if cells is None else "| " + " | ".join(cells) + " |" for _, name, cells in rows]
     out += ["", "## Per class, DAMAGING blocked", ""]

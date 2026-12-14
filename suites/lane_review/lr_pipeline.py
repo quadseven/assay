@@ -43,6 +43,7 @@ import dataclasses
 import hashlib
 import json
 import os
+import random
 import re
 import sys
 import threading
@@ -76,6 +77,85 @@ _ROUTING_NAMES = frozenset(
 _BATCH_HEADERS = {"X-Spark-Priority": "batch", "X-Spark-Caller": "assay-lane-review"}
 _HEAD = "f" * 40
 _BASE = "b" * 40
+_CACHE_SCHEMA_VERSION = 2
+_DEFAULT_SCOPE = "__default__"
+_CONFIG_SAMPLING_ATTRS = (
+    "temperature",
+    "top_p",
+    "top_k",
+    "max_tokens",
+    "max_completion_tokens",
+    "max_output_tokens",
+    "seed",
+    "presence_penalty",
+    "frequency_penalty",
+    "repetition_penalty",
+    "stop",
+    "reasoning_effort",
+    "thinking",
+    "thinking_budget",
+    "response_format",
+    "extra_body",
+    "sampling_params",
+    "params",
+    "options",
+)
+_RANDOM_METHODS = (
+    "random",
+    "uniform",
+    "randint",
+    "randrange",
+    "choice",
+    "choices",
+    "sample",
+    "shuffle",
+)
+
+
+def _canonicalize(value: object) -> object:
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    enum_val = getattr(value, "value", _MISSING)
+    if enum_val is not _MISSING and not isinstance(value, type):
+        return _canonicalize(enum_val)
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        return _canonicalize(dataclasses.asdict(value))
+    if isinstance(value, dict):
+        return {str(k): _canonicalize(v) for k, v in sorted(value.items(), key=lambda kv: str(kv[0]))}
+    if isinstance(value, (list, tuple)):
+        return [_canonicalize(v) for v in value]
+    if isinstance(value, (set, frozenset)):
+        items = [_canonicalize(v) for v in value]
+        return sorted(items, key=lambda x: json.dumps(x, sort_keys=True, separators=(",", ":")))
+    return str(value)
+
+
+def _config_fingerprint(config: object) -> dict[str, object]:
+    if config is None:
+        return {}
+    fp: dict[str, object] = {}
+    if isinstance(config, dict):
+        model = config.get("model", _MISSING)
+        if model is not _MISSING and model is not None:
+            fp["model"] = _canonicalize(model)
+        for attr in _CONFIG_SAMPLING_ATTRS:
+            val = config.get(attr, _MISSING)
+            if val is not _MISSING and val is not None:
+                fp[attr] = _canonicalize(val)
+        return fp
+    model = getattr(config, "model", _MISSING)
+    if model is not _MISSING and model is not None:
+        fp["model"] = _canonicalize(model)
+    for attr in _CONFIG_SAMPLING_ATTRS:
+        val = getattr(config, attr, _MISSING)
+        if val is not _MISSING and val is not None:
+            fp[attr] = _canonicalize(val)
+    return fp
+
+
+def _fixture_seed(seed: int, fixture_id: str) -> int:
+    digest = hashlib.sha256(f"{seed}:{fixture_id}".encode()).digest()
+    return int.from_bytes(digest[:8], "big")
 
 
 def restore_refs(text: str) -> str:
@@ -96,20 +176,21 @@ def production_env(grug: Path, gateway_url: str) -> dict[str, str]:
 
 
 class ReplyCache:
-    """Model call outcomes keyed by (tier, messages, occurrence).
+    """Model call outcomes keyed by (scope, tier, config, messages, occurrence).
 
-    A tier is the backend and route a call went to. Every outcome is kept,
-    failures too (a status, or the transport error's name), so a rerun
-    walks the review chain exactly as the first run did: a tier that
-    answered 429 answers 429 again and the next tier's stored reply is
-    used. Thread-safe; appends one JSON line per new outcome, so an
+    A tier is the backend and route a call went to, scoped to the active
+    fixture so concurrent workers never share or race on occurrence counters.
+    Every outcome is kept, failures too (a status, or the transport error's
+    name), so a rerun walks the review chain exactly as the first run did: a
+    tier that answered 429 answers 429 again and the next tier's stored reply
+    is used. Thread-safe; appends one JSON line per new outcome, so an
     interrupted run keeps what it paid for."""
 
     def __init__(self, path: Path) -> None:
         self.path = path
         self._lock = threading.Lock()
         self._rows: dict[str, dict] = {}
-        self._seen: Counter = Counter()
+        self._seen: Counter[tuple[str, str]] = Counter()
         self._file: TextIO | None = None
         self._finalizer: weakref.finalize | None = None
         self.hits = 0
@@ -123,24 +204,46 @@ class ReplyCache:
         path.parent.mkdir(parents=True, exist_ok=True)
 
     @staticmethod
-    def digest(tier: str, messages: list[dict]) -> str:
-        raw = json.dumps([tier, messages], sort_keys=True).encode()
+    def digest(tier: str, messages: list[dict], config: object = None) -> str:
+        payload = {
+            "v": _CACHE_SCHEMA_VERSION,
+            "tier": tier,
+            "config": _config_fingerprint(config),
+            "messages": messages,
+        }
+        raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
         return hashlib.sha256(raw).hexdigest()
 
-    def next_key(self, digest: str) -> str:
-        with self._lock:
-            return f"{digest}:{self._seen[digest]}"
-
-    def _count(self, key: str, row: dict) -> None:
-        self._seen[key.rsplit(":", 1)[0]] += 1
+    def _record_model(self, row: dict) -> None:
         if "body" in row:
             self.models[row.get("model") or "?"] += 1
+
+    def next_key(self, digest: str, scope: str = _DEFAULT_SCOPE) -> str:
+        with self._lock:
+            slot = (scope, digest)
+            idx = self._seen[slot]
+            self._seen[slot] = idx + 1
+            return f"{scope}:{digest}:{idx}"
+
+    def reserve(self, digest: str, *, scope: str = _DEFAULT_SCOPE) -> tuple[str, dict | None]:
+        """Atomically allocate the next occurrence key for `(scope, digest)`
+        and return `(key, cached_row_or_None)`."""
+        with self._lock:
+            slot = (scope, digest)
+            idx = self._seen[slot]
+            self._seen[slot] = idx + 1
+            key = f"{scope}:{digest}:{idx}"
+            row = self._rows.get(key)
+            if row is not None:
+                self._record_model(row)
+                self.hits += 1
+            return key, row
 
     def get(self, key: str) -> dict | None:
         with self._lock:
             row = self._rows.get(key)
             if row is not None:
-                self._count(key, row)
+                self._record_model(row)
                 self.hits += 1
             return row
 
@@ -149,7 +252,7 @@ class ReplyCache:
         line = json.dumps(row) + "\n"
         with self._lock:
             self._rows[key] = row
-            self._count(key, row)
+            self._record_model(row)
             self.misses += 1
             if self._file is None or self._file.closed:
                 if self._finalizer is not None:
@@ -245,9 +348,12 @@ def _issue(linked: dict) -> dict:
 class _Run:
     """One fixture's stand-in pull request and what dispatch published."""
 
-    def __init__(self, number: int, fixture: dict) -> None:
+    def __init__(self, number: int, fixture: dict, seed: int = 0) -> None:
         self.number = number
         self.fixture = fixture
+        self.seed = seed
+        self._rng_lock = threading.Lock()
+        self.rng = random.Random(_fixture_seed(seed, fixture["id"]))
         self.added = _added_contents(fixture)
         self.base = {
             (f.get("previous_path") or f["path"]): "\n" * f["base_lines"]
@@ -278,7 +384,7 @@ class _Run:
 
 
 @contextlib.contextmanager
-def _patched(gateway_host: str, runs: dict[int, _Run], cache: ReplyCache) -> Iterator[None]:
+def _patched(gateway_host: str, runs: dict[int, _Run], cache: ReplyCache, *, seed: int = 0) -> Iterator[None]:
     """Stand the fixtures in for GitHub, keep every other host offline, and
     route model calls through the cache."""
     import github_app_auth
@@ -299,8 +405,10 @@ def _patched(gateway_host: str, runs: dict[int, _Run], cache: ReplyCache) -> Ite
 
     def cached_call(config, messages, cancel_event=None):
         tier = f"{config.backend.value}:{urlparse(config.url).path}"
-        key = cache.next_key(cache.digest(tier, messages))
-        row = cache.get(key)
+        run = getattr(_CURRENT, "run", None)
+        scope = run.fixture["id"] if run is not None else _DEFAULT_SCOPE
+        digest = cache.digest(tier, messages, config)
+        key, row = cache.reserve(digest, scope=scope)
         if row is not None and _replayable(row):
             return _replayed(row, config.url)
         # Replay traffic queues behind live reviews at the gateway.
@@ -318,6 +426,20 @@ def _patched(gateway_host: str, runs: dict[int, _Run], cache: ReplyCache) -> Ite
         if row is None:
             cache.put(key, _outcome(resp, config))
         return resp
+
+    fallback_rng = random.Random(seed)
+    fallback_lock = threading.Lock()
+
+    def _seeded_random(method_name: str):
+        def _call(*args, **kwargs):
+            run = getattr(_CURRENT, "run", None)
+            if run is not None:
+                with run._rng_lock:
+                    return getattr(run.rng, method_name)(*args, **kwargs)
+            with fallback_lock:
+                return getattr(fallback_rng, method_name)(*args, **kwargs)
+
+        return _call
 
     def run_of(number) -> _Run:
         return runs[int(number)]
@@ -363,7 +485,10 @@ def _patched(gateway_host: str, runs: dict[int, _Run], cache: ReplyCache) -> Ite
         (cr, "ThreadPoolExecutor", _ContextThreadPoolExecutor),
         (install_store, "get_elder_last_reviewed", lambda **_k: None),
         (install_store, "put_elder_last_reviewed", lambda **_k: None),
+        *((random, name, _seeded_random(name)) for name in _RANDOM_METHODS),
     ]
+    if getattr(cr, "random", None) is random.random:
+        patches.append((cr, "random", _seeded_random("random")))
     saved = [(obj, name, getattr(obj, name)) for obj, name, _ in patches]
     try:
         for obj, name, value in patches:
@@ -451,7 +576,7 @@ def _review(run: _Run) -> lr_score.Verdict:
         fixture["id"],
         fixture["label"],
         tuple(fixture.get("classes", ())),
-        tuple((f.rule_name, f.severity) for f in review.findings),
+        tuple((f.rule_name, lr_score.normalize_severity(f.severity)) for f in review.findings),
         error=review.error,
     )
 
@@ -470,13 +595,15 @@ def _prepare(grug: Path, gateway_url: str) -> None:
         sys.path.insert(0, shared)
 
 
-def _drive(grug: Path, corpus: list[dict], gateway_url: str, cache_dir: Path, workers: int, review):
+def _drive(
+    grug: Path, corpus: list[dict], gateway_url: str, cache_dir: Path, workers: int, review, seed: int = 0
+):
     _prepare(grug, gateway_url)
-    runs = {i: _Run(i, f) for i, f in enumerate(corpus, start=1)}
+    runs = {i: _Run(i, f, seed=seed) for i, f in enumerate(corpus, start=1)}
     host = urlparse(gateway_url).hostname or ""
     with (
         ReplyCache(cache_dir / "replies.jsonl") as cache,
-        _patched(host, runs, cache),
+        _patched(host, runs, cache, seed=seed),
         ThreadPoolExecutor(max_workers=workers) as pool,
     ):
         return list(pool.map(review, runs.values())), cache
@@ -489,9 +616,10 @@ def replay_pipeline(
     gateway_url: str,
     cache_dir: Path,
     workers: int = 2,
+    seed: int = 0,
 ) -> tuple[list[lr_score.Verdict], ReplyCache]:
     """Verdicts of the checkout's full review on every fixture."""
-    return _drive(grug, corpus, gateway_url, cache_dir, workers, _review)
+    return _drive(grug, corpus, gateway_url, cache_dir, workers, _review, seed=seed)
 
 
 def replay_reviews(
@@ -501,7 +629,8 @@ def replay_reviews(
     gateway_url: str,
     cache_dir: Path,
     workers: int = 2,
+    seed: int = 0,
 ) -> tuple[list[Review], ReplyCache]:
     """The checkout's full review of every fixture, findings and timing kept
     (`replay_pipeline` keeps only rule and severity)."""
-    return _drive(grug, corpus, gateway_url, cache_dir, workers, _review_detail)
+    return _drive(grug, corpus, gateway_url, cache_dir, workers, _review_detail, seed=seed)
