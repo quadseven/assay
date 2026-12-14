@@ -181,13 +181,16 @@ def load_split(split: str, max_rows: int | None) -> list[dict]:
     if not path.exists():
         raise FileNotFoundError(f"NutriBench parquet missing: {path}")
     con = duckdb.connect()
+    params: list[object] = [str(path)]
     sql = (
-        f"SELECT meal_description, carb, fat, energy, protein FROM '{path}' "
+        "SELECT meal_description, carb, fat, energy, protein "
+        "FROM read_parquet(?) "
         "ORDER BY meal_description, energy, protein, carb, fat"
     )
     if max_rows and max_rows > 0:
-        sql += f" LIMIT {max_rows}"
-    rows = con.execute(sql).fetchall()
+        sql += " LIMIT ?"
+        params.append(int(max_rows))
+    rows = con.execute(sql, params).fetchall()
     return [
         {"meal_description": r[0], "carb": r[1], "fat": r[2], "energy": r[3], "protein": r[4]} for r in rows
     ]
