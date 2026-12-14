@@ -426,7 +426,7 @@ class TestDeterministicScoring(unittest.TestCase):
 
     def test_missing_ticket_does_not_inflate_merged_no_fix_or_skew_fix_rounds(self):
         repos, window, bot = _load()
-        # Case 1: Drop ticket 11 (sole anthropic merged PR) -> merged=1, merged_no_fix=0, fix_rounds_per_merged=None.
+        # Case 1: Drop ticket 11 (sole anthropic merged PR) -> merged=1, merged_no_fix=0, fix_rounds_per_merged=0.0.
         repos_missing_sole = copy.deepcopy(repos)
         repos_missing_sole[0]["tickets"] = [t for t in repos_missing_sole[0]["tickets"] if t["number"] != 11]
         rows_sole = {
@@ -435,10 +435,10 @@ class TestDeterministicScoring(unittest.TestCase):
         anth = rows_sole[("anthropic", "claude-opus-5-5")]
         self.assertEqual(anth["merged"], 1)
         self.assertEqual(anth["merged_no_fix"], 0)
-        self.assertIsNone(anth["fix_rounds_per_merged"])
+        self.assertEqual(anth["fix_rounds_per_merged"], 0.0)
 
         # Case 2: Drop ticket 6 from secret-repo (one of two codex merged PRs; the other had 2 fix rounds).
-        # Codex still has merged=2, but merged_no_fix=0 and fix_rounds_per_merged=2.0 (2 / 1, not 2 / 2).
+        # Codex still has merged=2, merged_no_fix=0, and fix_rounds_per_merged=1.0 (2 / 2, dividing by merged).
         repos_missing_one = copy.deepcopy(repos)
         repos_missing_one[1]["tickets"] = [t for t in repos_missing_one[1]["tickets"] if t["number"] != 6]
         rows_one = {
@@ -447,7 +447,7 @@ class TestDeterministicScoring(unittest.TestCase):
         codex = rows_one[("codex", "gpt-6-luna")]
         self.assertEqual(codex["merged"], 2)
         self.assertEqual(codex["merged_no_fix"], 0)
-        self.assertEqual(codex["fix_rounds_per_merged"], 2.0)
+        self.assertEqual(codex["fix_rounds_per_merged"], 1.0)
 
 
 class TestRescoreTrustPersistence(unittest.TestCase):

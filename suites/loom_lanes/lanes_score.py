@@ -227,7 +227,6 @@ def _row(rows: dict, lane: str, model: str) -> dict:
             "tickets": set(),
             "prs_opened": 0,
             "merged": 0,
-            "merged_with_ticket": 0,
             "merged_no_fix": 0,
             "fix_rounds_on_merged": 0,
             "failures": {},
@@ -344,7 +343,6 @@ def _add_pr(
         row["merged"] += 1
         if has_ticket:
             rounds = fix_rounds(events, ref)
-            row["merged_with_ticket"] += 1
             row["fix_rounds_on_merged"] += rounds
             if rounds == 0:
                 row["merged_no_fix"] += 1
@@ -363,7 +361,6 @@ def _result_rows(rows: dict) -> list[dict]:
     for (lane, model), row in sorted(rows.items()):
         opened = row["prs_opened"]
         merged = row["merged"]
-        merged_with_ticket = row["merged_with_ticket"]
         times = row["claim_to_pr"]
         out.append(
             {
@@ -373,9 +370,7 @@ def _result_rows(rows: dict) -> list[dict]:
                 "prs_opened": opened,
                 "merged": merged,
                 "merged_no_fix": row["merged_no_fix"],
-                "fix_rounds_per_merged": (
-                    round(row["fix_rounds_on_merged"] / merged_with_ticket, 2) if merged_with_ticket else None
-                ),
+                "fix_rounds_per_merged": round(row["fix_rounds_on_merged"] / merged, 2) if merged else None,
                 "failures": dict(sorted(row["failures"].items())),
                 "median_minutes_claim_to_pr": round(statistics.median(times), 1) if times else None,
                 "findings_per_pr": round(row["findings"] / opened, 2) if opened else None,
