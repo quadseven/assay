@@ -117,7 +117,7 @@ or `fixtures/` in `lane_review/` and `loom_lanes/`).
    After editing `results/scoreboard.json`, regenerate the root scoreboard with:
 
    ```sh
-   python3 tools/scoreboard.py --write
+   uv run python tools/scoreboard.py --write
    ```
 
    `tests/test_scoreboard.py` enforces the required column and measurement

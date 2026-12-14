@@ -232,7 +232,7 @@ The table above is **generated**, so it cannot drift away from the suites:
 ```bash
 # 1. measure it -- the suite decides what the number means
 cd suites/agentic_coding
-python3 runner.py --agent '<agent>' --label '<model>' \
+uv run python runner.py --agent '<agent>' --label '<model>' \
   --endpoint '<model-host>:11434' \
   --env '<HOST_VAR>={endpoint_host}' --env '<PORT_VAR>={endpoint_port}'
 # Return to the repository root before editing records or running the renderer.
@@ -242,7 +242,7 @@ cd ../..
 $EDITOR suites/agentic_coding/results/scoreboard.json
 
 # 3. regenerate; `--check` is what CI runs
-python3 tools/scoreboard.py --write
+uv run python tools/scoreboard.py --write
 ```
 
 Large raw run archives stay gitignored. The curated `results/scoreboard.json`

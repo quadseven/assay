@@ -1,9 +1,11 @@
-"""Verify CLI examples in every suites/*/README.md work under uv run python.
+"""Verify CLI examples in root README.md, suites/README.md, and suites/*/README.md work under uv run python.
 
-Every fenced shell block in a suite README should be copy-pasteable from the
+Every fenced shell block in a scanned README should be copy-pasteable from the
 repository root after `uv sync --locked`:
 - directory changes (`cd ...`) are tracked per fenced block starting at repo root
-- Python invocations must use `uv run python` (never bare `python` or `python3`)
+- Python invocations must use `uv run python` (never bare `python` or `python3`),
+  except for `python3 tools/leakscan.py` in root `README.md` which must match
+  `.github/workflows/ci.yml`
 - every referenced `.py` script must exist at the resolved path
 - every referenced `.py` script must exit 0 on `--help` under `uv run python`
   with no network access, API keys, or model server
@@ -33,6 +35,13 @@ UV_RUN_VALUE_FLAGS = {
     "-p",
 }
 ENV_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
+# Bare `python3` commands that intentionally match `.github/workflows/ci.yml`
+# (verified by `tests/test_readme_standard.py::test_run_and_test_matches_ci`).
+BARE_PYTHON_ALLOWED: frozenset[tuple[Path, str]] = frozenset(
+    {
+        (Path("README.md"), "tools/leakscan.py"),
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -257,10 +266,19 @@ def _parse_shell_block(
     return invocations
 
 
+def _is_bare_python_allowed(inv: PythonInvocation) -> bool:
+    """Return True only for documented bare `python3` commands pinned to CI."""
+    if inv.script_arg is None or inv.cwd != ROOT:
+        return False
+    rel_readme = inv.readme.relative_to(ROOT)
+    return (rel_readme, inv.script_arg) in BARE_PYTHON_ALLOWED and inv.command.lstrip().startswith("python3 ")
+
+
 def _collect_suite_invocations() -> list[PythonInvocation]:
-    """Collect all Python invocations across every suites/*/README.md."""
+    """Collect all Python invocations across root README.md, suites/README.md, and suites/*/README.md."""
     invocations: list[PythonInvocation] = []
-    for readme in sorted(SUITES_DIR.glob("*/README.md")):
+    readmes = [ROOT / "README.md", SUITES_DIR / "README.md", *sorted(SUITES_DIR.glob("*/README.md"))]
+    for readme in readmes:
         text = readme.read_text(encoding="utf-8")
         for idx, block in enumerate(_iter_shell_blocks(text), 1):
             invocations.extend(_parse_shell_block(block, readme, idx))
@@ -319,11 +337,30 @@ class SuiteReadmeCliParserTest(unittest.TestCase):
         self.assertEqual(len(invs), 1)
         self.assertTrue(invs[0].uses_uv_run)
 
+    def test_bare_python_allowlist_only_permits_root_readme_leakscan(self):
+        allowed = _parse_shell_block("python3 tools/leakscan.py --selftest", ROOT / "README.md", 1)[0]
+        self.assertTrue(_is_bare_python_allowed(allowed))
+
+        disallowed_cases = [
+            ("python tools/leakscan.py --selftest", ROOT / "README.md"),
+            ("python3 tools/scoreboard.py --write", ROOT / "README.md"),
+            ("python3 tools/scoreboard.py --write", SUITES_DIR / "README.md"),
+            ("python3 tools/leakscan.py .", SUITES_DIR / "README.md"),
+        ]
+        for cmd, readme in disallowed_cases:
+            with self.subTest(cmd=cmd, readme=str(readme.relative_to(ROOT))):
+                inv = _parse_shell_block(cmd, readme, 1)[0]
+                self.assertFalse(_is_bare_python_allowed(inv))
+
 
 class SuiteReadmeCliTest(unittest.TestCase):
     def test_every_suite_readme_command_uses_uv_run_and_resolves_script(self):
         invocations = _collect_suite_invocations()
-        self.assertTrue(invocations, "expected at least one Python command in suites/*/README.md")
+        self.assertTrue(invocations, "expected at least one Python command in scanned READMEs")
+
+        readmes_covered = {inv.readme.relative_to(ROOT) for inv in invocations}
+        self.assertIn(Path("README.md"), readmes_covered)
+        self.assertIn(Path("suites/README.md"), readmes_covered)
 
         suites_covered = {inv.readme.parent.name for inv in invocations}
         for required_suite in (
@@ -339,7 +376,7 @@ class SuiteReadmeCliTest(unittest.TestCase):
             rel_readme = inv.readme.relative_to(ROOT)
             with self.subTest(readme=str(rel_readme), block=inv.block_index, command=inv.command):
                 self.assertTrue(
-                    inv.uses_uv_run,
+                    inv.uses_uv_run or _is_bare_python_allowed(inv),
                     f"{rel_readme} block {inv.block_index} uses bare python/python3; "
                     f"use `uv run python`: {inv.command}",
                 )
@@ -358,7 +395,9 @@ class SuiteReadmeCliTest(unittest.TestCase):
             if inv.script_arg is not None and inv.script_path is not None and inv.script_path.is_file():
                 seen.setdefault((inv.cwd, inv.script_arg), inv)
 
-        self.assertTrue(seen, "expected at least one referenced Python script in suites/*/README.md")
+        self.assertTrue(seen, "expected at least one referenced Python script in scanned READMEs")
+        self.assertIn((ROOT, "tools/scoreboard.py"), seen)
+        self.assertIn((ROOT, "tools/leakscan.py"), seen)
 
         for (cwd, script_arg), inv in sorted(seen.items()):
             rel_readme = inv.readme.relative_to(ROOT)
