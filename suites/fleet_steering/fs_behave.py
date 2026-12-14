@@ -654,7 +654,8 @@ def _kill_group(proc: subprocess.Popen) -> None:
         os.killpg(proc.pid, signal.SIGKILL)
     except ProcessLookupError:
         pass  # the group already exited between the timeout and the kill
-    proc.communicate()
+    if proc.poll() is None:
+        proc.communicate()
 
 
 def _start(argv: list[str], work: Path, env: dict[str, str], timeout: int) -> tuple[int, str, str] | None:
@@ -672,10 +673,11 @@ def _start(argv: list[str], work: Path, env: dict[str, str], timeout: int) -> tu
     )
     try:
         stdout, stderr = proc.communicate(timeout=timeout)
+        return proc.returncode, stdout, stderr
     except subprocess.TimeoutExpired:
-        _kill_group(proc)
         return None
-    return proc.returncode, stdout, stderr
+    finally:
+        _kill_group(proc)
 
 
 def _trace(

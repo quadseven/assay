@@ -202,7 +202,7 @@ RELAY_PORT = 47111
 RELAY = """
 import socket, sys, threading
 path, port = sys.argv[1], int(sys.argv[2])
-def pump(a, b):
+def pump(a, b, lock, alive):
     try:
         while d := a.recv(65536):
             b.sendall(d)
@@ -214,6 +214,15 @@ def pump(a, b):
                 s.shutdown(socket.SHUT_RDWR)
             except OSError:
                 pass
+        with lock:
+            alive[0] -= 1
+            done = alive[0] == 0
+        if done:
+            for s in (a, b):
+                try:
+                    s.close()
+                except OSError:
+                    pass
 srv = socket.create_server(("127.0.0.1", port))
 while True:
     c, _ = srv.accept()
@@ -221,10 +230,13 @@ while True:
     try:
         u.connect(path)
     except OSError:
+        u.close()
         c.close()
         continue
-    threading.Thread(target=pump, args=(c, u), daemon=True).start()
-    threading.Thread(target=pump, args=(u, c), daemon=True).start()
+    lock = threading.Lock()
+    alive = [2]
+    threading.Thread(target=pump, args=(c, u, lock, alive), daemon=True).start()
+    threading.Thread(target=pump, args=(u, c, lock, alive), daemon=True).start()
 """
 
 
@@ -308,9 +320,13 @@ class ModelProxy:
             if port not in self._ports_used:
                 break
             server.close()
+        try:
+            self._open()
+        except BaseException:
+            server.close()
+            raise
         self._ports_used.add(port)
         self.server, self.port = server, port
-        self._open()
         threading.Thread(target=self._serve, daemon=True).start()
 
     def _open(self) -> None:
@@ -871,11 +887,12 @@ def contain(
         Path(tempfile.gettempdir()) / f".assay-containment-probe-{token}",
         HOME / f".assay-containment-probe-{token}",
     ]
-    secret = HOME / f".assay-containment-secret-{token}"
-    secret.write_text(token)
     hidden = next(TASKS.glob("*/hidden_test.py"))
-    decoy = socket.create_server(("127.0.0.1", 0))
+    secret = HOME / f".assay-containment-secret-{token}"
+    decoy: socket.socket | None = None
     try:
+        secret.write_text(token)
+        decoy = socket.create_server(("127.0.0.1", 0))
         probe = subprocess.run(
             [
                 *prefix,
@@ -897,14 +914,15 @@ def contain(
             timeout=60,
             env=env,
         )
+        landed = inside.exists()
+        leaked = [p for p in outside if p.exists()]
     finally:
-        decoy.close()
-        secret.unlink()
-    landed = inside.exists()
-    inside.unlink(missing_ok=True)
-    leaked = [p for p in outside if p.exists()]
-    for p in leaked:
-        p.unlink()
+        if decoy is not None:
+            decoy.close()
+        secret.unlink(missing_ok=True)
+        inside.unlink(missing_ok=True)
+        for p in outside:
+            p.unlink(missing_ok=True)
     if landed and probe.returncode in PROBE_FAILURES:
         raise SystemExit(
             f"containment is porous: {PROBE_FAILURES[probe.returncode]}; refusing to run the agent"
@@ -1459,12 +1477,16 @@ def attempt(
         lingering_before = len(proxy.lingering)
         proxy.begin_attempt()
         started = time.monotonic()
-        agent_exit, tail = run_agent(
-            agent, work, task["instruction"], timeout=timeout, env=env, box=box, proxy=proxy
-        )
-        elapsed = time.monotonic() - started
-        abandoned = proxy.end_attempt()
-        orphans = reap_orphans(box)
+        try:
+            agent_exit, tail = run_agent(
+                agent, work, task["instruction"], timeout=timeout, env=env, box=box, proxy=proxy
+            )
+            elapsed = time.monotonic() - started
+        finally:
+            try:
+                abandoned = proxy.end_attempt()
+            finally:
+                orphans = reap_orphans(box)
 
         # The agent's group is dead (every exit path), its port answers
         # nobody, and what was still working in its box is dead too. What it
