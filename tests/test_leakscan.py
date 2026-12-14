@@ -268,5 +268,157 @@ class SingleFileAndUntrackedDiscovery(unittest.TestCase):
         self.assertNotIn("ignored.txt", found_files)
 
 
+CONTROLS = {name: control for name, _, control in leakscan.PATTERNS}
+
+
+def _reference_scan_tree(root: Path, patterns, only: set[str] | None = None):
+    """Reference per-line rx.search implementation for parity testing."""
+    compiled = [(n, re.compile(p)) for n, p, _ in patterns if only is None or n in only]
+    single_file = root.is_file()
+    findings = []
+    for path in leakscan._candidate_files(root):
+        if not path.is_file() or any(part in leakscan.SKIP_DIRS for part in path.parts):
+            continue
+        if path.suffix.lower() in leakscan.BINARY_EXT:
+            continue
+        rel = path.name if single_file else str(path.relative_to(root))
+        text = path.read_bytes().decode("utf-8", errors="replace")
+        for lineno, line in enumerate(text.splitlines(), 1):
+            for name, rx in compiled:
+                if rx.search(line) and not leakscan._is_own_control_table(name, path, lineno):
+                    findings.append((name, rel, lineno, line.strip()[:160]))
+    return findings
+
+
+class PatternAnchorsAndParity(unittest.TestCase):
+    def setUp(self):
+        self._dir = tempfile.TemporaryDirectory()
+        self.root = Path(self._dir.name)
+
+    def tearDown(self):
+        self._dir.cleanup()
+
+    def test_pattern_anchors_cover_every_builtin_pattern_exactly(self):
+        builtin_keys = {(name, regex) for name, regex, _ in leakscan.PATTERNS}
+        self.assertEqual(builtin_keys, set(leakscan.PATTERN_ANCHORS.keys()))
+        for key, spec in leakscan.PATTERN_ANCHORS.items():
+            self.assertIn(spec.mode, {"prefix", "email", "filter"}, msg=f"unexpected mode for {key[0]}")
+            self.assertTrue(spec.anchors, msg=f"empty anchors for {key[0]}")
+            if spec.case_insensitive:
+                for anchor in spec.anchors:
+                    self.assertEqual(
+                        anchor.lower(), anchor, msg=f"non-lowercase anchor {anchor!r} for {key[0]}"
+                    )
+
+    def test_exact_parity_against_per_line_regex_across_all_builtins_and_local_terms(self):
+        lines = ["clean example.com 192.0.2.1"]
+        for name, _, control in leakscan.PATTERNS:
+            lines.append(f"sample {name}: {control}")
+        # Mixed-case hits for case-insensitive built-ins and tailnet filter mode
+        lines.append(f"upper url: {CONTROLS['private-hostname-url'].upper()}")
+        lines.append(f"upper tailnet: {CONTROLS['tailnet-domain'].upper()}")
+        # Multiple distinct patterns on the same line (checks (lineno, pattern_index) ordering)
+        lines.append(f"{CONTROLS['email']} {CONTROLS['rfc1918-ip']} {CONTROLS['bare-issue-ref']}")
+        # Local term hits (ASCII and non-ASCII)
+        lines.append("contains SYNTHETIC-ASCII-NEEDLE twice: synthetic-ascii-needle")
+        lines.append("contains caf\u00c9 non-ascii term")
+        (self.root / "mixed.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+        (self.root / "empty.txt").write_text("", encoding="utf-8")
+
+        local_patterns = [
+            (
+                "local-term[synthetic-ascii-needle]",
+                r"(?i)" + re.escape("synthetic-ascii-needle"),
+                "synthetic-ascii-needle",
+            ),
+            ("local-term[caf\u00e9]", r"(?i)" + re.escape("caf\u00e9"), "caf\u00e9"),
+        ]
+        patterns = leakscan.PATTERNS + local_patterns
+
+        expected = _reference_scan_tree(self.root, patterns)
+        actual = leakscan.scan_tree(self.root, patterns)
+        self.assertEqual(expected, actual)
+        self.assertGreaterEqual(len(actual), len(leakscan.PATTERNS) + 2)
+
+    def _control(self, rule_id: str) -> str:
+        return next(control for name, _, control in leakscan.PATTERNS if name == rule_id)
+
+    def test_multi_hit_lines_and_false_positive_anchors_before_real_matches(self):
+        email = CONTROLS["email"]
+        issue_ref = CONTROLS["bare-issue-ref"]
+        fixture_line = self._control("secret-literal")
+        content = "\n".join(
+            [
+                f"{CONTROL} and {CONTROL}",
+                f"@leading-at foo@bar {email} and {email}",
+                f"#heading #1 {issue_ref} and {issue_ref}",
+                f"token = short {fixture_line}",
+            ]
+        )
+        (self.root / "multi.txt").write_text(content + "\n", encoding="utf-8")
+
+        expected = _reference_scan_tree(self.root, leakscan.PATTERNS)
+        actual = leakscan.scan_tree(self.root, leakscan.PATTERNS)
+        self.assertEqual(expected, actual)
+        self.assertEqual(4, len(actual))
+
+    def test_cross_newline_whitespace_does_not_produce_false_positives(self):
+        split_fixture = self._control("secret-literal").replace(" = ", "\n= ")
+        split_kubectl = CONTROLS["cluster-topology"].replace(" ", "\n", 1)
+        content = f"{split_kubectl}\n{split_fixture}\n{CONTROLS['cluster-topology']}\n"
+        (self.root / "newlines.txt").write_text(content, encoding="utf-8")
+
+        expected = _reference_scan_tree(self.root, leakscan.PATTERNS)
+        actual = leakscan.scan_tree(self.root, leakscan.PATTERNS)
+        self.assertEqual(expected, actual)
+        self.assertEqual([("cluster-topology", "newlines.txt", 5)], [f[:3] for f in actual])
+
+    def test_length_changing_unicode_case_folding_preserves_line_numbers(self):
+        # U+0130 ('İ') expands from 1 char to 2 chars under str.lower().
+        url = CONTROLS["private-hostname-url"].upper()
+        content = "\n".join(
+            [
+                "\u0130\u0130\u0130 header",
+                f"url: {url}",
+                f"ip: {CONTROL}",
+                "term: SYNTHETIC-UNICODE-NEEDLE",
+            ]
+        )
+        (self.root / "unicode.txt").write_text(content + "\n", encoding="utf-8")
+
+        patterns = leakscan.PATTERNS + [
+            (
+                "local-term[synthetic-unicode-needle]",
+                r"(?i)" + re.escape("synthetic-unicode-needle"),
+                "synthetic-unicode-needle",
+            ),
+        ]
+        expected = _reference_scan_tree(self.root, patterns)
+        actual = leakscan.scan_tree(self.root, patterns)
+        self.assertEqual(expected, actual)
+        self.assertEqual(
+            [
+                ("private-hostname-url", "unicode.txt", 2),
+                ("rfc1918-ip", "unicode.txt", 3),
+                ("local-term[synthetic-unicode-needle]", "unicode.txt", 4),
+            ],
+            [f[:3] for f in actual],
+        )
+
+    def test_local_term_hits_on_leakscan_itself_including_anchor_table(self):
+        term = "PATTERN_ANCHORS"
+        local_patterns = [(f"local-term[{term}]", r"(?i)" + re.escape(term), term)]
+        expected = _reference_scan_tree(leakscan.SELF_PATH, local_patterns)
+        actual = leakscan.scan_tree(leakscan.SELF_PATH, local_patterns)
+        self.assertEqual(expected, actual)
+        self.assertTrue(actual)
+
+    def test_custom_unanchored_pattern_uses_per_line_fallback(self):
+        (self.root / "custom.txt").write_text("ok\ncustom-needle-42\n", encoding="utf-8")
+        custom_patterns = [("custom-rule", r"custom-needle-\d+", "custom-needle-42")]
+        findings = leakscan.scan_tree(self.root, custom_patterns)
+        self.assertEqual([("custom-rule", "custom.txt", 2, "custom-needle-42")], findings)
+
+
 if __name__ == "__main__":
     unittest.main()
