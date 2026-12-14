@@ -1034,93 +1034,196 @@ def grading_prefix(box: Path) -> list[str]:
     return contain(box, [], agent=shlex.quote(sys.executable), proxy=None, trees=trees)
 
 
-# Minimal read-only pytest hook passed inline via `python -c` so test code
-# cannot overwrite it on disk. Sets a nonzero exit status whenever any test is
-# skipped or xfailed, so a patched module that skips tests and prints a spoofed
-# green summary (or suppresses stdout) cannot exit 0.
+# Read-only pytest wrapper passed inline via `python -c` so test code cannot
+# overwrite it on disk and no extra sandbox mount is needed. Records collected
+# test count and per-test outcomes across setup/call/teardown, writes a
+# structured JSON verdict to the inherited pipe FD, closes the pipe, and calls
+# `os._exit(rc)` immediately after `pytest.main()` returns so user `atexit`
+# hooks never execute (preventing both stdout spoofing and `os._exit(0)` exit
+# code overrides).
 _PYTEST_RUNNER = """
+import json
+import os
 import sys
 import pytest
 
+_verdict_fd = int(sys.argv.pop(1))
+_os_write = os.write
+_os_close = os.close
+_os_exit = os._exit
+_json_dumps = json.dumps
 
-class _FailOnSkip:
+
+class _VerdictPlugin:
     def __init__(self):
-        self.skipped = 0
+        self.collected = 0
+        self.outcomes = {}
+        self.collect_failed = 0
+        self.collect_skipped = 0
+
+    def pytest_collection_finish(self, session):
+        self.collected = len(session.items)
 
     def pytest_runtest_logreport(self, report):
-        if report.skipped:
-            self.skipped += 1
+        state = self.outcomes.setdefault(report.nodeid, {})
+        if report.failed:
+            state[report.when] = "failed"
+        elif report.skipped:
+            state[report.when] = "skipped"
+        elif report.passed:
+            state[report.when] = "passed"
 
     def pytest_collectreport(self, report):
-        if report.skipped:
-            self.skipped += 1
+        if report.failed:
+            self.collect_failed += 1
+        elif report.skipped:
+            self.collect_skipped += 1
+
+    def counts(self):
+        passed = 0
+        failed = self.collect_failed
+        skipped = self.collect_skipped
+        for phases in self.outcomes.values():
+            values = phases.values()
+            if "failed" in values:
+                failed += 1
+            elif "skipped" in values:
+                skipped += 1
+            elif (
+                phases.get("setup") == "passed"
+                and phases.get("call") == "passed"
+                and phases.get("teardown") == "passed"
+            ):
+                passed += 1
+            else:
+                failed += 1
+        return passed, failed, skipped
 
     @pytest.hookimpl(trylast=True)
     def pytest_sessionfinish(self, session, exitstatus):
+        _passed, _failed, skipped = self.counts()
         reporter = session.config.pluginmanager.get_plugin("terminalreporter")
         stats = reporter.stats if reporter is not None else {}
-        if exitstatus == 0 and (self.skipped or stats.get("skipped") or stats.get("xfailed")):
+        if exitstatus == 0 and (skipped or stats.get("skipped") or stats.get("xfailed")):
             session.exitstatus = int(pytest.ExitCode.TESTS_FAILED)
 
 
-plugin = _FailOnSkip()
-rc = int(pytest.main(sys.argv[1:], plugins=[plugin]))
-if rc == 0 and plugin.skipped:
-    rc = int(pytest.ExitCode.TESTS_FAILED)
-raise SystemExit(rc)
+_plugin = _VerdictPlugin()
+_rc = int(pytest.main(sys.argv[1:], plugins=[_plugin]))
+_passed, _failed, _skipped = _plugin.counts()
+if _rc == 0 and (_failed or _skipped or _plugin.collected <= 0 or _passed != _plugin.collected):
+    _rc = int(pytest.ExitCode.TESTS_FAILED)
+_payload = _json_dumps(
+    {
+        "collected": _plugin.collected,
+        "passed": _passed,
+        "failed": _failed,
+        "skipped": _skipped,
+        "exit_code": _rc,
+    }
+).encode("utf-8")
+try:
+    _view = memoryview(_payload)
+    while _view:
+        _written = _os_write(_verdict_fd, _view)
+        _view = _view[_written:]
+finally:
+    _os_close(_verdict_fd)
+try:
+    sys.stdout.flush()
+    sys.stderr.flush()
+except Exception:
+    pass
+_os_exit(_rc)
 """
+
+_VERDICT_MAX_BYTES = 65536
+
+
+def _parse_verdict_bytes(raw: bytes) -> dict[str, object] | None:
+    if not raw:
+        return None
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
 
 
 def run_pytest(cwd: Path, target: str = "", *, box: Path, prefix: list[str], timeout: int = 300) -> PytestRun:
-    """Run pytest on the graded tree and read its summary.
+    """Run pytest on the graded tree and read its structured verdict.
 
     A run that outlives `timeout` is an unparsed run, which the grader reads as
     unsolved (hidden) or regressed (existing). It used to raise
     subprocess.TimeoutExpired out of attempt() and sweep(), so one attempt whose
     code never returned ended the whole sweep and lost every result before it.
     The run owns a session and the whole group is killed on every exit, as in
-    run_agent, so nothing the tests started outlives the run. The verdict
-    comes from stdout and the exit code, never stderr: see read_pytest_run."""
+    run_agent, so nothing the tests started outlives the run. The verdict comes
+    from the grader plugin over an inherited pipe FD, emitted before `atexit`
+    hooks can run: see `read_pytest_run`."""
     for d in ("home", "tmp"):
         (box / d).mkdir(exist_ok=True)
-    proc = subprocess.Popen(
-        [*prefix, sys.executable, "-c", _PYTEST_RUNNER, "-q"] + ([target] if target else []),
-        cwd=cwd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        env=child_env(box, {}, port=None),
-        start_new_session=True,
-    )
+    verdict_r, verdict_w = os.pipe()
     try:
-        out, _ = proc.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        return PytestRun(passed=0, failed=0, parsed=False)
-    finally:
-        _kill_group(proc)
-    return read_pytest_run(out, proc.returncode)
+        proc = subprocess.Popen(
+            [*prefix, sys.executable, "-c", _PYTEST_RUNNER, str(verdict_w), "-q"]
+            + ([target] if target else []),
+            cwd=cwd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=child_env(box, {}, port=None),
+            start_new_session=True,
+            pass_fds=(verdict_w,),
+        )
+    except BaseException:
+        os.close(verdict_r)
+        os.close(verdict_w)
+        raise
+    os.close(verdict_w)
+    with os.fdopen(verdict_r, "rb") as verdict_stream:
+        try:
+            out, _ = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            return PytestRun(passed=0, failed=0, parsed=False)
+        finally:
+            _kill_group(proc)
+        raw_verdict = verdict_stream.read(_VERDICT_MAX_BYTES)
+    verdict = _parse_verdict_bytes(raw_verdict)
+    return read_pytest_run(out, proc.returncode, verdict=verdict)
 
 
 def grader_preflight() -> None:
-    """pytest must run inside a box before any attempt is graded in one.
-    A venv under $HOME, say, is unreadable from the box by design; the
-    symptom would be every task "unsolved" with no summary, which reads
-    exactly like a model that cannot code. Refuse up front instead."""
+    """pytest and its structured verdict pipe must run inside a box before any
+    attempt is graded in one. A venv under $HOME, say, is unreadable from the
+    box by design, and a sandbox that closes inherited FDs would drop every
+    verdict; either symptom would read like a model that cannot code. Refuse
+    up front instead."""
     with tempfile.TemporaryDirectory() as tmp:
         box = Path(tmp)
+        prefix = grading_prefix(box)
         proc = subprocess.run(
-            [*grading_prefix(box), sys.executable, "-m", "pytest", "--version"],
+            [*prefix, sys.executable, "-m", "pytest", "--version"],
             cwd=box,
             capture_output=True,
             text=True,
             timeout=120,
             env=child_env(box, {}, port=None),
         )
-    if proc.returncode != 0:
-        raise SystemExit(
-            f"the grader's pytest ({sys.executable} -m pytest) does not run inside the box, so no "
-            f"attempt could be graded: {(proc.stderr or proc.stdout).strip()[-500:]}"
-        )
+        if proc.returncode != 0:
+            raise SystemExit(
+                f"the grader's pytest ({sys.executable} -m pytest) does not run inside the box, so no "
+                f"attempt could be graded: {(proc.stderr or proc.stdout).strip()[-500:]}"
+            )
+        work = box / "preflight"
+        work.mkdir()
+        (work / "test_preflight.py").write_text("def test_preflight_ok():\n    assert True\n")
+        probe = run_pytest(work, "test_preflight.py", box=box, prefix=prefix, timeout=120)
+        if not (probe.green and probe.passed == 1 and probe.failed == 0 and probe.skipped == 0):
+            raise SystemExit(
+                "the grader's structured pytest verdict pipe did not round-trip inside the box, so no "
+                f"attempt could be graded: {probe}"
+            )
 
 
 def run_agent(
