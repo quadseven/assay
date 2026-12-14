@@ -47,8 +47,8 @@ One row per lane and model, over the window:
 |---|---|
 | tickets taken | distinct tickets the lane claimed in the window |
 | PRs | lane pull requests opened in the window |
-| merged, no fix round | of those merged, how many needed no fix round |
-| fix rounds / merged | each `pushed fixes` on a merged pull request is one round |
+| merged, no fix round | of pull requests opened and merged in the window, how many needed no fix round |
+| fix rounds / merged | each `pushed fixes` on a pull request opened and merged in the window is one round |
 | failures | `Lane ... failed:` comments in the window, by class (below) |
 | claim to PR | median minutes from the lane's last claim to its `opened` comment |
 | findings / PR (high) | review-bot findings per pull request opened; high and critical in brackets |
@@ -91,13 +91,24 @@ uv run python lanes_collect.py --repo <owner>/<repo-a> --repo <owner>/<repo-b> -
   --trusted-author <station-login>
 uv run python ../../tools/scoreboard.py --write     # regenerate the README table
 
-# re-score a saved collection without asking GitHub again
+# re-score a saved collection without asking GitHub again (reuses saved trusted_authors)
+uv run python lanes_collect.py --rescore results/collected-<date>.json
+
+# override saved trusted_authors, or disable author filtering during --rescore
 uv run python lanes_collect.py --rescore results/collected-<date>.json --trusted-author <station-login>
+uv run python lanes_collect.py --rescore results/collected-<date>.json --all-authors
 ```
 
-`--trusted-author` is the login the station posts as. On a public repo anyone
-can write a comment that reads like a claim; without the flag every author
-counts. `--bot` names the review bot's login if it is not the default.
+`--trusted-author` is the login the station posts as (repeatable). On a public
+repo anyone can write a comment that reads like a claim; on fresh runs,
+omitting `--trusted-author` counts comments from every author. Fresh runs
+persist `trusted_authors` in `results/collected-<date>.json` so `--rescore`
+reuses the saved filter by default. During `--rescore`, pass `--all-authors`
+to disable filtering or `--trusted-author` to override the saved list; legacy
+snapshots lacking `trusted_authors` fall back to all authors with a warning
+to `stderr`. Combining `--trusted-author` with `--all-authors` fails.
+`--gh-workers` sets concurrent GitHub reads (default `6`). `--bot` names the
+review bot's login if it is not the default.
 
 ## What these numbers are not
 

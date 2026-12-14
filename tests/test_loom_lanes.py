@@ -11,6 +11,7 @@ from __future__ import annotations
 import copy
 import io
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -729,6 +730,33 @@ class TestCollectorTruncationAndCrossRepo(unittest.TestCase):
         with patch.object(lanes_collect, "gh_json", side_effect=fake_gh_json):
             with self.assertRaisesRegex(ValueError, "repository visibility"):
                 lanes_collect.collect_repo("example/widgets", "2026-10-05T00:00:00Z", "grug-tribe[bot]")
+
+
+class TestDocumentationAlignment(unittest.TestCase):
+    def test_readme_documents_cli_flags(self):
+        readme = (ROOT / "suites" / "loom_lanes" / "README.md").read_text()
+        for flag in ("--trusted-author", "--all-authors", "--gh-workers", "--rescore", "--bot"):
+            with self.subTest(flag=flag):
+                self.assertIn(flag, readme)
+
+    def test_cli_help_documents_rescore_and_worker_flags(self):
+        stdout_buf = io.StringIO()
+        with (
+            patch.dict(os.environ, {"COLUMNS": "200"}),
+            redirect_stdout(stdout_buf),
+            self.assertRaises(SystemExit) as ctx,
+        ):
+            lanes_collect.main(["--help"])
+        self.assertEqual(ctx.exception.code, 0)
+        help_text = " ".join(stdout_buf.getvalue().split())
+        for needle in (
+            "--trusted-author",
+            "--all-authors",
+            "--gh-workers",
+            "Omitting it counts all authors on fresh runs; --rescore reuses saved trusted_authors unless --all-authors is passed.",
+        ):
+            with self.subTest(needle=needle):
+                self.assertIn(needle, help_text)
 
 
 if __name__ == "__main__":
