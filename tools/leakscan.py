@@ -374,6 +374,7 @@ def _scan_local_ascii(state: _FileScanState, entry: _ScanEntry, search_text: str
     while (pos := search_text.find(needle, start)) != -1:
         file_lines, starts = state.ensure_lines()
         line_idx = bisect.bisect_right(starts, pos) - 1
+        # scan_tree emits at most one hit per (pattern, line) via state.seen, matching rx.search(line).
         state.record_hit(entry, line_idx + 1, file_lines[line_idx])
         start = pos + 1
 
@@ -389,6 +390,7 @@ def _confirm_anchored_hit(state: _FileScanState, entry: _ScanEntry, rx: re.Patte
     file_lines, starts = state.ensure_lines()
     line_idx = bisect.bisect_right(starts, pos) - 1
     lineno = line_idx + 1
+    # scan_tree emits at most one hit per (pattern, line), matching per-line rx.search(line).
     if (entry.name, lineno) in state.seen:
         return
     line = file_lines[line_idx]

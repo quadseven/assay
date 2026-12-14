@@ -419,6 +419,29 @@ class PatternAnchorsAndParity(unittest.TestCase):
         findings = leakscan.scan_tree(self.root, custom_patterns)
         self.assertEqual([("custom-rule", "custom.txt", 2, "custom-needle-42")], findings)
 
+    def test_duplicate_hits_on_same_line_emit_single_finding(self):
+        email = CONTROLS["email"]
+        term = "synthetic-dup-needle"
+        local_patterns = [(f"local-term[{term}]", r"(?i)" + re.escape(term), term)]
+        (self.root / "dup_local.txt").write_text(f"{term.upper()} and {term}\n", encoding="utf-8")
+        (self.root / "dup_anchored.txt").write_text(
+            f"{email} and {email}\n@not-an-email {email}\n",
+            encoding="utf-8",
+        )
+
+        local_expected = _reference_scan_tree(self.root / "dup_local.txt", local_patterns)
+        local_actual = leakscan.scan_tree(self.root / "dup_local.txt", local_patterns)
+        self.assertEqual(local_expected, local_actual)
+        self.assertEqual(1, len(local_actual))
+
+        anchored_expected = _reference_scan_tree(self.root / "dup_anchored.txt", leakscan.PATTERNS)
+        anchored_actual = leakscan.scan_tree(self.root / "dup_anchored.txt", leakscan.PATTERNS)
+        self.assertEqual(anchored_expected, anchored_actual)
+        self.assertEqual(
+            [("email", "dup_anchored.txt", 1), ("email", "dup_anchored.txt", 2)],
+            [f[:3] for f in anchored_actual],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
