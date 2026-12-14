@@ -101,12 +101,18 @@ def close_http_client() -> None:
 # If DD_LLMOBS_ENABLED is unset/0, the wrapper becomes a no-op.
 
 _LLMOBS = None
+_LLMOBS_TRUTHY_VALUES = frozenset({"1", "true", "yes", "on"})
+
+
+def _is_llmobs_enabled() -> bool:
+    """Return True only when DD_LLMOBS_ENABLED is set to an explicit truthy value."""
+    return os.getenv("DD_LLMOBS_ENABLED", "").strip().lower() in _LLMOBS_TRUTHY_VALUES
 
 
 def _maybe_init_llmobs() -> None:
     """Lazily initialize ddtrace.llmobs if env opts in. Idempotent."""
     global _LLMOBS
-    if _LLMOBS is not None or not os.getenv("DD_LLMOBS_ENABLED"):
+    if _LLMOBS is not None or not _is_llmobs_enabled():
         return
     from ddtrace.llmobs import LLMObs
 
