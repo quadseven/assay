@@ -22,6 +22,8 @@ import functools
 import logging
 import os
 import threading
+from collections import OrderedDict
+from collections.abc import Sequence
 from pathlib import Path
 
 import duckdb
@@ -38,12 +40,16 @@ PARQUET_PATH = Path(os.getenv("OFF_PARQUET_PATH", str(DEFAULT_PARQUET_PATH)))
 # zero import cost; we just hold the connection so per-query setup is
 # negligible.
 _con: duckdb.DuckDBPyConnection | None = None
-# One DuckDB connection must not run two statements at once, and lru_cache
-# does not serialize concurrent misses, so every use of `_con` holds this lock.
+# One DuckDB connection must not run two statements at once, and concurrent
+# cache misses can race, so every use of `_con` holds this lock.
 _con_lock = threading.Lock()
 
-# Bounded in-memory cache for repeated ingredient lookups across eval rows.
+# Bounded in-memory LRU cache for repeated ingredient lookups across eval rows.
 SEARCH_CACHE_MAXSIZE = 1024
+_search_cache: OrderedDict[tuple[str, str, int], tuple[Product, ...]] = OrderedDict()
+_cache_lock = threading.Lock()
+_cache_hits = 0
+_cache_misses = 0
 
 
 def _connection() -> duckdb.DuckDBPyConnection:
@@ -100,29 +106,46 @@ def _pivot_nutriments(nutriments) -> dict[str, float]:
     return out
 
 
-@functools.lru_cache(maxsize=SEARCH_CACHE_MAXSIZE)
-def _search_cached(parquet_path: str, normalized_query: str, k: int) -> tuple[Product, ...]:
-    con = _connection()
-    # DuckDB substring match on the FIRST product_name entry. Most rows
-    # have an English name in slot 0 or 1; we lowercase both query and
-    # text for case-insensitive match. The `%` wildcards are added on
-    # the parameter side so DuckDB can plan a row-group filter.
-    sql = """
-        SELECT product_name, brands, code, nutriments
-        FROM read_parquet(?)
-        WHERE nutriments IS NOT NULL
-          AND len(nutriments) > 0
-          AND product_name IS NOT NULL
-          AND len(product_name) > 0
-          AND LOWER(CAST(product_name AS VARCHAR)) LIKE ?
-        LIMIT ?
-    """
-    pattern = f"%{normalized_query}%"
-    # Pull a buffer larger than k, since some rows will fail nutrient
-    # extraction. ~3x is generally enough.
-    with _con_lock:
-        rows = con.execute(sql, [parquet_path, pattern, k * 3]).fetchall()
+def _cache_get(key: tuple[str, str, int]) -> tuple[Product, ...] | None:
+    global _cache_hits, _cache_misses
+    with _cache_lock:
+        value = _search_cache.get(key)
+        if value is not None:
+            _search_cache.move_to_end(key)
+            _cache_hits += 1
+            return value
+        _cache_misses += 1
+        return None
 
+
+def _cache_put(key: tuple[str, str, int], value: tuple[Product, ...]) -> None:
+    with _cache_lock:
+        _search_cache[key] = value
+        _search_cache.move_to_end(key)
+        while len(_search_cache) > SEARCH_CACHE_MAXSIZE:
+            _search_cache.popitem(last=False)
+
+
+def _ensure_parquet_exists() -> bool:
+    """Verify `PARQUET_PATH` exists; raise unless `OFF_PARQUET_OPTIONAL=1`."""
+    if PARQUET_PATH.exists():
+        return True
+    # Hard-fail rather than silently degrading: a RAG eval that runs
+    # against zero candidates produces a misleading "RAG works"
+    # signal. Caller must explicitly opt out with OFF_PARQUET_OPTIONAL=1
+    # if they want the silent-fallback path (e.g. unit tests that
+    # don't depend on retrieved candidates).
+    if os.getenv("OFF_PARQUET_OPTIONAL") == "1":
+        log.warning("parquet not found at %s; returning empty results (OFF_PARQUET_OPTIONAL=1)", PARQUET_PATH)
+        return False
+    raise FileNotFoundError(
+        f"OFF parquet missing at {PARQUET_PATH}. RAG evaluation requires the "
+        f"6.9GB OFF dump. Pull via `suites/nutrition/data/README.md` "
+        f"recipe, or set OFF_PARQUET_OPTIONAL=1 to silently degrade."
+    )
+
+
+def _parse_rows(rows, k: int) -> tuple[Product, ...]:
     products: list[Product] = []
     for product_name_field, brands, code, nutriments in rows:
         name = _extract_name(product_name_field).strip()
@@ -148,25 +171,131 @@ def _search_cached(parquet_path: str, normalized_query: str, k: int) -> tuple[Pr
     return tuple(products)
 
 
+def _execute_single_query(parquet_path: str, normalized_query: str, k: int) -> tuple[Product, ...]:
+    con = _connection()
+    # Evaluate the product_name text predicate before checking nutriments so
+    # nested nutriment arrays are only inspected for name-matched rows.
+    # Checks every text element in product_name (preserving multi-language
+    # fallback when English is not in slot 1) without casting struct wrappers.
+    sql = """
+        SELECT product_name, brands, code, nutriments
+        FROM read_parquet(?)
+        WHERE product_name IS NOT NULL
+          AND len(product_name) > 0
+          AND list_bool_or(list_transform(product_name, x -> contains(lower(coalesce(x.text, '')), ?)))
+          AND nutriments IS NOT NULL
+          AND len(nutriments) > 0
+        LIMIT ?
+    """
+    # Pull a buffer larger than k, since some rows will fail nutrient
+    # extraction. ~3x is generally enough.
+    with _con_lock:
+        rows = con.execute(sql, [parquet_path, normalized_query, k * 3]).fetchall()
+    return _parse_rows(rows, k)
+
+
+def _execute_batch_query(
+    parquet_path: str, normalized_queries: Sequence[str], k: int
+) -> dict[str, tuple[Product, ...]]:
+    con = _connection()
+    query_list = list(normalized_queries)
+    # Materialize name_matched before checking nutriments so DuckDB does not
+    # push the nested nutriments filter into the full parquet scan.
+    sql = """
+        WITH name_matched AS MATERIALIZED (
+            SELECT
+                file_row_number,
+                product_name,
+                brands,
+                code,
+                nutriments
+            FROM read_parquet(?, file_row_number=true)
+            WHERE product_name IS NOT NULL
+              AND len(product_name) > 0
+              AND list_bool_or(list_transform(
+                  list_transform(product_name, x -> lower(coalesce(x.text, ''))),
+                  t -> list_bool_or(list_transform(?::VARCHAR[], q -> contains(t, q)))
+              ))
+        ),
+        queries AS (
+            SELECT
+                unnest(?::INTEGER[]) AS q_idx,
+                unnest(?::VARCHAR[]) AS q
+        ),
+        expanded AS (
+            SELECT
+                q.q_idx,
+                m.file_row_number,
+                m.product_name,
+                m.brands,
+                m.code,
+                m.nutriments
+            FROM name_matched m
+            JOIN queries q
+              ON list_bool_or(list_transform(
+                  m.product_name,
+                  x -> contains(lower(coalesce(x.text, '')), q.q)
+              ))
+            WHERE m.nutriments IS NOT NULL
+              AND len(m.nutriments) > 0
+        )
+        SELECT q_idx, product_name, brands, code, nutriments
+        FROM expanded
+        QUALIFY row_number() OVER (PARTITION BY q_idx ORDER BY file_row_number) <= ?
+        ORDER BY q_idx, file_row_number
+    """
+    params: list[object] = [
+        parquet_path,
+        query_list,
+        list(range(len(query_list))),
+        query_list,
+        k * 3,
+    ]
+
+    with _con_lock:
+        rows = con.execute(sql, params).fetchall()
+
+    grouped: list[list[tuple]] = [[] for _ in normalized_queries]
+    for q_idx, product_name_field, brands, code, nutriments in rows:
+        grouped[q_idx].append((product_name_field, brands, code, nutriments))
+
+    return {q: _parse_rows(grouped[idx], k) for idx, q in enumerate(normalized_queries)}
+
+
+def _search_cached(parquet_path: str, normalized_query: str, k: int) -> tuple[Product, ...]:
+    key = (parquet_path, normalized_query, k)
+    cached = _cache_get(key)
+    if cached is not None:
+        return cached
+    result = _execute_single_query(parquet_path, normalized_query, k)
+    _cache_put(key, result)
+    return result
+
+
 def clear_search_cache() -> None:
     """Clear the in-memory parquet lookup cache."""
-    _search_cached.cache_clear()
+    global _cache_hits, _cache_misses
+    with _cache_lock:
+        _search_cache.clear()
+        _cache_hits = 0
+        _cache_misses = 0
 
 
 def search_cache_info() -> functools._CacheInfo:
-    """Return lru_cache statistics for parquet lookups."""
-    return _search_cached.cache_info()
+    """Return LRU cache statistics for parquet lookups."""
+    with _cache_lock:
+        return functools._CacheInfo(_cache_hits, _cache_misses, SEARCH_CACHE_MAXSIZE, len(_search_cache))
 
 
 def search(query: str, *, k: int = 20, retries: int = 0) -> list[Product]:
     """Search OFF parquet for products matching `query` (case-insensitive
-    substring on product_name's first text element). Returns up to `k`
-    parsed Product records.
+    substring on product_name text elements). Returns up to `k` parsed
+    Product records.
 
     Filters:
-      - nutriments IS NOT NULL
-      - has at least one of (energy-kcal, proteins, carbohydrates, fat) per-100g
-      - product_name not empty
+      - product_name not empty and has a text element matching `query`
+      - nutriments IS NOT NULL and non-empty
+      - energy-kcal per-100g > 0
 
     Note: `retries` arg kept for interface parity with off_retriever.search;
     DuckDB queries are local + don't fail transiently.
@@ -174,22 +303,60 @@ def search(query: str, *, k: int = 20, retries: int = 0) -> list[Product]:
     normalized = query.strip().lower()
     if not normalized:
         return []
-    if not PARQUET_PATH.exists():
-        # Hard-fail rather than silently degrading: a RAG eval that runs
-        # against zero candidates produces a misleading "RAG works"
-        # signal. Caller must explicitly opt out with OFF_PARQUET_OPTIONAL=1
-        # if they want the silent-fallback path (e.g. unit tests that
-        # don't depend on retrieved candidates).
-        if os.getenv("OFF_PARQUET_OPTIONAL") == "1":
-            log.warning("parquet not found at %s; returning [] (OFF_PARQUET_OPTIONAL=1)", PARQUET_PATH)
-            return []
-        raise FileNotFoundError(
-            f"OFF parquet missing at {PARQUET_PATH}. RAG evaluation requires the "
-            f"6.9GB OFF dump. Pull via `suites/nutrition/data/README.md` "
-            f"recipe, or set OFF_PARQUET_OPTIONAL=1 to silently degrade."
-        )
+    if not _ensure_parquet_exists():
+        return []
+    if k <= 0:
+        return []
 
     return list(_search_cached(str(PARQUET_PATH), normalized, k))
+
+
+def search_many(queries: Sequence[str], *, k: int = 20) -> dict[str, list[Product]]:
+    """Batch-search OFF parquet for multiple queries in a single DuckDB scan.
+
+    Normalizes each query with `query.strip().lower()`, serves cached entries
+    from the bounded lookup cache, scans `PARQUET_PATH` once under `_con_lock`
+    for all remaining uncached queries, populates the cache with immutable
+    `tuple[Product, ...]` values, and returns fresh `list[Product]` copies
+    keyed by normalized query.
+    """
+    normalized_queries: list[str] = []
+    seen: set[str] = set()
+    for query in queries:
+        normalized = query.strip().lower()
+        if normalized and normalized not in seen:
+            normalized_queries.append(normalized)
+            seen.add(normalized)
+    if not normalized_queries:
+        return {}
+    if not _ensure_parquet_exists():
+        return {q: [] for q in normalized_queries}
+    if k <= 0:
+        return {q: [] for q in normalized_queries}
+
+    parquet_path = str(PARQUET_PATH)
+    results: dict[str, list[Product]] = {}
+    uncached: list[str] = []
+    for q in normalized_queries:
+        cached = _cache_get((parquet_path, q, k))
+        if cached is not None:
+            results[q] = list(cached)
+        else:
+            uncached.append(q)
+
+    if len(uncached) == 1:
+        q = uncached[0]
+        parsed = _execute_single_query(parquet_path, q, k)
+        _cache_put((parquet_path, q, k), parsed)
+        results[q] = list(parsed)
+    elif len(uncached) > 1:
+        batched = _execute_batch_query(parquet_path, uncached, k)
+        for q in uncached:
+            parsed = batched.get(q, ())
+            _cache_put((parquet_path, q, k), parsed)
+            results[q] = list(parsed)
+
+    return results
 
 
 if __name__ == "__main__":

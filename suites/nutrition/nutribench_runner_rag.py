@@ -48,7 +48,7 @@ from nutribench_runner import (  # noqa: E402 -- must follow the sys.path insert
     load_split,
     within_tolerance,
 )
-from off_parquet import search as off_search  # noqa: E402 -- must follow the sys.path insert above
+from off_parquet import search_many as off_search_many  # noqa: E402 -- must follow the sys.path insert above
 
 log = logging.getLogger("assay.nutrition.nutribench_rag")
 
@@ -218,10 +218,13 @@ def retrieve_for_row(meal_description: str) -> tuple[list, list[str]]:
     Returns (candidates: list[Product], keywords_used: list[str]).
     """
     keywords = extract_food_keywords(meal_description)
+    if not keywords:
+        return [], keywords
+    by_keyword = off_search_many(keywords, k=K_PER_KEYWORD)
     seen_barcodes: set[str] = set()
     candidates = []
     for kw in keywords:
-        for p in off_search(kw, k=K_PER_KEYWORD):
+        for p in by_keyword.get(kw.strip().lower(), []):
             if p.barcode and p.barcode not in seen_barcodes:
                 seen_barcodes.add(p.barcode)
                 candidates.append(p)
