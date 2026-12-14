@@ -8,6 +8,7 @@ pure (no IO, no model call), so it can and should be pinned exactly.
 from __future__ import annotations
 
 import pytest
+from nutribench_core import strip_fences, strip_thought_blocks
 from nutribench_judge import _parse_json, _within_tol, get_assert
 
 CTX = {
@@ -123,3 +124,24 @@ def test_invalid_axis_values_fail_at_zero_ground_truth_and_keep_ascii_reason(raw
     assert r["score"] == pytest.approx(0.75)
     r["reason"].encode("ascii")
     assert "f=X(" in r["reason"]
+
+
+_PLAIN_TEXT_CASES = [
+    '{"energy": 400, "protein": 20, "carb": 50, "fat": 10}',
+    "Grilled chicken breast with steamed rice",
+    "chicken | rice | broccoli",
+    "calories < 500 and protein > 20",
+    "Use `energy` and `protein` keys",
+    "``not a triple fence``",
+    '<note>estimated</note> {"energy": 400}',
+]
+
+
+@pytest.mark.parametrize("text", _PLAIN_TEXT_CASES)
+def test_strip_fences_leaves_plain_text_and_json_unchanged(text):
+    assert strip_fences(text) == text
+
+
+@pytest.mark.parametrize("text", _PLAIN_TEXT_CASES)
+def test_strip_thought_blocks_leaves_plain_text_and_json_unchanged(text):
+    assert strip_thought_blocks(text) == text
