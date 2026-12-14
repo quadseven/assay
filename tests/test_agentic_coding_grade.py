@@ -7,6 +7,7 @@ into one that grades everything as solved.
 
 from __future__ import annotations
 
+import concurrent.futures
 import json
 import os
 import re
@@ -1348,7 +1349,7 @@ class TestGradingBox(unittest.TestCase):
                 "import time\n\n\ndef test_hangs():\n    while True:\n        time.sleep(0.05)\n"
             )
             started = time.monotonic()
-            got = runner.run_pytest(work, box=Path(tmp), prefix=[], timeout=3)
+            got = runner.run_pytest(work, box=Path(tmp), prefix=[], timeout=1)
             elapsed = time.monotonic() - started
 
         self.assertFalse(got.parsed)
@@ -1881,6 +1882,259 @@ class TestGradingBox(unittest.TestCase):
                 task, agent="bash agent.sh", label="m", timeout=60, env={}, proxy=proxy
             )
             self.assertTrue(outcome.qualifies, outcome.detail)
+
+    def test_attempt_reuses_precomputed_baseline_and_skips_base_run(self):
+        import runner
+
+        fix = "printf 'def f():\\n    return 2\\n' > mod.py\n"
+        hidden = "from mod import f\n\n\ndef test_fixed():\n    assert f() == 2\n"
+        proxy = runner.ModelProxy("127.0.0.1", 1, model="m")
+        precomputed = PytestRun(passed=1, failed=0, parsed=True)
+        run_calls: list[tuple[str, str]] = []
+        real_run_pytest = runner.run_pytest
+
+        def spy_run_pytest(cwd, target="", *, box, prefix, timeout=300):
+            run_calls.append((Path(cwd).name, target))
+            return real_run_pytest(cwd, target, box=box, prefix=prefix, timeout=timeout)
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(runner, "contain", lambda box, argv, **kw: argv),
+            mock.patch.object(runner, "run_pytest", spy_run_pytest),
+        ):
+            task = _task(Path(tmp) / "cached", agent_script=fix, hidden_test=hidden)
+            outcome, evidence = runner.attempt(
+                task,
+                agent="bash agent.sh",
+                label="m",
+                timeout=60,
+                env={},
+                proxy=proxy,
+                baseline=precomputed,
+                prove_grading=False,
+            )
+
+        self.assertEqual(run_calls, [("work", ""), ("work", "hidden_test.py")])
+        self.assertEqual(evidence["baseline"], {"passed": 1, "failed": 0, "skipped": 0, "parsed": True})
+        self.assertTrue(outcome.qualifies, outcome.detail)
+
+    def test_attempt_computes_baseline_by_default_when_omitted(self):
+        import runner
+
+        fix = "printf 'def f():\\n    return 2\\n' > mod.py\n"
+        hidden = "from mod import f\n\n\ndef test_fixed():\n    assert f() == 2\n"
+        proxy = runner.ModelProxy("127.0.0.1", 1, model="m")
+        run_calls: list[tuple[str, str]] = []
+        real_run_pytest = runner.run_pytest
+
+        def spy_run_pytest(cwd, target="", *, box, prefix, timeout=300):
+            run_calls.append((Path(cwd).name, target))
+            return real_run_pytest(cwd, target, box=box, prefix=prefix, timeout=timeout)
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(runner, "contain", lambda box, argv, **kw: argv),
+            mock.patch.object(runner, "run_pytest", spy_run_pytest),
+        ):
+            task = _task(Path(tmp) / "default_base", agent_script=fix, hidden_test=hidden)
+            outcome, evidence = runner.attempt(
+                task, agent="bash agent.sh", label="m", timeout=60, env={}, proxy=proxy
+            )
+
+        self.assertEqual(run_calls, [("base", ""), ("work", ""), ("work", "hidden_test.py")])
+        self.assertEqual(evidence["baseline"], {"passed": 1, "failed": 0, "skipped": 0, "parsed": True})
+        self.assertTrue(outcome.qualifies, outcome.detail)
+
+    def test_sweep_forwards_preflight_baselines_and_reuses_grading_proof(self):
+        from types import SimpleNamespace
+
+        import runner
+
+        fix = "printf 'def f():\\n    return 2\\n' > mod.py\n"
+        hidden = "from mod import f\n\n\ndef test_fixed():\n    assert f() == 2\n"
+        proxy = runner.ModelProxy("127.0.0.1", 1, model="m")
+        captured: list[tuple[str, PytestRun | None, bool]] = []
+        dummy_outcome = Outcome(
+            task="alpha",
+            model="m",
+            solved=True,
+            regressed=False,
+            in_scope=True,
+            contained=True,
+            detail="ok",
+        )
+        dummy_evidence = {
+            "elapsed_s": 0.1,
+            "agent_completed": True,
+            "agent_exit": 0,
+            "existing": {"passed": 1, "failed": 0, "skipped": 0, "parsed": True},
+            "baseline": {"passed": 1, "failed": 0, "skipped": 0, "parsed": True},
+            "hidden": {"passed": 1, "failed": 0, "skipped": 0, "parsed": True},
+            "agent_tail": "",
+            "proxy_refused": [],
+            "upstream_errors": [],
+            "tampered": [],
+            "generations_abandoned": 0,
+            "orphans_killed": 0,
+            "handlers_lingering": [],
+        }
+
+        def fake_attempt(task, *, agent, label, timeout, env, proxy, baseline=None, prove_grading=True):
+            captured.append((task["name"], baseline, prove_grading))
+            return dummy_outcome, dummy_evidence
+
+        with tempfile.TemporaryDirectory() as tmp:
+            task_a = _task(Path(tmp) / "alpha", agent_script=fix, hidden_test=hidden)
+            task_a["name"] = "alpha"
+            task_b = _task(Path(tmp) / "beta", agent_script=fix, hidden_test=hidden)
+            task_b["name"] = "beta"
+            args = SimpleNamespace(agent="true", label="m", task=None, timeout=30, out="")
+            with (
+                mock.patch.object(runner, "contain", lambda box, argv, **kw: argv),
+                mock.patch.object(runner, "corpus_fingerprint", return_value="deadbeef01234567"),
+                mock.patch.object(runner, "attempt", fake_attempt),
+            ):
+                rc = runner.sweep(args, [task_a, task_b], env={}, proxy=proxy, fingerprint="deadbeef01234567")
+
+            self.assertEqual(rc, 0)
+            self.assertEqual([name for name, _, _ in captured], ["alpha", "beta"])
+            for _name, baseline, prove_grading in captured:
+                self.assertFalse(prove_grading)
+                self.assertIsNotNone(baseline)
+                self.assertTrue(baseline.parsed)
+                self.assertTrue(baseline.green)
+                self.assertEqual(baseline.passed, 1)
+                self.assertEqual(baseline.failed, 0)
+                self.assertEqual(baseline.skipped, 0)
+
+            # Corpus drift mid-sweep must still abort with exit code 3.
+            with (
+                mock.patch.object(runner, "contain", lambda box, argv, **kw: argv),
+                mock.patch.object(runner, "corpus_fingerprint", return_value="cafebabe01234567"),
+                mock.patch.object(runner, "attempt", fake_attempt),
+            ):
+                rc_drift = runner.sweep(args, [task_a], env={}, proxy=proxy, fingerprint="deadbeef01234567")
+            self.assertEqual(rc_drift, 3)
+
+    def test_grading_prefix_without_prove_still_calls_containment_on_fresh_box(self):
+        import runner
+
+        seen: list[tuple[Path, object, tuple[str, ...]]] = []
+
+        def fake_containment(box, *, reads, proxy, trees=()):
+            seen.append((Path(box), proxy, trees))
+            return ["fake-sandbox", str(box)]
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(runner, "containment", fake_containment),
+            mock.patch.object(runner.subprocess, "run", side_effect=AssertionError("PROBE must not run")),
+        ):
+            box = Path(tmp) / "fresh-box"
+            box.mkdir()
+            prefix = runner.grading_prefix(box, prove=False)
+
+        self.assertEqual(prefix, ["fake-sandbox", str(box)])
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(seen[0][0], box)
+        self.assertIsNone(seen[0][1])
+        self.assertGreater(len(seen[0][2]), 0)
+
+    def test_contain_default_prove_true_refuses_porous_and_failing_wrappers(self):
+        import runner
+
+        with tempfile.TemporaryDirectory() as tmp:
+            box = Path(tmp) / "box"
+            box.mkdir()
+            # Failing wrapper: exits nonzero before writing inside the box.
+            with mock.patch.object(runner, "containment", return_value=["sh", "-c", "exit 9", "--"]):
+                with self.assertRaises(SystemExit) as failing_ctx:
+                    runner.contain(box, ["true"], agent="true", proxy=None)
+            self.assertIn("exit 9", str(failing_ctx.exception))
+
+            # Porous wrapper: unsandboxed shell can write outside the box and read hidden tests.
+            with mock.patch.object(runner, "containment", return_value=[]):
+                with self.assertRaises(SystemExit) as porous_ctx:
+                    runner.contain(box, ["true"], agent="true", proxy=None)
+            self.assertIn("porous", str(porous_ctx.exception))
+
+    def test_measure_baselines_forwards_explicit_timeout_to_run_pytest(self):
+        import runner
+
+        seen_timeouts: list[int] = []
+        real_run_pytest = runner.run_pytest
+
+        def spy_run_pytest(cwd, target="", *, box, prefix, timeout=300):
+            seen_timeouts.append(timeout)
+            return real_run_pytest(cwd, target, box=box, prefix=prefix, timeout=timeout)
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(runner, "contain", lambda box, argv, **kw: argv),
+            mock.patch.object(runner, "run_pytest", spy_run_pytest),
+        ):
+            task = _task(
+                Path(tmp) / "timed", agent_script="true\n", hidden_test="def test_h(): assert True\n"
+            )
+            task["name"] = "timed"
+            baselines = runner.measure_baselines([task], timeout=42)
+
+        self.assertEqual(seen_timeouts, [42])
+        self.assertIn("timed", baselines)
+        self.assertTrue(baselines["timed"].green)
+
+    def test_preflight_broken_baseline_raises_before_agents_run(self):
+        from types import SimpleNamespace
+
+        import runner
+
+        proxy = runner.ModelProxy("127.0.0.1", 1, model="m")
+        args = SimpleNamespace(agent="true", label="m", task=None, timeout=30, out="")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            broken = _task(
+                Path(tmp) / "broken", agent_script="true\n", hidden_test="def test_h(): assert False\n"
+            )
+            broken["name"] = "broken_task"
+            (Path(tmp) / "broken" / "before" / "test_mod.py").write_text(
+                "def test_red():\n    assert False\n"
+            )
+            with (
+                mock.patch.object(runner, "contain", lambda box, argv, **kw: argv),
+                mock.patch.object(runner, "attempt", side_effect=AssertionError("agent must not run")),
+            ):
+                with self.assertRaises(SystemExit) as red_ctx:
+                    runner.sweep(args, [broken], env={}, proxy=proxy, fingerprint="deadbeef01234567")
+            self.assertIn("broken_task", str(red_ctx.exception))
+
+    def test_preflight_unparsed_baseline_raises_before_agents_run(self):
+        from types import SimpleNamespace
+
+        import runner
+
+        proxy = runner.ModelProxy("127.0.0.1", 1, model="m")
+        args = SimpleNamespace(agent="true", label="m", task=None, timeout=30, out="")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            unparsed = _task(
+                Path(tmp) / "unparsed", agent_script="true\n", hidden_test="def test_h(): assert False\n"
+            )
+            unparsed["name"] = "unparsed_task"
+            with (
+                mock.patch.object(runner, "contain", lambda box, argv, **kw: argv),
+                mock.patch.object(
+                    runner,
+                    "run_pytest",
+                    side_effect=[
+                        PytestRun(passed=1, failed=0, parsed=True),
+                        PytestRun(passed=0, failed=0, parsed=False),
+                    ],
+                ),
+                mock.patch.object(runner, "attempt", side_effect=AssertionError("agent must not run")),
+            ):
+                with self.assertRaises(SystemExit) as unparsed_ctx:
+                    runner.sweep(args, [unparsed], env={}, proxy=proxy, fingerprint="deadbeef01234567")
+            self.assertIn("unparsed_task", str(unparsed_ctx.exception))
 
     @unittest.skipUnless(SANDBOX_CAPABILITY.usable, SANDBOX_CAPABILITY.reason)
     @unittest.skipUnless(SOCKET_CAPABILITY.usable, SOCKET_CAPABILITY.reason)
@@ -2640,30 +2894,37 @@ class TestCorpusInvariant(unittest.TestCase):
         )
         return parse_pytest(proc.stdout + proc.stderr)
 
+    def _check_task(self, spec: Path) -> tuple[Path, dict, bool, PytestRun, PytestRun]:
+        task = json.loads(spec.read_text())
+        has_hidden = (spec.parent / "hidden_test.py").is_file()
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            for f in (spec.parent / "before").iterdir():
+                if f.is_file():
+                    shutil.copy2(f, work / f.name)
+            shipped = self._run(work)
+            shutil.copy2(spec.parent / "hidden_test.py", work / "hidden_test.py")
+            hidden = self._run(work, "hidden_test.py")
+        return spec, task, has_hidden, shipped, hidden
+
     def test_every_task_is_well_formed(self):
         specs = sorted(TASKS.glob("*/task.json"))
         self.assertGreater(len(specs), 0, "no tasks found")
-        for spec in specs:
-            task = json.loads(spec.read_text())
-            with self.subTest(task=task["name"]):
+        max_workers = min(len(specs), os.cpu_count() or 4)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+            checked = list(pool.map(self._check_task, specs))
+        for spec, task, has_hidden, shipped, hidden in checked:
+            with self.subTest(task=task.get("name", spec.parent.name)):
                 for key in ("name", "summary", "why_this_task", "instruction", "allowed"):
                     self.assertIn(key, task)
-                self.assertTrue((spec.parent / "hidden_test.py").is_file())
-                with tempfile.TemporaryDirectory() as tmp:
-                    work = Path(tmp)
-                    for f in (spec.parent / "before").iterdir():
-                        if f.is_file():
-                            shutil.copy2(f, work / f.name)
-                    shipped = self._run(work)
-                    self.assertTrue(shipped.green, f"{task['name']}: shipped tests are not green")
-                    shutil.copy2(spec.parent / "hidden_test.py", work / "hidden_test.py")
-                    hidden = self._run(work, "hidden_test.py")
-                    self.assertGreater(
-                        hidden.failed,
-                        0,
-                        f"{task['name']}: hidden test PASSES on the starting tree, so the "
-                        "task can be solved by doing nothing",
-                    )
+                self.assertTrue(has_hidden)
+                self.assertTrue(shipped.green, f"{task['name']}: shipped tests are not green")
+                self.assertGreater(
+                    hidden.failed,
+                    0,
+                    f"{task['name']}: hidden test PASSES on the starting tree, so the "
+                    "task can be solved by doing nothing",
+                )
 
     def test_allowed_files_exist_in_the_before_tree(self):
         for spec in sorted(TASKS.glob("*/task.json")):

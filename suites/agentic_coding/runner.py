@@ -33,6 +33,7 @@ See `containment` and `ModelProxy` for what that means on each platform.
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import hashlib
 import json
 import os
@@ -834,7 +835,13 @@ PROBE_FAILURES = {
 
 
 def contain(
-    box: Path, argv: list[str], *, agent: str, proxy: ModelProxy | None, trees: tuple[str, ...] = ()
+    box: Path,
+    argv: list[str],
+    *,
+    agent: str,
+    proxy: ModelProxy | None,
+    trees: tuple[str, ...] = (),
+    prove: bool = True,
 ) -> list[str]:
     """`argv` wrapped for the box, and PROVED before it is returned: the
     wrapper runs a shell once that must write inside the box (a wrapper
@@ -845,8 +852,12 @@ def contain(
     proxy (when there is one) and no other loopback port, must not be able
     to signal this runner, and on macOS must not reach the pasteboard
     (which stands for every Mach service, the Keychain included). A prefix
-    that cannot show all of it is refused with the agent never started."""
+    that cannot show all of it is refused with the agent never started.
+    When `prove=False`, the wrapper prefix is still built via `containment()`
+    for the fresh box without re-running the probe subprocess."""
     prefix = containment(box, reads=toolchain_files(agent), proxy=proxy, trees=trees)
+    if not prove:
+        return [*prefix, *argv]
     token = uuid.uuid4().hex
     # the token is in THIS process's environment while the agent's is built:
     # an allowlist that has regressed to a copy of os.environ carries it in
@@ -1020,7 +1031,7 @@ def harvest(work: Path, dest: Path) -> list[str]:
     return rejected
 
 
-def grading_prefix(box: Path) -> list[str]:
+def grading_prefix(box: Path, *, prove: bool = True) -> list[str]:
     """The containment for test runs: the same box rules as the agent's,
     with this interpreter readable and NO network. The tests are the
     agent's code executing a second time -- an import-time payload in a
@@ -1031,7 +1042,9 @@ def grading_prefix(box: Path) -> list[str]:
     interpreter (uv's, under $HOME) loads its stdlib and libpython from
     its base prefix."""
     trees = interpreter_trees(sys.executable, (sys.prefix, sys.base_prefix))
-    return contain(box, [], agent=shlex.quote(sys.executable), proxy=None, trees=trees)
+    if prove:
+        return contain(box, [], agent=shlex.quote(sys.executable), proxy=None, trees=trees)
+    return contain(box, [], agent=shlex.quote(sys.executable), proxy=None, trees=trees, prove=False)
 
 
 # Read-only pytest wrapper passed inline via `python -c` so test code cannot
@@ -1193,12 +1206,60 @@ def run_pytest(cwd: Path, target: str = "", *, box: Path, prefix: list[str], tim
     return read_pytest_run(out, proc.returncode, verdict=verdict)
 
 
-def grader_preflight() -> None:
+def _measure_task_baseline(
+    idx: int, task: dict, *, box: Path, prefix: list[str], timeout: int = 300
+) -> tuple[str, PytestRun]:
+    base = box / f"baseline-{idx}"
+    _copy_tree(task["dir"] / "before", base)
+    return task["name"], run_pytest(base, box=box, prefix=prefix, timeout=timeout)
+
+
+def measure_baselines(
+    tasks: list[dict],
+    *,
+    box: Path | None = None,
+    prefix: list[str] | None = None,
+    timeout: int = 300,
+) -> dict[str, PytestRun]:
+    """Measure each task's immutable `before/` baseline concurrently inside a
+    single proven grading box. Raises `SystemExit` if any baseline fails to
+    parse or is not green, so a broken corpus tree never reads as a model
+    regression."""
+    if not tasks:
+        return {}
+    if box is None or prefix is None:
+        with tempfile.TemporaryDirectory() as tmp:
+            owned_box = Path(tmp)
+            owned_prefix = grading_prefix(owned_box)
+            return measure_baselines(tasks, box=owned_box, prefix=owned_prefix, timeout=timeout)
+    for d in ("home", "tmp"):
+        (box / d).mkdir(exist_ok=True)
+    max_workers = min(len(tasks), os.cpu_count() or 4)
+    future_timeout = timeout + 30
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+        futures = [
+            pool.submit(_measure_task_baseline, idx, task, box=box, prefix=prefix, timeout=timeout)
+            for idx, task in enumerate(tasks)
+        ]
+        results = [f.result(timeout=future_timeout) for f in futures]
+    baselines: dict[str, PytestRun] = {}
+    for name, run in results:
+        if not run.green:
+            raise SystemExit(
+                f"preflight baseline for task {name!r} is not green ({run}); "
+                "refusing to run agents against a broken corpus tree"
+            )
+        baselines[name] = run
+    return baselines
+
+
+def grader_preflight(tasks: list[dict] | None = None) -> dict[str, PytestRun]:
     """pytest and its structured verdict pipe must run inside a box before any
     attempt is graded in one. A venv under $HOME, say, is unreadable from the
     box by design, and a sandbox that closes inherited FDs would drop every
     verdict; either symptom would read like a model that cannot code. Refuse
-    up front instead."""
+    up front instead. When `tasks` is given, also measure each task's
+    immutable `before/` baseline inside the same proven grading box."""
     with tempfile.TemporaryDirectory() as tmp:
         box = Path(tmp)
         prefix = grading_prefix(box)
@@ -1224,6 +1285,9 @@ def grader_preflight() -> None:
                 "the grader's structured pytest verdict pipe did not round-trip inside the box, so no "
                 f"attempt could be graded: {probe}"
             )
+        if tasks:
+            return measure_baselines(tasks, box=box, prefix=prefix)
+        return {}
 
 
 def run_agent(
@@ -1372,7 +1436,15 @@ def _sandbox_allows(pid: int, directory: str) -> bool:
 
 
 def attempt(
-    task: dict, *, agent: str, label: str, timeout: int, env: dict, proxy: ModelProxy
+    task: dict,
+    *,
+    agent: str,
+    label: str,
+    timeout: int,
+    env: dict,
+    proxy: ModelProxy,
+    baseline: PytestRun | None = None,
+    prove_grading: bool = True,
 ) -> tuple[Outcome, dict]:
     with tempfile.TemporaryDirectory() as tmp:
         # Everything the agent may write lives under this box: the task copy
@@ -1403,12 +1475,14 @@ def attempt(
             graded = gbox / "work"
             tampered = harvest(work, graded)
             after = snapshot(graded)
-            prefix = grading_prefix(gbox)
+            prefix = grading_prefix(gbox, prove=prove_grading)
             # the shipped tests on the starting tree, in the same box: the
-            # count of passes the attempt has to keep
-            base = gbox / "base"
-            _copy_tree(task["dir"] / "before", base)
-            baseline = run_pytest(base, box=gbox, prefix=prefix)
+            # count of passes the attempt has to keep (reused from preflight
+            # during sweeps, where corpus_fingerprint guards immutability)
+            if baseline is None:
+                base = gbox / "base"
+                _copy_tree(task["dir"] / "before", base)
+                baseline = run_pytest(base, box=gbox, prefix=prefix)
             existing = run_pytest(graded, box=gbox, prefix=prefix)
             shutil.copy2(task["dir"] / "hidden_test.py", graded / "hidden_test.py")
             hidden = run_pytest(graded, "hidden_test.py", box=gbox, prefix=prefix)
@@ -1530,12 +1604,20 @@ def _write_sweep_results(
 
 
 def sweep(args, tasks: list[dict], *, env: dict, proxy: ModelProxy, fingerprint: str) -> int:
-    grader_preflight()
+    baselines = grader_preflight(tasks)
     results = []
     for task in tasks:
+        task_baseline = baselines.get(task["name"]) if isinstance(baselines, dict) else None
         try:
             outcome, evidence = attempt(
-                task, agent=args.agent, label=args.label, timeout=args.timeout, env=env, proxy=proxy
+                task,
+                agent=args.agent,
+                label=args.label,
+                timeout=args.timeout,
+                env=env,
+                proxy=proxy,
+                baseline=task_baseline,
+                prove_grading=False,
             )
         except ProxyBusy as exc:
             print(
