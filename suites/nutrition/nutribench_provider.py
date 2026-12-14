@@ -30,11 +30,9 @@ Promptfoo provider config example (in promptfooconfig_nutribench_5cell.yaml):
 
 from __future__ import annotations
 
-import json
 import os
 import sys
 import time
-import urllib.request
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -45,7 +43,11 @@ _HERE = Path(__file__).resolve().parent
 if str(_HERE) not in sys.path:
     sys.path.insert(0, str(_HERE))
 
-from nutribench_runner import NB_RESPONSE_SCHEMA  # noqa: E402 -- must follow the sys.path insert above
+from nutribench_runner import (  # noqa: E402 -- must follow the sys.path insert above
+    NB_RESPONSE_SCHEMA,
+    _post_json,
+    _validate_http_url,
+)
 from nutribench_runner_cloud import (  # noqa: E402 -- must follow the sys.path insert above
     PROVIDERS,
     _maybe_init_llmobs,
@@ -67,15 +69,10 @@ def _ollama_call(*, base_url: str, model: str, meal: str) -> tuple[str, float]:
         "format": NB_RESPONSE_SCHEMA,
         "options": {"temperature": 0, "num_ctx": 2048, "num_predict": 200},
     }
-    req = urllib.request.Request(
-        f"{base_url.rstrip('/')}/api/generate",
-        data=json.dumps(body).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
+    url = f"{base_url.rstrip('/')}/api/generate"
+    _validate_http_url(url)
     t0 = time.time()
-    with urllib.request.urlopen(req, timeout=180) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
+    data = _post_json(url, body, timeout=180)
     return data.get("response") or "", time.time() - t0
 
 

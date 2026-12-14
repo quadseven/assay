@@ -8,7 +8,6 @@ number in the README at once.
 from __future__ import annotations
 
 import hashlib
-import io
 import json
 import sys
 from pathlib import Path
@@ -26,11 +25,11 @@ def test_base_runner_records_every_frozen_slice_response(monkeypatch, tmp_path, 
     response = '{"energy": 290, "protein": 12.33, "carb": 30, "fat": 5}'
     requests = []
 
-    def generate(request, *, timeout):
-        requests.append(json.loads(request.data))
-        return io.BytesIO(json.dumps({"response": response}).encode())
+    def generate(url, payload, *, headers=None, timeout):
+        requests.append(payload)
+        return {"response": response}
 
-    monkeypatch.setattr(runner.urllib.request, "urlopen", generate)
+    monkeypatch.setattr(runner, "_post_json", generate)
     args = [
         "nutribench_runner.py",
         "--model",

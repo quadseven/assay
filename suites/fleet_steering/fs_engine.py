@@ -7,9 +7,10 @@ transport is injectable so tests never open a socket.
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
-import urllib.request
+import urllib.parse
 from collections.abc import Callable
 from typing import Any
 
@@ -19,6 +20,17 @@ DEFAULT_TIMEOUT = 120
 # not fit a small context, and the case's own checks already name the files
 # that matter. The cap is a run parameter, not a hidden default.
 MAX_CONTEXT_CHARS = 24_000
+
+
+def _validate_http_url(url: str) -> urllib.parse.ParseResult:
+    """Ensure url uses http or https with a hostname before opening a connection."""
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in ("http", "https"):
+        raise ValueError(f"endpoint must be an http(s) URL, got scheme {parsed.scheme!r}: {url!r}")
+    if not parsed.hostname:
+        raise ValueError(f"endpoint must include a hostname: {url!r}")
+    _ = parsed.port
+    return parsed
 
 
 def build_messages(case: dict[str, Any], context: str, cap: int = MAX_CONTEXT_CHARS) -> list[dict[str, str]]:
@@ -34,10 +46,28 @@ def build_messages(case: dict[str, Any], context: str, cap: int = MAX_CONTEXT_CH
 
 
 def _post(url: str, payload: dict[str, Any], headers: dict[str, str], timeout: int) -> dict[str, Any]:
+    parsed = _validate_http_url(url)
+    target = parsed.path or "/"
+    if parsed.params:
+        target = f"{target};{parsed.params}"
+    if parsed.query:
+        target = f"{target}?{parsed.query}"
     body = json.dumps(payload).encode("utf-8")
-    request = urllib.request.Request(url, data=body, headers=headers, method="POST")
-    with urllib.request.urlopen(request, timeout=timeout) as response:
-        return json.loads(response.read().decode("utf-8"))
+    conn_cls = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
+    conn = conn_cls(parsed.hostname, parsed.port, timeout=timeout)
+    try:
+        conn.request("POST", target, body=body, headers=headers)
+        response = conn.getresponse()
+        raw_body = response.read()
+        if not (200 <= response.status < 300):
+            detail = raw_body.decode("utf-8", errors="replace").strip()
+            msg = f"HTTP {response.status} {response.reason}".strip()
+            if detail:
+                msg = f"{msg}: {detail[:200]}"
+            raise http.client.HTTPException(msg)
+    finally:
+        conn.close()
+    return json.loads(raw_body.decode("utf-8"))
 
 
 def complete(
