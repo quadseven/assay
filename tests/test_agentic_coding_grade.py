@@ -2058,6 +2058,112 @@ class TestGradingBox(unittest.TestCase):
                     runner.contain(box, ["true"], agent="true", proxy=None)
             self.assertIn("porous", str(porous_ctx.exception))
 
+    def test_attempt_cleans_up_proxy_and_orphans_when_run_agent_raises(self):
+        import runner
+
+        fix = "printf 'def f():\\n    return 2\\n' > mod.py\n"
+        hidden = "from mod import f\n\n\ndef test_fixed():\n    assert f() == 2\n"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            task = _task(Path(tmp) / "err", agent_script=fix, hidden_test=hidden)
+
+            # run_agent raises -> end_attempt and reap_orphans both run while box exists.
+            proxy = runner.ModelProxy("127.0.0.1", 1, model="m")
+            events: list[tuple[str, bool]] = []
+
+            def spy_end_attempt():
+                events.append(("end_attempt", True))
+                return 0
+
+            def spy_reap_orphans(box: Path) -> int:
+                events.append(("reap_orphans", box.exists()))
+                return 0
+
+            with (
+                mock.patch.object(proxy, "begin_attempt"),
+                mock.patch.object(proxy, "end_attempt", side_effect=spy_end_attempt),
+                mock.patch.object(runner, "run_agent", side_effect=RuntimeError("agent boom")),
+                mock.patch.object(runner, "reap_orphans", side_effect=spy_reap_orphans),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "agent boom"):
+                    runner.attempt(task, agent="true", label="m", timeout=30, env={}, proxy=proxy)
+            self.assertEqual(events, [("end_attempt", True), ("reap_orphans", True)])
+
+            # end_attempt also raises -> reap_orphans still runs while box exists.
+            events.clear()
+
+            def failing_end_attempt():
+                events.append(("end_attempt", True))
+                raise RuntimeError("end boom")
+
+            with (
+                mock.patch.object(proxy, "begin_attempt"),
+                mock.patch.object(proxy, "end_attempt", side_effect=failing_end_attempt),
+                mock.patch.object(runner, "run_agent", side_effect=RuntimeError("agent boom")),
+                mock.patch.object(runner, "reap_orphans", side_effect=spy_reap_orphans),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "end boom"):
+                    runner.attempt(task, agent="true", label="m", timeout=30, env={}, proxy=proxy)
+            self.assertEqual(events, [("end_attempt", True), ("reap_orphans", True)])
+
+    @unittest.skipUnless(SOCKET_CAPABILITY.usable, SOCKET_CAPABILITY.reason)
+    def test_contain_cleans_up_secret_decoy_and_probe_files_on_bind_error_and_timeout(self):
+        import runner
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            box = root / "box"
+            fake_home = root / "home"
+            fake_tmp = root / "tmp"
+            for d in (box, fake_home, fake_tmp):
+                d.mkdir()
+
+            # Bind error after secret.write_text() must unlink secret.
+            with (
+                mock.patch.object(runner, "HOME", fake_home),
+                mock.patch.object(runner.tempfile, "gettempdir", return_value=str(fake_tmp)),
+                mock.patch.object(runner, "containment", return_value=[]),
+                mock.patch.object(runner.socket, "create_server", side_effect=OSError("bind failed")),
+            ):
+                with self.assertRaisesRegex(OSError, "bind failed"):
+                    runner.contain(box, ["true"], agent="true", proxy=None)
+            self.assertEqual(list(fake_home.glob(".assay-containment-secret-*")), [])
+
+            # Timeout after probe wrote inside and outside files must close decoy and unlink all probe files.
+            created_decoys: list[socket.socket] = []
+            real_create_server = runner.socket.create_server
+
+            def spy_create_server(*args, **kwargs):
+                sock = real_create_server(*args, **kwargs)
+                created_decoys.append(sock)
+                return sock
+
+            def timeout_probe(cmd, **kwargs):
+                probe_idx = cmd.index("probe")
+                inside_path = Path(cmd[probe_idx + 1])
+                outside_tmp = Path(cmd[probe_idx + 2])
+                outside_home = Path(cmd[probe_idx + 3])
+                inside_path.write_text("in")
+                outside_tmp.write_text("out-tmp")
+                outside_home.write_text("out-home")
+                raise subprocess.TimeoutExpired(cmd=cmd, timeout=60)
+
+            with (
+                mock.patch.object(runner, "HOME", fake_home),
+                mock.patch.object(runner.tempfile, "gettempdir", return_value=str(fake_tmp)),
+                mock.patch.object(runner, "containment", return_value=[]),
+                mock.patch.object(runner.socket, "create_server", side_effect=spy_create_server),
+                mock.patch.object(runner.subprocess, "run", side_effect=timeout_probe),
+            ):
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    runner.contain(box, ["true"], agent="true", proxy=None)
+
+            self.assertEqual(len(created_decoys), 1)
+            self.assertEqual(created_decoys[0].fileno(), -1, "decoy socket was not closed on timeout")
+            self.assertEqual(list(fake_home.glob(".assay-containment-*")), [])
+            self.assertEqual(list(fake_tmp.glob(".assay-containment-*")), [])
+            self.assertEqual(list(box.glob(".containment-probe-*")), [])
+
     def test_measure_baselines_forwards_explicit_timeout_to_run_pytest(self):
         import runner
 
@@ -2873,6 +2979,230 @@ class TestModelProxy(unittest.TestCase):
         self.assertEqual(len(evidence["upstream_errors"]), 1)
         self.assertTrue(outcome.contained, outcome.detail)
         self.assertTrue(outcome.qualifies, outcome.detail)
+
+    def test_listen_tcp_closes_bound_socket_and_preserves_state_on_proxy_busy(self):
+        import threading
+
+        import runner
+
+        proxy = runner.ModelProxy("127.0.0.1", self.model.port, model="m")
+        blocker = threading.Event()
+        live_handler = threading.Thread(target=blocker.wait, args=(5,), daemon=True)
+        live_handler.start()
+        self.addCleanup(lambda: (blocker.set(), live_handler.join(2)))
+        with proxy._lock:
+            proxy._handlers.add(live_handler)
+
+        bound_sockets: list[socket.socket] = []
+        real_create_server = runner.socket.create_server
+
+        def spy_create_server(*args, **kwargs):
+            sock = real_create_server(*args, **kwargs)
+            bound_sockets.append(sock)
+            return sock
+
+        port_before = proxy.port
+        with mock.patch.object(runner.socket, "create_server", side_effect=spy_create_server):
+            with self.assertRaises(runner.ProxyBusy):
+                proxy.listen_tcp()
+
+        self.assertEqual(len(bound_sockets), 1)
+        self.assertEqual(bound_sockets[0].fileno(), -1, "bound TCP socket leaked on ProxyBusy")
+        self.assertIsNone(proxy.server)
+        self.assertEqual(proxy.port, port_before)
+        self.assertEqual(proxy._ports_used, set())
+
+    def test_relay_closes_sockets_on_connect_error_and_eof_without_ebadf_race(self):
+        """RELAY must close both c and u when u.connect() fails, and on normal
+        EOF must close both sockets only after both pump threads have called
+        shutdown() so neither thread hits EBADF on a reused descriptor."""
+        import runner
+
+        harness = r"""
+import json, socket, sys, threading, time
+
+relay_src = sys.argv[1]
+mode = sys.argv[2]
+unix_path = sys.argv[3]
+
+events = []
+events_lock = threading.Lock()
+tracked = []
+real_socket_cls = socket.socket
+real_create_server = socket.create_server
+
+
+class TrackedSocket:
+    def __init__(self, sock, label):
+        self._sock = sock
+        self._label = label
+        tracked.append((label, sock))
+
+    def shutdown(self, how):
+        with events_lock:
+            events.append(("shutdown", self._label))
+        return self._sock.shutdown(how)
+
+    def close(self):
+        with events_lock:
+            events.append(("close", self._label))
+        if mode == "connect_and_close_error" and self._label == "u":
+            self._sock.close()
+            raise OSError("simulated u.close failure")
+        return self._sock.close()
+
+    def __getattr__(self, name):
+        return getattr(self._sock, name)
+
+
+class TrackedServer:
+    def __init__(self, srv):
+        self._srv = srv
+
+    def accept(self):
+        c, addr = self._srv.accept()
+        return TrackedSocket(c, "c"), addr
+
+    def __getattr__(self, name):
+        return getattr(self._srv, name)
+
+
+def patched_create_server(addr, *args, **kwargs):
+    return TrackedServer(real_create_server(addr, *args, **kwargs))
+
+
+def patched_socket(*args, **kwargs):
+    sock = real_socket_cls(*args, **kwargs)
+    if args == (socket.AF_UNIX,) and not kwargs:
+        return TrackedSocket(sock, "u")
+    return sock
+
+
+with real_create_server(("127.0.0.1", 0)) as free:
+    relay_port = free.getsockname()[1]
+
+upstream_srv = None
+if mode == "eof":
+    upstream_srv = real_socket_cls(socket.AF_UNIX)
+    upstream_srv.bind(unix_path)
+    upstream_srv.listen(1)
+
+    def serve_once():
+        conn, _ = upstream_srv.accept()
+        try:
+            data = conn.recv(64)
+            conn.sendall(b"echo:" + data)
+        finally:
+            conn.close()
+
+    threading.Thread(target=serve_once, daemon=True).start()
+
+ns = {}
+orig_sys_argv = sys.argv
+sys.argv = ["relay", unix_path, str(relay_port)]
+orig_socket = socket.socket
+orig_create_server = socket.create_server
+socket.socket = patched_socket
+socket.create_server = patched_create_server
+t = threading.Thread(target=exec, args=(relay_src, ns), daemon=True)
+t.start()
+
+# Wait for relay to listen and connect as a client using the real socket class.
+for _ in range(50):
+    try:
+        client = real_socket_cls(socket.AF_INET, socket.SOCK_STREAM)
+        client.settimeout(2)
+        client.connect(("127.0.0.1", relay_port))
+        break
+    except OSError:
+        client.close()
+        time.sleep(0.05)
+else:
+    raise RuntimeError("relay did not listen")
+
+received = b""
+try:
+    if mode == "eof":
+        client.sendall(b"ping")
+        while chunk := client.recv(64):
+            received += chunk
+    else:
+        while chunk := client.recv(64):
+            received += chunk
+finally:
+    client.close()
+
+deadline = time.monotonic() + 3.0
+while time.monotonic() < deadline:
+    if len(tracked) >= 2 and all(s.fileno() == -1 for _, s in tracked):
+        break
+    time.sleep(0.02)
+
+if upstream_srv is not None:
+    upstream_srv.close()
+
+socket.socket = orig_socket
+socket.create_server = orig_create_server
+sys.argv = orig_sys_argv
+print(json.dumps({
+    "received": received.decode("ascii", "replace"),
+    "filenos": [[label, s.fileno()] for label, s in tracked],
+    "events": events,
+}))
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            # Case 1: connect error on nonexistent Unix socket logs traceback and closes both c and u.
+            missing = str(Path(tmp) / "missing.sock")
+            proc = subprocess.run(
+                [sys.executable, "-c", harness, runner.RELAY, "connect_error", missing],
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=True,
+            )
+            res = json.loads(proc.stdout)
+            self.assertEqual(res["received"], "")
+            self.assertEqual(sorted(res["filenos"]), [["c", -1], ["u", -1]])
+            self.assertIn("Traceback (most recent call last):", proc.stderr)
+            self.assertIn("FileNotFoundError", proc.stderr)
+
+            # Case 2: u.close() raising OSError in connect-error path logs both tracebacks and still closes c.
+            proc = subprocess.run(
+                [sys.executable, "-c", harness, runner.RELAY, "connect_and_close_error", missing],
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=True,
+            )
+            res = json.loads(proc.stdout)
+            self.assertEqual(res["received"], "")
+            self.assertEqual(sorted(res["filenos"]), [["c", -1], ["u", -1]])
+            self.assertEqual(res["events"], [["close", "u"], ["close", "c"]])
+            self.assertGreaterEqual(proc.stderr.count("Traceback (most recent call last):"), 2)
+            self.assertIn("FileNotFoundError", proc.stderr)
+            self.assertIn("OSError: simulated u.close failure", proc.stderr)
+
+            # Case 3: normal EOF closes both c and u only after both threads finish shutdown().
+            live = str(Path(tmp) / "live.sock")
+            proc = subprocess.run(
+                [sys.executable, "-c", harness, runner.RELAY, "eof", live],
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=True,
+            )
+            res = json.loads(proc.stdout)
+            self.assertEqual(res["received"], "echo:ping")
+            self.assertEqual(sorted(res["filenos"]), [["c", -1], ["u", -1]])
+            shutdown_indices = [i for i, (ev, _) in enumerate(res["events"]) if ev == "shutdown"]
+            close_indices = [i for i, (ev, _) in enumerate(res["events"]) if ev == "close"]
+            self.assertEqual(len(shutdown_indices), 4, res["events"])
+            self.assertEqual(len(close_indices), 2, res["events"])
+            self.assertLess(
+                max(shutdown_indices),
+                min(close_indices),
+                f"socket closed before both pump threads shut down: {res['events']}",
+            )
 
 
 class TestCorpusInvariant(unittest.TestCase):
