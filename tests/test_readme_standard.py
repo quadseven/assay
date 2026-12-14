@@ -305,6 +305,16 @@ class ReadmeStandardTest(unittest.TestCase):
             self.assertNotIn("Every agentic-coding row above is `void`", self.text)
         self.assertIn("--endpoint", self.text.split("### Adding a model to the scoreboard", 1)[1])
 
+    def test_cloud_required_arguments_are_documented(self):
+        source = ast.parse((ROOT / "suites/nutrition/nutribench_runner_cloud.py").read_text(encoding="utf-8"))
+        for call in ast.walk(source):
+            if isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute):
+                if call.func.attr == "add_argument" and any(
+                    key.arg == "required" and isinstance(key.value, ast.Constant) and key.value.value is True
+                    for key in call.keywords
+                ):
+                    self.assertIn(call.args[0].value, self.sections["Configuration"])
+
     def test_discovered_config_settings_are_documented(self):
         missing = _find_missing_config_settings(self.sections.get("Configuration", ""), ROOT)
         if missing:
