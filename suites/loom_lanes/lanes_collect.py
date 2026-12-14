@@ -68,6 +68,13 @@ def gh_json(*args: str):
         raise SystemExit(str(exc)) from exc
 
 
+def _repo_is_private(repo: str, call) -> bool:
+    visibility = call(gh_json, "repo", "view", repo, "--json", "isPrivate")
+    if not isinstance(visibility, dict) or not isinstance(visibility.get("isPrivate"), bool):
+        raise ValueError("gh repo view did not return repository visibility")
+    return visibility["isPrivate"]
+
+
 def _fetch_missing_tickets(
     repo: str,
     prs: list[dict],
@@ -76,21 +83,35 @@ def _fetch_missing_tickets(
     call,
     gh_workers: int,
 ) -> list[dict]:
-    have = {t["number"] for t in tickets}
-    missing_issues: list[int] = []
+    have = {(t.get("repo") or repo, int(t["number"])) for t in tickets}
+    missing_issues: list[tuple[str, int]] = []
     for pr in prs:
         footer = lanes_score.parse_footer(pr.get("body"))
         issue = footer["issue"] if footer else None
-        if issue and issue[0] == repo and issue[1] not in have:
-            missing_issues.append(issue[1])
-            have.add(issue[1])
+        if issue is not None:
+            issue_key = (issue[0], int(issue[1]))
+            if issue_key not in have:
+                missing_issues.append(issue_key)
+                have.add(issue_key)
     if not missing_issues:
         return []
-    return gh_client.map_bounded(
-        missing_issues,
-        lambda num: call(gh_json, "issue", "view", str(num), "-R", repo, "--json", fields),
-        max_workers=gh_workers,
+    cross_repos = sorted({issue_repo for issue_repo, _ in missing_issues if issue_repo != repo})
+    cross_visibility = dict(
+        gh_client.map_bounded(
+            cross_repos,
+            lambda other: (other, _repo_is_private(other, call)),
+            max_workers=gh_workers,
+        )
     )
+
+    def _fetch_one(issue_key: tuple[str, int]) -> dict:
+        issue_repo, num = issue_key
+        ticket = call(gh_json, "issue", "view", str(num), "-R", issue_repo, "--json", fields)
+        if issue_repo != repo:
+            return {**ticket, "repo": issue_repo, "private": cross_visibility[issue_repo]}
+        return ticket
+
+    return gh_client.map_bounded(missing_issues, _fetch_one, max_workers=gh_workers)
 
 
 def _fetch_pr_reviews(
@@ -135,10 +156,7 @@ def collect_repo(
         with sem:
             return fn(*args)
 
-    visibility = _guarded(gh_json, "repo", "view", repo, "--json", "isPrivate")
-    if not isinstance(visibility, dict) or not isinstance(visibility.get("isPrivate"), bool):
-        raise ValueError("gh repo view did not return repository visibility")
-    private = visibility["isPrivate"]
+    private = _repo_is_private(repo, _guarded)
     search = f"updated:>={since[:10]}"
     fields = "number,title,body,comments,createdAt,url"
     pr_args = (
@@ -176,6 +194,17 @@ def collect_repo(
         lambda call_args: _guarded(gh_json, *call_args),
         max_workers=min(2, gh_workers),
     )
+    limit = int(LIMIT)
+    if len(prs_raw) >= limit:
+        raise RuntimeError(
+            f"gh pr list for {repo} returned {len(prs_raw)} items (LIMIT={limit}); "
+            "results may be truncated — shorten --days or paginate"
+        )
+    if len(tickets) >= limit:
+        raise RuntimeError(
+            f"gh issue list for {repo} returned {len(tickets)} items (LIMIT={limit}); "
+            "results may be truncated — shorten --days or paginate"
+        )
     prs = [p for p in prs_raw if (p.get("headRefName") or "").startswith("loom/")]
     tickets.extend(_fetch_missing_tickets(repo, prs, tickets, fields, _guarded, gh_workers))
     reviews = _fetch_pr_reviews(repo, prs, bot, _guarded, gh_workers)
@@ -193,6 +222,12 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="count only ticket comments by this login; repeatable. Without it any author counts.",
     )
+    ap.add_argument(
+        "--all-authors",
+        action="store_true",
+        default=False,
+        help="explicitly disable author filtering (overrides saved trusted_authors during --rescore)",
+    )
     ap.add_argument("--rescore", type=Path, help="score a saved collection instead of reading GitHub")
     ap.add_argument("--out", type=Path, default=RESULTS / "scoreboard.json")
     ap.add_argument(
@@ -204,15 +239,36 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
     if args.gh_workers < 1:
         ap.error("--gh-workers must be >= 1")
-    trusted = set(args.trusted_author) if args.trusted_author else None
+    if args.trusted_author and args.all_authors:
+        ap.error("cannot combine --trusted-author with --all-authors")
 
     if args.rescore:
         saved = json.loads(args.rescore.read_text())
         repos, window, measured = saved["repos"], tuple(saved["window"]), saved["measured"]
         bot = saved.get("bot", args.bot)
+        if args.trusted_author:
+            trusted = set(args.trusted_author)
+        elif args.all_authors:
+            trusted = None
+        elif "trusted_authors" in saved:
+            raw_trusted = saved["trusted_authors"]
+            if raw_trusted is None:
+                trusted = None
+            elif isinstance(raw_trusted, list) and all(isinstance(a, str) for a in raw_trusted):
+                trusted = set(raw_trusted)
+            else:
+                raise ValueError("saved collection has invalid trusted_authors")
+        else:
+            trusted = None
+            print(
+                "warning: saved collection has no trusted_authors field; scoring without author filtering "
+                "(pass --trusted-author or --all-authors)",
+                file=sys.stderr,
+            )
     else:
         if not args.repo:
             ap.error("give at least one --repo, or --rescore")
+        trusted = set(args.trusted_author) if args.trusted_author else None
         now = datetime.now(UTC).replace(microsecond=0)
         window = (
             (now - timedelta(days=args.days)).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -228,7 +284,16 @@ def main(argv: list[str] | None = None) -> int:
         RESULTS.mkdir(exist_ok=True)
         raw = RESULTS / f"collected-{measured}.json"
         raw.write_text(
-            json.dumps({"measured": measured, "window": window, "bot": bot, "repos": repos}, indent=1)
+            json.dumps(
+                {
+                    "measured": measured,
+                    "window": window,
+                    "bot": bot,
+                    "trusted_authors": sorted(trusted) if trusted is not None else None,
+                    "repos": repos,
+                },
+                indent=1,
+            )
         )
         print(f"raw collection (gitignored): {raw.relative_to(HERE)}", file=sys.stderr)
 
