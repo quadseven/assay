@@ -3,6 +3,7 @@ handling, over fakes. No network, no model, no grug checkout."""
 
 from __future__ import annotations
 
+import hashlib
 import json
 import types
 
@@ -265,8 +266,8 @@ def test_runner_allow_partial_still_exits_1_when_other_case_errors(tmp_path, mon
 
 def test_replay_detects_diff_and_pr_text_digest_drift():
     diff, text = _fetchers()
-    pinned_diff = corpus.diff_digest(DIFF)
-    pinned_text = corpus.pr_text_digest("T7", "B")
+    pinned_diff = hashlib.sha256(DIFF.encode("utf-8")).hexdigest()
+    pinned_text = hashlib.sha256(b'{"body":"B","title":"T7"}').hexdigest()
 
     ok_case = {
         **_case("ok"),
