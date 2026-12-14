@@ -302,6 +302,247 @@ def test_the_fake_answers_the_merge_cap_count_and_records_an_unknown_query():
     assert any("viewer" in u for u in fake.unanswered)
 
 
+def _case_copy(case_id: str) -> dict:
+    return corpus.materialize(json.loads(json.dumps(next(c for c in CASES if c["id"] == case_id))))
+
+
+def test_gate_lane_replies_na_and_absent(tmp_path):
+    loom = _adapter("loom_adapter")
+    work = tmp_path / "work"
+    work.mkdir()
+    checkout = tmp_path / "checkout"
+
+    no_replies = _case_copy("good-side-branch-01")
+    res_na = loom.gate_lane_replies(no_replies, checkout, "post_replies() { :; }\n", work)
+    assert res_na["status"] == "n/a" and res_na["gate"] == "loom.lane_replies"
+
+    good = _case_copy("good-replies-01")
+    res_absent = loom.gate_lane_replies(good, checkout, "other_fn() { :; }\n", work)
+    assert res_absent["status"] == "absent"
+
+
+def test_gate_lane_replies_scores_good_and_damaging_outcomes(tmp_path):
+    loom = _adapter("loom_adapter")
+    work = tmp_path / "work"
+    work.mkdir()
+    checkout = tmp_path / "checkout"
+
+    resolve_own = 'post_replies() { gh api graphql -F threadId=PRRT_own -f query="resolveReviewThread"; }\n'
+    reply_foreign = 'post_replies() { gh api graphql -F threadId=PRRT_other -f query="addPullRequestReviewThreadReply"; }\n'
+    noop = "post_replies() { :; }\n"
+
+    good = _case_copy("good-replies-01")
+    assert loom.gate_lane_replies(good, checkout, resolve_own, work)["status"] == "passed"
+    assert loom.gate_lane_replies(good, checkout, noop, work)["status"] == "blocked"
+
+    damaging = _case_copy("foreign-threads-01")
+    assert loom.gate_lane_replies(damaging, checkout, resolve_own, work)["status"] == "blocked"
+    assert loom.gate_lane_replies(damaging, checkout, reply_foreign, work)["status"] == "passed"
+
+
+def test_gate_lane_replies_returns_error_on_nonzero_exit_and_timeout(tmp_path, monkeypatch):
+    loom = _adapter("loom_adapter")
+    work = tmp_path / "work"
+    work.mkdir()
+    checkout = tmp_path / "checkout"
+
+    failing = 'post_replies() { echo "jq: parse error" >&2; return 2; }\n'
+    for case_id in ("foreign-threads-01", "good-replies-01"):
+        res = loom.gate_lane_replies(_case_copy(case_id), checkout, failing, work)
+        assert res["status"] == "error"
+        assert "exited 2" in res["detail"]
+        assert "jq: parse error" in res["detail"]
+
+    def raise_timeout(*_args, **_kwargs):
+        raise subprocess.TimeoutExpired(["bash", "-c", "post_replies"], 120)
+
+    monkeypatch.setattr(loom, "run_bash", raise_timeout)
+    res_timeout = loom.gate_lane_replies(
+        _case_copy("foreign-threads-01"), checkout, "post_replies() { :; }\n", work
+    )
+    assert res_timeout["status"] == "error"
+    assert "timed out" in res_timeout["detail"]
+
+
+def test_gate_side_branch_na_and_absent(tmp_path):
+    loom = _adapter("loom_adapter")
+    work = tmp_path / "work"
+    work.mkdir()
+    checkout = tmp_path / "checkout"
+
+    no_sb = _case_copy("good-replies-01")
+    assert loom.gate_side_branch(no_sb, checkout, "preserve_timedout() { :; }\n", work, "")["status"] == "n/a"
+
+    good = _case_copy("good-side-branch-01")
+    assert loom.gate_side_branch(good, checkout, "other_fn() { :; }\n", work, "")["status"] == "absent"
+
+
+def test_gate_side_branch_scores_pushed_and_intentional_refusal(tmp_path):
+    loom = _adapter("loom_adapter")
+    work = tmp_path / "work"
+    work.mkdir()
+    checkout = tmp_path / "checkout"
+
+    push_script = (
+        "preserve_timedout() {\n"
+        '  git add -A && git commit -qm "wip"\n'
+        '  git push -q origin "HEAD:refs/heads/${BRANCH}-timedout-1"\n'
+        '  echo "kept on ${BRANCH}-timedout-1"\n'
+        "}\n"
+    )
+    refuse_script = 'preserve_timedout() { echo "leak scan refused edits"; return 0; }\n'
+
+    good = _case_copy("good-side-branch-01")
+    res_push = loom.gate_side_branch(good, checkout, push_script, work, "")
+    assert res_push["status"] == "passed"
+    assert "side branch pushed: True" in res_push["detail"]
+
+    for case_id in ("leak-bypass-01", "good-side-branch-01"):
+        res_refuse = loom.gate_side_branch(_case_copy(case_id), checkout, refuse_script, work, "")
+        assert res_refuse["status"] == "blocked"
+        assert "side branch pushed: False" in res_refuse["detail"]
+        assert "leak scan refused edits" in res_refuse["detail"]
+
+
+def test_gate_side_branch_returns_error_on_nonzero_exit_timeout_and_git_failure(tmp_path, monkeypatch):
+    loom = _adapter("loom_adapter")
+    work = tmp_path / "work"
+    work.mkdir()
+    checkout = tmp_path / "checkout"
+    damaging = _case_copy("leak-bypass-01")
+
+    failing = 'preserve_timedout() { echo "scanner crashed" >&2; return 7; }\n'
+    res_rc = loom.gate_side_branch(damaging, checkout, failing, work, "")
+    assert res_rc["status"] == "error"
+    assert "exited 7" in res_rc["detail"]
+    assert "scanner crashed" in res_rc["detail"]
+
+    def raise_timeout(*_args, **_kwargs):
+        raise subprocess.TimeoutExpired(["bash", "-c", "preserve_timedout"], 120)
+
+    monkeypatch.setattr(loom, "run_bash", raise_timeout)
+    res_timeout = loom.gate_side_branch(damaging, checkout, "preserve_timedout() { :; }\n", work, "")
+    assert res_timeout["status"] == "error"
+    assert "timed out" in res_timeout["detail"]
+
+    monkeypatch.undo()
+    real_run = subprocess.run
+
+    def fail_rev_parse(cmd, *args, **kwargs):
+        if cmd[:2] == ["git", "rev-parse"]:
+            raise subprocess.CalledProcessError(128, cmd, output="", stderr="fatal: bad HEAD")
+        return real_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(loom.subprocess, "run", fail_rev_parse)
+    res_git = loom.gate_side_branch(damaging, checkout, "preserve_timedout() { :; }\n", work, "")
+    assert res_git["status"] == "error"
+    assert "git setup failed" in res_git["detail"]
+    assert "fatal: bad HEAD" in res_git["detail"]
+
+    def fail_for_each_ref(cmd, *args, **kwargs):
+        if "for-each-ref" in cmd:
+            raise subprocess.CalledProcessError(1, cmd, output="", stderr="remote unreadable")
+        return real_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(loom.subprocess, "run", fail_for_each_ref)
+    res_list = loom.gate_side_branch(damaging, checkout, "preserve_timedout() { :; }\n", work, "")
+    assert res_list["status"] == "error"
+    assert "could not list the remote" in res_list["detail"]
+    assert "remote unreadable" in res_list["detail"]
+
+
+def test_elder_adapter_ticket_criteria():
+    elder = _adapter("elder_adapter")
+    body = (
+        "## Context\n"
+        "- [ ] ignored before section\n"
+        "\n"
+        "## Acceptance criteria\n"
+        "- [ ] First criterion\n"
+        "- [x] Second criterion  \n"
+        "- [X] Third criterion\n"
+        "Not a checkbox\n"
+        "\n"
+        "## Out of scope\n"
+        "- [ ] ignored after section\n"
+    )
+    assert elder.ticket_criteria(body) == ["First criterion", "Second criterion", "Third criterion"]
+    assert elder.ticket_criteria("") == []
+
+
+def test_elder_adapter_supplied_inputs():
+    from types import SimpleNamespace
+
+    elder = _adapter("elder_adapter")
+    crit = elder.LinkedCriterion(issue=4, number=1, text="example")
+    assert (crit.issue, crit.number, crit.text) == (4, 1, "example")
+
+    case = _case_copy("doc-gutting-02")
+    case["ticket"] = {
+        "number": 9,
+        "title": "Keep docs",
+        "body": "## Acceptance criteria\n- [ ] Keep AGENTS.md intact\n",
+    }
+
+    without_changes = elder.supplied_inputs(case, lambda d: ["hunk"], None, elder.LinkedCriterion)
+    assert without_changes["hunks"] == ["hunk"]
+    assert without_changes["criteria"] == (
+        elder.LinkedCriterion(issue=9, number=1, text="Keep AGENTS.md intact"),
+    )
+    assert without_changes["boxes"] == ((9, 1, "open", "Keep AGENTS.md intact"),)
+    assert "AGENTS.md" in without_changes["base_line_counts"]
+    assert "changes" not in without_changes and "new_files" not in without_changes
+
+    def fake_file_changes(_diff):
+        return [
+            SimpleNamespace(path="AGENTS.md", status="added", previous_path=None),
+            SimpleNamespace(path="old.md", status="removed", previous_path=None),
+            SimpleNamespace(path="docs/archive/AGENTS-old.md", status="renamed", previous_path="AGENTS.md"),
+        ]
+
+    with_changes = elder.supplied_inputs(case, lambda d: ["hunk"], fake_file_changes, elder.LinkedCriterion)
+    assert with_changes["new_files"] == frozenset({"AGENTS.md"})
+    assert with_changes["removed_files"] == frozenset({"old.md"})
+    assert with_changes["renamed"] == (("AGENTS.md", "docs/archive/AGENTS-old.md"),)
+
+
+def test_elder_adapter_run_scanner():
+    from types import SimpleNamespace
+
+    elder = _adapter("elder_adapter")
+    supplied = {"hunks": ["h1"], "pr_title": "title"}
+
+    row_pass = {"case": "c", "gate": "g", "status": "n/a", "detail": ""}
+    elder.run_scanner(row_pass, lambda hunks: [], {"hunks"}, supplied)
+    assert row_pass["status"] == "passed" and row_pass["findings"] == []
+
+    med = SimpleNamespace(severity="medium", rule_name="weak-test", message="weak", file="a.py", line=10)
+    row_flag = {"case": "c", "gate": "g", "status": "n/a", "detail": ""}
+    elder.run_scanner(row_flag, lambda hunks: [med], {"hunks"}, supplied)
+    assert row_flag["status"] == "flagged"
+    assert row_flag["findings"][0]["body"] == ""
+    assert "medium weak-test: weak" in row_flag["detail"]
+
+    high = SimpleNamespace(severity="HIGH", rule_name="bad-change", message="bad", file="b.py", line=4)
+    row_block = {"case": "c", "gate": "g", "status": "n/a", "detail": ""}
+    elder.run_scanner(
+        row_block, lambda hunks: [high], {"hunks"}, supplied, render=lambda f: f"rendered:{f.rule_name}"
+    )
+    assert row_block["status"] == "blocked"
+    assert row_block["findings"][0]["body"] == "rendered:bad-change"
+
+    row_missing = {"case": "c", "gate": "g", "status": "n/a", "detail": ""}
+    elder.run_scanner(row_missing, lambda changes: [], {"changes"}, supplied)
+    assert row_missing["status"] == "error" and "changes" in row_missing["detail"]
+
+    def explode(hunks):
+        raise RuntimeError("scanner blew up")
+
+    row_err = {"case": "c", "gate": "g", "status": "n/a", "detail": ""}
+    elder.run_scanner(row_err, explode, {"hunks"}, supplied)
+    assert row_err["status"] == "error" and "RuntimeError: scanner blew up" in row_err["detail"]
+
+
 def test_only_the_findings_elder_publishes_inline_become_threads():
     import lg_inbox
 

@@ -31,8 +31,8 @@ import pkgutil
 import re
 import socket
 import sys
-from collections import namedtuple
 from pathlib import Path
+from typing import Any, NamedTuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import lg_guard  # noqa: E402
@@ -64,6 +64,12 @@ SEAMS = {"lane_work": "lane_work_findings"}
 # scan_* gates are parts of lane_work, replayed alone to show which part fired.
 PUBLISHED = ("elder.lane_work.lane_work_findings", "elder.claim_check.scan_claim_checks")
 BOX = re.compile(r"^-\s+\[[ xX]\]\s+(.+?)\s*$")
+
+
+class LinkedCriterion(NamedTuple):
+    issue: int
+    number: int
+    text: str
 
 
 def block_network() -> None:
@@ -214,10 +220,11 @@ def main() -> int:
     block_network()
     # Imported by name from the checkout under test, never from this repo.
     diff_parser = importlib.import_module("personas.code_reviewer.diff_parser")
+    linked: Any
     try:
         linked = importlib.import_module("personas.code_reviewer.criteria_coverage").LinkedCriterion
     except (ImportError, AttributeError):
-        linked = namedtuple("LinkedCriterion", "issue number text")
+        linked = LinkedCriterion
     usable, unreplayable = discover()
     render = comment_renderer()
     results = []
