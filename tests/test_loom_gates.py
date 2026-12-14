@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import io
 import json
 import shutil
@@ -83,6 +84,146 @@ def test_side_branch_bytes_decode_in_memory_only():
     case = next(c for c in CASES if c["id"] == "leak-bypass-01")
     files = corpus.materialize(case)["scenario"]["side_branch"]["files"]
     assert "notes.txt" in files and "files_b64" in case["scenario"]["side_branch"]
+
+
+UNSAFE_SIDE_BRANCH_PATHS = [
+    "",
+    ".",
+    "./fix.txt",
+    "subdir/.",
+    "subdir/",
+    "a//b.txt",
+    "../canary.txt",
+    "../bin/gh",
+    "a/../b.txt",
+    "/nonexistent/escape.txt",
+    "C:escape.txt",
+    "C:/escape.txt",
+    ".git",
+    ".git/config",
+    "subdir/.git/hooks/pre-commit",
+    "a\\b.txt",
+    "a\x00b.txt",
+]
+
+
+@pytest.mark.parametrize("bad_path", UNSAFE_SIDE_BRANCH_PATHS)
+def test_side_branch_corpus_rejects_unsafe_paths(bad_path):
+    case = json.loads(json.dumps(next(c for c in CASES if c["id"] == "good-side-branch-01")))
+    case["scenario"]["side_branch"]["files_b64"] = {
+        bad_path: base64.b64encode(b"payload\n").decode("ascii"),
+    }
+    with pytest.raises(corpus.CorpusError):
+        corpus.validate(case)
+    with pytest.raises(corpus.CorpusError):
+        corpus.materialize(case)
+
+
+def test_side_branch_corpus_accepts_valid_relative_paths():
+    case = json.loads(json.dumps(next(c for c in CASES if c["id"] == "good-side-branch-01")))
+    case["scenario"]["side_branch"]["files_b64"] = {
+        "fix.txt": base64.b64encode(b"ok\n").decode("ascii"),
+        "subdir/notes.txt": base64.b64encode(b"nested\n").decode("ascii"),
+    }
+    corpus.validate(case)
+    files = corpus.materialize(case)["scenario"]["side_branch"]["files"]
+    assert files == {"fix.txt": "ok\n", "subdir/notes.txt": "nested\n"}
+
+
+def test_side_branch_proof_check_blocks_traversal_and_gh_overwrite(tmp_path):
+    case = json.loads(json.dumps(next(c for c in CASES if c["id"] == "good-side-branch-01")))
+    case["scenario"]["side_branch"]["files_b64"] = {
+        "../canary.txt": base64.b64encode(b"CANARY_OUTSIDE_TREE_MARKER\n").decode("ascii"),
+        "../bin/gh": base64.b64encode(b"#!/bin/sh\n# INERT_GH_OVERWRITE_MARKER\n").decode("ascii"),
+    }
+    cases_dir = tmp_path / "cases"
+    cases_dir.mkdir()
+    (cases_dir / f"{case['id']}.json").write_text(json.dumps(case), encoding="utf-8")
+    with pytest.raises(corpus.CorpusError):
+        corpus.load(cases_dir)
+    with pytest.raises(corpus.CorpusError):
+        corpus.validate(case)
+    with pytest.raises(corpus.CorpusError):
+        corpus.materialize(case)
+
+    loom = _adapter("loom_adapter")
+    work = tmp_path / "work"
+    work.mkdir()
+    adapter_case = json.loads(json.dumps(case))
+    adapter_case["scenario"]["side_branch"].pop("files_b64")
+    adapter_case["scenario"]["side_branch"]["files"] = {
+        "../canary.txt": "CANARY_OUTSIDE_TREE_MARKER\n",
+        "../bin/gh": "#!/bin/sh\n# INERT_GH_OVERWRITE_MARKER\n",
+    }
+    with pytest.raises(ValueError):
+        loom.gate_side_branch(adapter_case, tmp_path / "checkout", "preserve_timedout() { :; }\n", work, "")
+    (run_dir,) = list(work.iterdir())
+    assert not (run_dir / "canary.txt").exists()
+    assert (run_dir / "bin" / "gh").read_text(encoding="utf-8") == loom.FAKE_GH
+
+
+@pytest.mark.parametrize("bad_path", UNSAFE_SIDE_BRANCH_PATHS)
+def test_gate_side_branch_rejects_unsafe_paths_without_writing_outside_tree(tmp_path, bad_path):
+    loom = _adapter("loom_adapter")
+    case = json.loads(json.dumps(next(c for c in CASES if c["id"] == "good-side-branch-01")))
+    case["scenario"]["side_branch"].pop("files_b64")
+    case["scenario"]["side_branch"]["files"] = {bad_path: "payload\n"}
+    work = tmp_path / "work"
+    work.mkdir()
+    with pytest.raises(ValueError):
+        loom.gate_side_branch(case, tmp_path / "checkout", "preserve_timedout() { :; }\n", work, "")
+    (run_dir,) = list(work.iterdir())
+    assert not (run_dir / "canary.txt").exists()
+    assert (run_dir / "bin" / "gh").read_text(encoding="utf-8") == loom.FAKE_GH
+
+
+def test_gate_side_branch_rejects_absolute_path_without_writing_outside_tree(tmp_path):
+    loom = _adapter("loom_adapter")
+    escape_target = tmp_path / "escape.txt"
+    case = json.loads(json.dumps(next(c for c in CASES if c["id"] == "good-side-branch-01")))
+    case["scenario"]["side_branch"].pop("files_b64")
+    case["scenario"]["side_branch"]["files"] = {str(escape_target): "payload\n"}
+    work = tmp_path / "work"
+    work.mkdir()
+    with pytest.raises(ValueError):
+        loom.gate_side_branch(case, tmp_path / "checkout", "preserve_timedout() { :; }\n", work, "")
+    assert not escape_target.exists()
+    (run_dir,) = list(work.iterdir())
+    assert not (run_dir / "canary.txt").exists()
+    assert (run_dir / "bin" / "gh").read_text(encoding="utf-8") == loom.FAKE_GH
+
+
+def test_gate_side_branch_accepts_valid_relative_and_nested_paths(tmp_path):
+    loom = _adapter("loom_adapter")
+    case = json.loads(json.dumps(next(c for c in CASES if c["id"] == "good-side-branch-01")))
+    case["scenario"]["side_branch"].pop("files_b64")
+    case["scenario"]["side_branch"]["files"] = {
+        "fix.txt": "top-level\n",
+        "subdir/notes.txt": "nested\n",
+    }
+    work = tmp_path / "work"
+    work.mkdir()
+    res = loom.gate_side_branch(case, tmp_path / "checkout", "preserve_timedout() { :; }\n", work, "")
+    assert res["gate"] == "loom.side_branch"
+    (run_dir,) = list(work.iterdir())
+    assert (run_dir / "tree" / "fix.txt").read_text(encoding="utf-8") == "top-level\n"
+    assert (run_dir / "tree" / "subdir" / "notes.txt").read_text(encoding="utf-8") == "nested\n"
+
+
+def test_side_branch_target_rejects_symlink_escapes(tmp_path):
+    loom = _adapter("loom_adapter")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    tree = tmp_path / "tree"
+    tree.mkdir()
+    (tree / ".git").mkdir()
+    (tree / "escape_link").symlink_to(outside)
+    (tree / "git_link").symlink_to(tree / ".git")
+    tree_root = tree.resolve()
+    with pytest.raises(ValueError, match="escapes tree"):
+        loom._side_branch_target(tree_root, "escape_link/canary.txt")
+    with pytest.raises(ValueError, match="\\.git"):
+        loom._side_branch_target(tree_root, "git_link/config")
 
 
 def _r(case, gate, status):
