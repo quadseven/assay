@@ -32,9 +32,10 @@ collapsing them hides which one a model actually has.
 
 ## Why these tasks
 
-The corpus is **seeded from this operator's own recorded failures**, not mined
-from a public benchmark. Five of the six encode a rule or incident from the
-fleet's own history, which is the point: a model that tops a generic coding
+The corpus has nine tasks and is **seeded from this operator's own recorded
+failures**, not mined from a public benchmark. Seven of the nine encode a rule
+or incident from the fleet's own history, one is a baseline sanity check, and
+one is a public anchor, which is the point: a model that tops a generic coding
 benchmark has not been measured on the work it would actually be given here.
 
 | task | what it encodes |
@@ -45,6 +46,9 @@ benchmark has not been measured on the work it would actually be given here.
 | `empty_loop_success` | A verifier that reports "0 failures" having checked zero items. The unused exception is already in the file, so a model that invents a new one has not read the code it is editing. |
 | `vacuous_pass` | "All N criteria ticked" over **zero** criteria. Two independent guards on a real fleet passed an issue for exactly this reason, both green, both measuring an empty set. The only task here with no domain knowledge in the way. |
 | `two_error_paths` | The hardest invariant from an internal refactor PR. The shipped tests **pass on the broken code**, so a model that only runs them reports success. |
+| `partial_write_atomic` | Atomic multi-field write in `record_store.py`. A crash mid-write leaves a mixed old/new record that still passes validation unless written atomically via a version field or temp-key swap. |
+| `public_anchor_json_nan` | Public anchor for non-finite float sanitization in `serializer.py`. Python's `json.dumps` fails on IEEE 754 `NaN`/`Inf` from sensor readings; sanitize non-finite floats to `null` while leaving finite floats unchanged. |
+| `stale_read_version` | Cache invalidation ordering in `cache.py`. Incrementing the version counter before writing the new value lets a concurrent reader fetch and cache stale data under the new version. |
 
 ## The corpus invariant
 
@@ -270,7 +274,7 @@ from finding it either.
 
 ## What these numbers are not
 
-They are not a general coding-ability ranking. Six tasks is a small corpus,
+They are not a general coding-ability ranking. Nine tasks is a small corpus,
 each model gets one attempt per task, and agentic runs are not deterministic.
 What they measure is narrower and more useful: **on the specific failure
 shapes this fleet has actually shipped, does this model produce a patch that

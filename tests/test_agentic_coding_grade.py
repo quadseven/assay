@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -2676,6 +2677,77 @@ class TestCorpusInvariant(unittest.TestCase):
         for spec in sorted(TASKS.glob("*/task.json")):
             with self.subTest(task=spec.parent.name):
                 self.assertFalse((spec.parent / "before" / "hidden_test.py").exists())
+
+    @staticmethod
+    def _parse_readme_why_these_tasks(readme_text: str) -> list[str]:
+        """Extract backticked task names from the `## Why these tasks` table."""
+        section_lines: list[str] = []
+        in_section = False
+        for line in readme_text.splitlines():
+            if line.strip() == "## Why these tasks":
+                in_section = True
+                continue
+            if in_section:
+                if line.startswith("## "):
+                    break
+                section_lines.append(line)
+        if not in_section:
+            raise AssertionError("missing '## Why these tasks' section in suites/agentic_coding/README.md")
+
+        tasks: list[str] = []
+        in_table = False
+        seen_separator = False
+        for line in section_lines:
+            stripped = line.strip()
+            if not stripped.startswith("|"):
+                if in_table:
+                    break
+                continue
+            in_table = True
+            cells = [cell.strip() for cell in stripped.strip("|").split("|")]
+            if not seen_separator:
+                if cells and all(re.fullmatch(r":?-{3,}:?", cell) for cell in cells):
+                    seen_separator = True
+                continue
+            first_cell = cells[0]
+            match = re.fullmatch(r"`([^`]+)`", first_cell)
+            if not match:
+                raise AssertionError(f"unexpected task cell in '## Why these tasks' table: {first_cell!r}")
+            tasks.append(match.group(1))
+        if not seen_separator:
+            raise AssertionError("missing task table in '## Why these tasks' section")
+        return tasks
+
+    def test_readme_catalog_matches_task_corpus(self):
+        readme = (TASKS.parent / "README.md").read_text()
+        documented = self._parse_readme_why_these_tasks(readme)
+        duplicates = sorted({name for name in documented if documented.count(name) > 1})
+        self.assertEqual(duplicates, [], f"duplicate rows in suites/agentic_coding/README.md: {duplicates}")
+        corpus = {json.loads(spec.read_text())["name"] for spec in sorted(TASKS.glob("*/task.json"))}
+        self.assertEqual(
+            set(documented),
+            corpus,
+            "suites/agentic_coding/README.md '## Why these tasks' table is out of sync with tasks/*/task.json",
+        )
+
+    def test_readme_catalog_parser_scopes_section_and_keeps_duplicates(self):
+        sample = (
+            "## Why three axes and not one\n\n"
+            "| axis | question |\n"
+            "|---|---|\n"
+            "| `solved` | does it pass? |\n\n"
+            "## Why these tasks\n\n"
+            "| task | what it encodes |\n"
+            "|---|---|\n"
+            "| `alpha` | first |\n"
+            "| `alpha` | duplicate |\n"
+            "| `beta` | second |\n\n"
+            "## The corpus invariant\n\n"
+            "| col | val |\n"
+            "|---|---|\n"
+            "| `gamma` | outside section |\n"
+        )
+        self.assertEqual(self._parse_readme_why_these_tasks(sample), ["alpha", "alpha", "beta"])
 
 
 if __name__ == "__main__":
