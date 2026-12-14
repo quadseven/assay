@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import csv
 import hashlib
-import io
 import json
 import re
 import sys
@@ -44,13 +43,13 @@ def test_documented_base_command_replays_the_frozen_run(monkeypatch, tmp_path, c
         for row, result in zip(_slice_rows(), recorded["responses"], strict=True)
     }
 
-    def generate(request, *, timeout):
-        prompt = json.loads(request.data)["prompt"]
+    def generate(url, payload, *, headers=None, timeout):
+        prompt = payload["prompt"]
         meal = prompt.split("\n\nMeal description:\n", 1)[1].removesuffix("\n\nReturn the JSON now.")
-        return io.BytesIO(json.dumps({"response": responses[meal]}).encode("utf-8"))
+        return {"response": responses[meal]}
 
     output = tmp_path / "reproduction.json"
-    monkeypatch.setattr(runner.urllib.request, "urlopen", generate)
+    monkeypatch.setattr(runner, "_post_json", generate)
     monkeypatch.chdir(SUITE)
     monkeypatch.setattr(
         sys,

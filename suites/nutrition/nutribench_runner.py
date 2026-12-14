@@ -40,6 +40,7 @@ from __future__ import annotations
 import argparse
 import csv
 import hashlib
+import http.client
 import io
 import json
 import logging
@@ -47,7 +48,6 @@ import os
 import sys
 import time
 import urllib.parse
-import urllib.request
 from pathlib import Path
 
 # Sibling modules in this suite are imported by bare name, so the
@@ -126,12 +126,50 @@ quantities are not specified, assume typical serving sizes.
 """
 
 
-def _validate_http_url(url: str) -> str:
-    """Ensure url uses http or https before handing it to urllib."""
-    scheme = urllib.parse.urlparse(url).scheme
-    if scheme not in ("http", "https"):
-        raise ValueError(f"endpoint must be an http(s) URL, got scheme {scheme!r}: {url!r}")
-    return url
+def _validate_http_url(url: str) -> urllib.parse.ParseResult:
+    """Ensure url uses http or https with a hostname before opening a connection."""
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in ("http", "https"):
+        raise ValueError(f"endpoint must be an http(s) URL, got scheme {parsed.scheme!r}: {url!r}")
+    if not parsed.hostname:
+        raise ValueError(f"endpoint must include a hostname: {url!r}")
+    _ = parsed.port
+    return parsed
+
+
+def _post_json(
+    url: str,
+    payload: dict,
+    *,
+    headers: dict[str, str] | None = None,
+    timeout: float,
+) -> dict:
+    """POST JSON to a validated http(s) URL using stdlib http.client."""
+    parsed = _validate_http_url(url)
+    target = parsed.path or "/"
+    if parsed.params:
+        target = f"{target};{parsed.params}"
+    if parsed.query:
+        target = f"{target}?{parsed.query}"
+    req_headers = {"Content-Type": "application/json"}
+    if headers:
+        req_headers.update(headers)
+    body = json.dumps(payload).encode("utf-8")
+    conn_cls = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
+    conn = conn_cls(parsed.hostname, parsed.port, timeout=timeout)
+    try:
+        conn.request("POST", target, body=body, headers=req_headers)
+        resp = conn.getresponse()
+        raw_body = resp.read()
+        if not (200 <= resp.status < 300):
+            detail = raw_body.decode("utf-8", errors="replace").strip()
+            msg = f"HTTP {resp.status} {resp.reason}".strip()
+            if detail:
+                msg = f"{msg}: {detail[:200]}"
+            raise http.client.HTTPException(msg)
+    finally:
+        conn.close()
+    return json.loads(raw_body.decode("utf-8"))
 
 
 def ollama_generate_nb(
@@ -156,17 +194,11 @@ def ollama_generate_nb(
     }
     if think is not None:
         body["think"] = think
-    url = _validate_http_url(f"{OLLAMA_BASE_URL}/api/generate")
-    req = urllib.request.Request(  # noqa: S310 -- scheme checked above
-        url,
-        data=json.dumps(body).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
+    url = f"{OLLAMA_BASE_URL}/api/generate"
+    _validate_http_url(url)
     t0 = time.time()
     try:
-        with urllib.request.urlopen(req, timeout=OLLAMA_TIMEOUT) as resp:  # noqa: S310 -- scheme checked above
-            data = json.loads(resp.read().decode("utf-8"))
+        data = _post_json(url, body, timeout=OLLAMA_TIMEOUT)
     except Exception as e:
         return None, time.time() - t0, f"http_error: {e}"
     elapsed = time.time() - t0

@@ -32,7 +32,6 @@ import os
 import re
 import sys
 import time
-import urllib.request
 from pathlib import Path
 
 # Sibling modules in this suite are imported by bare name, so the
@@ -45,6 +44,7 @@ from nutribench_runner import (  # noqa: E402 -- must follow the sys.path insert
     NB_RESPONSE_SCHEMA,
     SPLIT_PATHS,
     TOLERANCE,
+    _post_json,
     _validate_http_url,
     load_split,
     within_tolerance,
@@ -276,17 +276,11 @@ def ollama_generate_rag(*, model: str, meal_description: str, candidates) -> tup
             "num_predict": 200,
         },
     }
-    url = _validate_http_url(f"{OLLAMA_BASE_URL}/api/generate")
-    req = urllib.request.Request(  # noqa: S310 -- scheme checked above
-        url,
-        data=json.dumps(body).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
+    url = f"{OLLAMA_BASE_URL}/api/generate"
+    _validate_http_url(url)
     t0 = time.time()
     try:
-        with urllib.request.urlopen(req, timeout=OLLAMA_TIMEOUT) as resp:  # noqa: S310 -- scheme checked above
-            data = json.loads(resp.read().decode("utf-8"))
+        data = _post_json(url, body, timeout=OLLAMA_TIMEOUT)
     except Exception as e:
         return None, time.time() - t0, f"http_error: {e}"
     elapsed = time.time() - t0
