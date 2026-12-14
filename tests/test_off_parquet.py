@@ -521,3 +521,51 @@ def test_nutrition_readme_has_no_stale_setup_references():
     assert "OFF_PARQUET_PATH" in readme
     assert "uv sync --extra llmobs" in readme
     assert "uv run --extra llmobs" in readme
+
+
+def test_search_and_search_many_order_deterministically_by_code_and_product_name(monkeypatch, tmp_path):
+    parquet_file = tmp_path / "unsorted.parquet"
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            """
+            CREATE TABLE items (
+                product_name STRUCT(lang VARCHAR, text VARCHAR)[],
+                brands VARCHAR,
+                code VARCHAR,
+                nutriments STRUCT(name VARCHAR, "100g" DOUBLE)[]
+            )
+            """
+        )
+        nutr = [
+            {"name": "energy-kcal", "100g": 150.0},
+            {"name": "proteins", "100g": 10.0},
+            {"name": "carbohydrates", "100g": 15.0},
+            {"name": "fat", "100g": 5.0},
+        ]
+        # Intentionally insert out of (code, product_name) order, including a duplicate code tie-breaker.
+        records = [
+            ([{"lang": "en", "text": "Chicken Wrap Z"}], "BrandZ", "9003", nutr),
+            ([{"lang": "en", "text": "Chicken Wrap B"}], "BrandB", "9001", nutr),
+            ([{"lang": "en", "text": "Chicken Wrap A"}], "BrandA", "9001", nutr),
+            ([{"lang": "en", "text": "Chicken Wrap M"}], "BrandM", "9002", nutr),
+        ]
+        con.executemany("INSERT INTO items VALUES (?, ?, ?, ?)", records)
+        con.table("items").write_parquet(str(parquet_file))
+    finally:
+        con.close()
+
+    monkeypatch.setattr(off_parquet, "PARQUET_PATH", parquet_file)
+    off_parquet.clear_search_cache()
+    single = off_parquet.search("chicken", k=3)
+    off_parquet.clear_search_cache()
+    batched = off_parquet.search_many(["chicken", "wrap"], k=3)
+
+    expected_order = [
+        ("9001", "Chicken Wrap A"),
+        ("9001", "Chicken Wrap B"),
+        ("9002", "Chicken Wrap M"),
+    ]
+    assert [(p.barcode, p.name) for p in single] == expected_order
+    assert [(p.barcode, p.name) for p in batched["chicken"]] == expected_order
+    assert batched["chicken"] == single

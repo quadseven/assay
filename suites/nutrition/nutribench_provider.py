@@ -43,8 +43,14 @@ _HERE = Path(__file__).resolve().parent
 if str(_HERE) not in sys.path:
     sys.path.insert(0, str(_HERE))
 
+from nutribench_core import (  # noqa: E402 -- must follow the sys.path insert above
+    build_cloud_request,
+    build_ollama_request,
+    extract_cloud_text,
+)
 from nutribench_runner import (  # noqa: E402 -- must follow the sys.path insert above
     NB_RESPONSE_SCHEMA,
+    SYSTEM_PROMPT,
     _post_json,
     _validate_http_url,
 )
@@ -59,16 +65,17 @@ from nutribench_runner_cloud import (  # noqa: E402 -- must follow the sys.path 
 )
 
 
-def _ollama_call(*, base_url: str, model: str, meal: str) -> tuple[str, float]:
+def _ollama_call(*, base_url: str, model: str, meal: str, think: bool | None = None) -> tuple[str, float]:
     """Hit the local Ollama host with NB_RESPONSE_SCHEMA + JSON-mode."""
-    body = {
-        "model": model,
-        # no-dd-sa:python-security/prompt-injection -- offline benchmark; meal from frozen NutriBench parquet via promptfoo test rows
-        "prompt": f"{CLOUD_SYSTEM_PROMPT}\n\nMeal description:\n{meal}\n\nReturn the JSON now.",
-        "stream": False,
-        "format": NB_RESPONSE_SCHEMA,
-        "options": {"temperature": 0, "num_ctx": 2048, "num_predict": 200},
-    }
+    body = build_ollama_request(
+        model=model,
+        meal_description=meal,
+        system_prompt=SYSTEM_PROMPT,
+        response_schema=NB_RESPONSE_SCHEMA,
+        num_ctx=2048,
+        num_predict=200,
+        think=think,
+    )
     url = f"{base_url.rstrip('/')}/api/generate"
     _validate_http_url(url)
     t0 = time.time()
@@ -96,39 +103,20 @@ def _cloud_call(
     if p.extra_headers:
         headers.update(p.extra_headers)
 
-    is_thinking = p.is_reasoning_model and thinking
-    max_tokens = p.max_tokens if is_thinking else 300
-    timeout_s = 180.0 if is_thinking else 60.0
-
-    body: dict = {
-        "model": model,
-        "messages": [
-            {"role": "system", "content": CLOUD_SYSTEM_PROMPT},
-            # no-dd-sa:python-security/prompt-injection -- offline benchmark; meal from frozen NutriBench parquet via promptfoo test rows
-            {"role": "user", "content": f"Meal description:\n{meal}\n\nReturn the JSON now."},
-        ],
-        "temperature": 0,
-        "max_tokens": max_tokens,
-    }
-    if p.is_reasoning_model:
-        body["chat_template_kwargs"] = {"enable_thinking": thinking}
-    if p.name != "anthropic":
-        body["response_format"] = {"type": "json_object"}
+    body, timeout_s = build_cloud_request(
+        provider=p,
+        model=model,
+        meal_description=meal,
+        system_prompt=CLOUD_SYSTEM_PROMPT,
+        enable_thinking=thinking,
+    )
 
     t0 = time.time()
     resp = http_client.post(f"{p.base_url}/chat/completions", headers=headers, json=body, timeout=timeout_s)
     elapsed = time.time() - t0
     resp.raise_for_status()
     data = resp.json()
-    choices = data.get("choices") or []
-    msg = choices[0].get("message", {}) if choices else {}
-    text = msg.get("content") or ""
-    if not text and p.is_reasoning_model:
-        rc = msg.get("reasoning_content") or ""
-        last_open = rc.rfind("{")
-        last_close = rc.rfind("}")
-        if 0 <= last_open < last_close:
-            text = rc[last_open : last_close + 1]
+    text = extract_cloud_text(data, is_reasoning_model=p.is_reasoning_model)
     return _strip_fences(text), elapsed
 
 
@@ -164,10 +152,12 @@ def call_api(prompt: str, options: dict, context: dict) -> dict:
 
     try:
         if cfg.get("kind") == "ollama":
+            think_opt = cfg.get("think")
             text, elapsed = _ollama_call(
                 base_url=cfg.get("base_url") or os.getenv("OLLAMA_BASE_URL", "http://localhost:11434"),
                 model=cfg["model"],
                 meal=meal,
+                think=bool(think_opt) if think_opt is not None else None,
             )
         elif cfg.get("kind") == "cloud":
             text, elapsed = _cloud_call(

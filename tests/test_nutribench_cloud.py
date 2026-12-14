@@ -427,3 +427,177 @@ def test_offline_local_stub_http_server_never_enables_llmobs_when_disabled(monke
     assert json.loads(res["output"]) == {"energy": 400, "protein": 30, "carb": 40, "fat": 12}
     assert stub.enable_calls == []
     assert cloud_runner._LLMOBS is None
+
+
+def test_cloud_runner_pass_rate_uses_total_rows_denominator(monkeypatch, capsys):
+    rows = [
+        {"meal_description": f"meal {i}", "energy": 400.0, "protein": 30.0, "carb": 40.0, "fat": 12.0}
+        for i in range(10)
+    ]
+    good = '{"energy": 400, "protein": 30, "carb": 40, "fat": 12}'
+    # Each parse failure triggers 1 retry (2 calls), so provide 2 good + 16 bad responses.
+    client = _RecordingClient(contents=[good, good] + ["not valid json"] * 16)
+    monkeypatch.setattr(cloud_runner.httpx, "Client", lambda: client)
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    monkeypatch.setattr(cloud_runner, "load_split", lambda split, max_rows: rows)
+    monkeypatch.setattr(
+        sys, "argv", ["nutribench_runner_cloud.py", "--provider", "openai", "--max-rows", "10"]
+    )
+
+    assert cloud_runner.main() == 0
+    out = capsys.readouterr().out
+    assert "parse rate: 20.0%  (2/10)" in out
+    assert "energy     20.0%" in out
+
+
+def test_cloud_runner_handles_null_string_nan_inf_without_poisoning(monkeypatch, capsys):
+    rows = [
+        {"meal_description": "water", "energy": 0.0, "protein": 0.0, "carb": 0.0, "fat": 0.0},
+        {"meal_description": "meal", "energy": 400.0, "protein": 20.0, "carb": 50.0, "fat": 10.0},
+    ]
+    client = _RecordingClient(
+        contents=[
+            '{"energy": null, "protein": "zero", "carb": NaN, "fat": Infinity}',
+            '{"energy": 400, "protein": 20, "carb": 50, "fat": -5.0}',
+        ]
+    )
+    monkeypatch.setattr(cloud_runner.httpx, "Client", lambda: client)
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    monkeypatch.setattr(cloud_runner, "load_split", lambda split, max_rows: rows)
+    monkeypatch.setattr(
+        sys, "argv", ["nutribench_runner_cloud.py", "--provider", "openai", "--max-rows", "2"]
+    )
+
+    assert cloud_runner.main() == 0
+    out = capsys.readouterr().out
+    assert "nan" not in out.lower()
+    assert "inf" not in out.lower()
+    assert "N/A" in out
+    assert "energy     50.0%   MAE=0.0   MAPE=0.0%" in out
+    assert "fat         0.0%   MAE=15.0   MAPE=150.0%" in out
+
+
+def test_gemini_preserves_max_tokens_800_and_gemma_parity_across_cloud_and_provider(monkeypatch):
+    gemma_reply = '<thought>reasoning here</thought>{"energy": 400, "protein": 30, "carb": 40, "fat": 12}'
+    runner_client = _RecordingClient(contents=[gemma_reply])
+    provider_client = _RecordingClient(contents=[gemma_reply])
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+
+    gemini = cloud_runner.PROVIDERS["gemini"]
+    parsed, _, _ = cloud_runner.cloud_generate(
+        provider=gemini,
+        model=gemini.default_model,
+        api_key="test-key",
+        meal_description="grilled chicken",
+        enable_thinking=False,
+        client=runner_client,
+    )
+    text, _ = provider_mod._cloud_call(
+        provider_name="gemini",
+        model=gemini.default_model,
+        meal="grilled chicken",
+        thinking=False,
+        client=provider_client,
+    )
+
+    assert parsed == {"energy": 400, "protein": 30, "carb": 40, "fat": 12}
+    assert json.loads(text) == parsed
+
+    runner_body = runner_client.calls[0]["json"]
+    provider_body = provider_client.calls[0]["json"]
+    assert runner_body == provider_body
+    assert runner_body["max_tokens"] == 800
+    assert "response_format" not in runner_body
+    assert "chat_template_kwargs" not in runner_body
+    assert len(runner_body["messages"]) == 1
+    assert runner_body["messages"][0]["role"] == "user"
+
+
+def test_reasoning_provider_max_tokens_and_chat_template_kwargs_gating(monkeypatch):
+    poolside = cloud_runner.PROVIDERS["poolside"]
+    monkeypatch.setenv("POOLSIDE_API_KEY", "test-key")
+
+    # Thinking enabled -> provider.max_tokens (2500), chat_template_kwargs enabled
+    c_on = _RecordingClient()
+    provider_mod._cloud_call(
+        provider_name="poolside",
+        model=poolside.default_model,
+        meal="oatmeal",
+        thinking=True,
+        client=c_on,
+    )
+    assert c_on.calls[0]["json"]["max_tokens"] == 2500
+    assert c_on.calls[0]["json"]["chat_template_kwargs"] == {"enable_thinking": True}
+    assert c_on.calls[0]["json"]["response_format"] == {"type": "json_object"}
+
+    # Thinking disabled -> drops to 300
+    c_off = _RecordingClient()
+    provider_mod._cloud_call(
+        provider_name="poolside",
+        model=poolside.default_model,
+        meal="oatmeal",
+        thinking=False,
+        client=c_off,
+    )
+    assert c_off.calls[0]["json"]["max_tokens"] == 300
+    assert c_off.calls[0]["json"]["chat_template_kwargs"] == {"enable_thinking": False}
+
+    # Reasoning provider with supports_chat_template_kwargs=False omits chat_template_kwargs
+    custom_reasoning = cloud_runner.CloudProvider(
+        name="custom-reasoning",
+        base_url="https://example.com/v1",
+        default_model="r1",
+        api_key_env="OPENAI_API_KEY",
+        is_reasoning_model=True,
+        max_tokens=1500,
+        supports_chat_template_kwargs=False,
+    )
+    c_custom = _RecordingClient()
+    cloud_runner.cloud_generate(
+        provider=custom_reasoning,
+        model="r1",
+        api_key="test-key",
+        meal_description="oatmeal",
+        enable_thinking=True,
+        client=c_custom,
+    )
+    assert c_custom.calls[0]["json"]["max_tokens"] == 1500
+    assert "chat_template_kwargs" not in c_custom.calls[0]["json"]
+
+
+def test_provider_ollama_uses_runner_system_prompt_and_forwards_think(monkeypatch):
+    import nutribench_runner as base_runner
+
+    recorded: list[dict] = []
+
+    def fake_post(url, body, timeout=180):
+        recorded.append(body)
+        return {"response": '{"energy": 400, "protein": 30, "carb": 40, "fat": 12}'}
+
+    monkeypatch.setattr(provider_mod, "_post_json", fake_post)
+
+    # Without think
+    res1 = provider_mod.call_api(
+        "",
+        {"config": {"kind": "ollama", "base_url": "http://127.0.0.1:11434", "model": "stub-model"}},
+        {"vars": {"meal_description": "1 apple"}},
+    )
+    assert "error" not in res1
+    assert recorded[0]["prompt"].startswith(base_runner.SYSTEM_PROMPT)
+    assert "think" not in recorded[0]
+
+    # With think=False
+    res2 = provider_mod.call_api(
+        "",
+        {
+            "config": {
+                "kind": "ollama",
+                "base_url": "http://127.0.0.1:11434",
+                "model": "stub-model",
+                "think": False,
+            }
+        },
+        {"vars": {"meal_description": "1 apple"}},
+    )
+    assert "error" not in res2
+    assert recorded[1]["think"] is False

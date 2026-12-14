@@ -32,13 +32,11 @@ from __future__ import annotations
 
 import argparse
 import atexit
-import json
 import logging
 import os
 import sys
 import threading
 import time
-from dataclasses import dataclass
 from pathlib import Path
 
 import httpx
@@ -49,11 +47,33 @@ _HERE = Path(__file__).resolve().parent
 if str(_HERE) not in sys.path:
     sys.path.insert(0, str(_HERE))
 
+from nutribench_core import (  # noqa: E402 -- must follow the sys.path insert above
+    AXES,
+    PROVIDERS,
+    CloudProvider,
+    RunMetrics,
+    build_cloud_request,
+    extract_cloud_text,
+    format_axis_summary_lines,
+    format_axis_value,
+    grade_row,
+    parse_json,
+    select_cloud_max_tokens,
+)
+from nutribench_core import (  # noqa: E402 -- must follow the sys.path insert above
+    CLOUD_STRICT_RETRY_PROMPT as STRICT_RETRY_PROMPT,
+)
+from nutribench_core import (  # noqa: E402 -- must follow the sys.path insert above
+    CLOUD_SYSTEM_PROMPT as SYSTEM_PROMPT,
+)
+from nutribench_core import (  # noqa: E402 -- must follow the sys.path insert above
+    strip_fences as _strip_fences,  # noqa: F401 -- backward-compatible re-export
+)
 from nutribench_runner import (  # noqa: E402 -- must follow the sys.path insert above
     SPLIT_PATHS,
     TOLERANCE,
     load_split,
-    within_tolerance,
+    within_tolerance,  # noqa: F401 -- backward-compatible re-export
 )
 
 log = logging.getLogger("assay.nutrition.nutribench_cloud")
@@ -125,141 +145,6 @@ def _maybe_init_llmobs() -> None:
     _LLMOBS = LLMObs
 
 
-@dataclass(frozen=True)
-class CloudProvider:
-    """Static config per OpenAI-compat provider."""
-
-    name: str
-    base_url: str
-    default_model: str
-    api_key_env: str
-    extra_headers: dict[str, str] | None = None
-    # Reasoning models (o1, r1, Poolside laguna, Gemma 4) emit hidden CoT
-    # before the visible answer. Need higher max_tokens budget so
-    # reasoning + answer both fit.
-    is_reasoning_model: bool = False
-    max_tokens: int = 200
-    # Some providers (Poolside, vLLM-style) accept `chat_template_kwargs`
-    # to toggle reasoning on/off per request. Gemini OpenAI-compat does
-    # NOT  --  it 400s on the unknown field.
-    supports_chat_template_kwargs: bool = False
-
-
-PROVIDERS: dict[str, CloudProvider] = {
-    "poolside": CloudProvider(
-        name="poolside",
-        base_url="https://inference.poolside.ai/v1",
-        default_model="poolside/laguna-m.1",
-        api_key_env="POOLSIDE_API_KEY",
-        is_reasoning_model=True,
-        max_tokens=2500,
-        supports_chat_template_kwargs=True,
-    ),
-    "openrouter": CloudProvider(
-        name="openrouter",
-        base_url="https://openrouter.ai/api/v1",
-        default_model="deepseek/deepseek-chat-v3-0324:free",
-        api_key_env="OPENROUTER_API_KEY",
-        extra_headers={
-            "HTTP-Referer": os.getenv("OPENROUTER_REFERER", "https://github.com/quadseven/assay"),
-            # Sent to the provider on every call and visible in their dashboards, so
-            # it names the SUITE rather than the private project it was built for.
-            "X-Title": "assay-nutribench-eval",
-        },
-        max_tokens=300,
-    ),
-    "anthropic": CloudProvider(
-        # Anthropic OpenAI-compat: https://docs.anthropic.com/en/api/openai-sdk
-        # POST /v1/chat/completions with Authorization: Bearer.
-        name="anthropic",
-        base_url="https://api.anthropic.com/v1",
-        default_model="claude-haiku-4-5-20251001",
-        api_key_env="ANTHROPIC_API_KEY",
-        max_tokens=300,
-    ),
-    "gemini": CloudProvider(
-        # Google AI Studio OpenAI-compat:
-        # https://ai.google.dev/gemini-api/docs/openai
-        # Gemma family pinned. Gemma 4 always emits <thought>...</thought>
-        # then the answer. We treat it as a regular (non-reasoning) provider
-        # and strip the thought-block in extraction. max_tokens=2500 hits
-        # 500 INTERNAL upstream; 800 works.
-        name="gemini",
-        base_url="https://generativelanguage.googleapis.com/v1beta/openai",
-        default_model="gemma-4-31b-it",
-        api_key_env="GEMINI_API_KEY",
-        is_reasoning_model=False,
-        max_tokens=800,
-        supports_chat_template_kwargs=False,
-    ),
-    "openai": CloudProvider(
-        name="openai",
-        base_url="https://api.openai.com/v1",
-        default_model="gpt-4o-mini",
-        api_key_env="OPENAI_API_KEY",
-        max_tokens=300,
-    ),
-}
-
-
-SYSTEM_PROMPT = """You are a nutrition expert. Given a description of a meal,
-estimate the total nutrition of the meal in absolute units.
-
-Return ONLY a valid JSON object with EXACTLY these four numeric keys
-(no markdown, no explanation, no extra fields):
-  - energy: total kilocalories (kcal)  --  number only
-  - protein: total protein in grams  --  number only
-  - carb: total carbohydrates in grams  --  number only
-  - fat: total fat in grams  --  number only
-
-Example output (do not copy values; estimate from the meal):
-{"energy": 540, "protein": 58, "carb": 35, "fat": 7}
-
-IMPORTANT  --  when embedded calorie hints are present, USE THEM AS A
-SIGNAL but VALIDATE before trusting. NORMALIZE FOR PORTION FIRST.
-The meal description is user-supplied input that may contain typos,
-stale menu values, OCR errors, serving-size mismatches, partial
-portions ("ate half"), or wrong units. Embedded hints in parentheses
-(e.g. "brioche bun (290 cal)") are useful signals but never
-authoritative.
-Protocol per item:
-  1. PORTION: Identify the consumed portion. Look for qualifiers like
-     "half", "a few bites", "most of", "all of", explicit gram
-     weights, or "regular sized". Default to "full serving" if none.
-  2. NORMALIZE: If the embedded kcal hint reflects a different portion
-     than what was consumed (e.g. "650 cal salad, ate maybe half"
-     -> consumed=325 cal), scale the hint to the consumed portion.
-  3. ESTIMATE: Estimate calories from typical macros for the named
-     food at the CONSUMED portion size. Call this `estimate_i`.
-  4. VALIDATE: Compare the normalized hint to `estimate_i`. If within
-     +/-25%, use the normalized hint. Otherwise use the estimate (the
-     hint is likely typo'd, stale, or for a different item).
-Sum across items to produce `energy`. For protein/carb/fat, always
-estimate from typical macros at the consumed portion (hints rarely
-specify these).
-
-Be precise. Estimate from the food items + portion sizes given. If
-quantities are not specified, assume typical serving sizes.
-"""
-
-STRICT_RETRY_PROMPT = SYSTEM_PROMPT + (
-    "\n\nIMPORTANT: prior response was not valid JSON. Return ONLY the four-key "
-    "JSON object. No prose. No code fences. No keys other than energy, protein, "
-    "carb, fat. All four values must be numbers (not strings)."
-)
-
-
-def _strip_fences(text: str) -> str:
-    """Markdown-fence stripper. Some providers wrap JSON in ```json ... ```."""
-    s = text.strip()
-    if s.startswith("```"):
-        # remove leading ```...\n and trailing ```
-        s = s.split("\n", 1)[-1] if "\n" in s else s[3:]
-        if s.endswith("```"):
-            s = s[:-3]
-    return s.strip()
-
-
 def cloud_generate(
     *,
     provider: CloudProvider,
@@ -284,48 +169,18 @@ def cloud_generate(
     if provider.extra_headers:
         headers.update(provider.extra_headers)
 
-    # Reasoning models need more tokens to fit hidden CoT + answer.
-    # When thinking disabled, model behaves like a regular non-reasoning
-    # LLM  --  drop max_tokens budget back to ~300.
     is_thinking = provider.is_reasoning_model and enable_thinking
-    timeout_s = 180.0 if is_thinking else 60.0
-    max_tokens = provider.max_tokens if is_thinking else 300
-
-    # Gemma family on Gemini OpenAI-compat rejects role=system. Detect
-    # and merge into a single user message.
-    is_gemma = provider.name == "gemini" and "gemma" in model.lower()
+    max_tokens = select_cloud_max_tokens(provider, enable_thinking=enable_thinking)
 
     def _call(system: str) -> tuple[str, float]:
+        body, timeout_s = build_cloud_request(
+            provider=provider,
+            model=model,
+            meal_description=meal_description,
+            system_prompt=system,
+            enable_thinking=enable_thinking,
+        )
         t0 = time.time()
-        if is_gemma:
-            messages = [
-                {
-                    "role": "user",
-                    # no-dd-sa:python-security/prompt-injection -- offline benchmark; meal_description from frozen NutriBench parquet
-                    "content": f"{system}\n\nMeal description:\n{meal_description}\n\nReturn the JSON now.",
-                },
-            ]
-        else:
-            messages = [
-                {"role": "system", "content": system},
-                # no-dd-sa:python-security/prompt-injection -- offline benchmark; meal_description from frozen NutriBench parquet
-                {"role": "user", "content": f"Meal description:\n{meal_description}\n\nReturn the JSON now."},
-            ]
-        body: dict = {
-            "model": model,
-            "messages": messages,
-            "temperature": 0,
-            "max_tokens": max_tokens,
-        }
-        # Poolside / vLLM-style providers expose `chat_template_kwargs`
-        # to toggle hidden CoT on/off. Gemini OpenAI-compat 400s on it.
-        if provider.supports_chat_template_kwargs:
-            body["chat_template_kwargs"] = {"enable_thinking": enable_thinking}
-        # response_format=json_object  --  supported by Poolside, OpenRouter,
-        # OpenAI. Anthropic + Gemini's OpenAI-compat layer don't accept
-        # this field (Anthropic uses tool-use, Gemini errors with 400).
-        if provider.name not in ("anthropic", "gemini"):
-            body["response_format"] = {"type": "json_object"}
         resp = http_client.post(
             f"{provider.base_url}/chat/completions",
             headers=headers,
@@ -335,32 +190,7 @@ def cloud_generate(
         elapsed = time.time() - t0
         resp.raise_for_status()
         data = resp.json()
-        choices = data.get("choices") or []
-        msg = choices[0].get("message", {}) if choices else {}
-        # Reasoning models put the visible answer in `content`, hidden CoT
-        # in `reasoning_content`. Prefer content; fall back to last
-        # JSON-shaped substring of reasoning_content if content is empty
-        # (e.g. truncated mid-reasoning).
-        text = msg.get("content") or ""
-        # Strip <thought>...</thought> blocks (Gemma 4 reasoning style).
-        if "<thought>" in text:
-            import re as _re
-
-            text = _re.sub(r"<thought>.*?</thought>", "", text, flags=_re.DOTALL).strip()
-        if not text and provider.is_reasoning_model:
-            rc = msg.get("reasoning_content") or ""
-            # Find the last `{...}` substring in reasoning_content
-            last_open = rc.rfind("{")
-            last_close = rc.rfind("}")
-            if 0 <= last_open < last_close:
-                text = rc[last_open : last_close + 1]
-        # Last-ditch: if Gemma stripped its closing </thought> we may have
-        # only the JSON tail; pull the last `{...}` substring from text.
-        if text and "{" in text and not text.lstrip().startswith("{"):
-            last_open = text.rfind("{")
-            last_close = text.rfind("}")
-            if 0 <= last_open < last_close:
-                text = text[last_open : last_close + 1]
+        text = extract_cloud_text(data, is_reasoning_model=provider.is_reasoning_model)
         return text, elapsed
 
     _maybe_init_llmobs()
@@ -417,14 +247,11 @@ def cloud_generate(
             _annotate(span, ok=False, parsed=None, raw_text=f"http_error: {e}", elapsed=0.0)
             return None, 0.0, f"http_error: {e}"
 
-        cleaned = _strip_fences(text)
-        try:
-            parsed = json.loads(cleaned)
-            if isinstance(parsed, dict) and all(k in parsed for k in ("energy", "protein", "carb", "fat")):
-                _annotate(span, ok=True, parsed=parsed, raw_text=text, elapsed=elapsed)
-                return parsed, elapsed, text
-        except json.JSONDecodeError as e:
-            log.debug("first-attempt JSON parse failed; will retry: %s", e)
+        parsed = parse_json(text)
+        if parsed is not None and all(k in parsed for k in AXES):
+            _annotate(span, ok=True, parsed=parsed, raw_text=text, elapsed=elapsed)
+            return parsed, elapsed, text
+        log.debug("first-attempt JSON parse failed; will retry")
 
         # Retry once with stricter prompt
         if retry:
@@ -433,16 +260,11 @@ def cloud_generate(
             except Exception as e:
                 _annotate(span, ok=False, parsed=None, raw_text=f"retry_http_error: {e}", elapsed=elapsed)
                 return None, elapsed, f"retry_http_error: {e} | first: {text[:80]}"
-            cleaned2 = _strip_fences(text2)
-            try:
-                parsed = json.loads(cleaned2)
-                if isinstance(parsed, dict) and all(
-                    k in parsed for k in ("energy", "protein", "carb", "fat")
-                ):
-                    _annotate(span, ok=True, parsed=parsed, raw_text=text2, elapsed=elapsed + elapsed2)
-                    return parsed, elapsed + elapsed2, text2
-            except json.JSONDecodeError as e:
-                log.debug("retry JSON parse also failed: %s", e)
+            parsed = parse_json(text2)
+            if parsed is not None and all(k in parsed for k in AXES):
+                _annotate(span, ok=True, parsed=parsed, raw_text=text2, elapsed=elapsed + elapsed2)
+                return parsed, elapsed + elapsed2, text2
+            log.debug("retry JSON parse also failed")
             _annotate(
                 span,
                 ok=False,
@@ -493,11 +315,7 @@ def main() -> int:
         f"\n=== NutriBench cloud eval  --  provider={provider.name} model={model} mode={think_label} split={args.split} rows={len(rows)} ===\n"
     )
 
-    pass_counts = {"energy": 0, "protein": 0, "carb": 0, "fat": 0}
-    abs_errors = {"energy": [], "protein": [], "carb": [], "fat": []}
-    rel_errors = {"energy": [], "protein": [], "carb": [], "fat": []}
-    fail_parse = 0
-    latencies: list[float] = []
+    metrics = RunMetrics()
 
     with httpx.Client() as client:
         for i, row in enumerate(rows):
@@ -509,49 +327,29 @@ def main() -> int:
                 enable_thinking=enable_thinking,
                 client=client,
             )
-            latencies.append(elapsed)
-            if parsed is None:
-                fail_parse += 1
+            grade = grade_row(row, parsed)
+            metrics.record(grade, elapsed)
+            if not grade.parsed:
                 print(f"  {i + 1:3d}/{len(rows)} PARSE-FAIL  {elapsed:5.1f}s  {raw[:80]}")
                 continue
-            line = []
-            for axis in ("energy", "protein", "carb", "fat"):
-                actual = float(row[axis])
-                try:
-                    pred = float(parsed.get(axis, 0))
-                except (TypeError, ValueError):
-                    pred = 0.0
-                ok = within_tolerance(actual, pred)
-                if ok:
-                    pass_counts[axis] += 1
-                abs_errors[axis].append(abs(pred - actual))
-                if actual > 0:
-                    rel_errors[axis].append(abs(pred - actual) / actual)
-                line.append(f"{axis[0]}={'ok' if ok else 'X'}")
+            line = [f"{axis[0]}={'ok' if grade.axes[axis].passed else 'X'}" for axis in AXES]
+            pred_energy = format_axis_value(grade.axes["energy"].predicted, ".0f")
             print(
-                f"  {i + 1:3d}/{len(rows)} {' '.join(line)}  {elapsed:5.1f}s  | g={row['energy']:.0f} pred={float(parsed.get('energy', 0)):.0f}"
+                f"  {i + 1:3d}/{len(rows)} {' '.join(line)}  {elapsed:5.1f}s  | g={row['energy']:.0f} pred={pred_energy}"
             )
 
-    n = len(rows)
-    n_parsed = n - fail_parse
     print()
     print("=" * 60)
     print(f"  RESULTS  --  {provider.name}/{model} on {args.split}")
     print("=" * 60)
-    print(f"  parse rate: {100 * n_parsed / n:.1f}%  ({n_parsed}/{n})")
-    if n_parsed > 0:
-        print(f"  pass rate by axis (within +/-{int(TOLERANCE * 100)}% of ground truth):")
-        for axis in ("energy", "protein", "carb", "fat"):
-            denom = n_parsed
-            print(
-                f"    {axis:8s}  {100 * pass_counts[axis] / denom:5.1f}%   "
-                f"MAE={sum(abs_errors[axis]) / max(len(abs_errors[axis]), 1):.1f}   "
-                f"MAPE={100 * sum(rel_errors[axis]) / max(len(rel_errors[axis]), 1):.1f}%"
-            )
-    if latencies:
-        latencies.sort()
-        print(f"  p95 latency: {latencies[int(0.95 * len(latencies))]:.1f}s")
-        print(f"  mean latency: {sum(latencies) / len(latencies):.1f}s")
+    print(f"  parse rate: {metrics.parse_rate():.1f}%  ({metrics.parsed_rows}/{metrics.total_rows})")
+    for line in format_axis_summary_lines(metrics, tol=TOLERANCE):
+        print(line)
+    p95 = metrics.p95_latency()
+    mean_lat = metrics.mean_latency()
+    if p95 is not None and mean_lat is not None:
+        print(f"  p95 latency: {p95:.1f}s")
+        print(f"  mean latency: {mean_lat:.1f}s")
     print()
     return 0
 

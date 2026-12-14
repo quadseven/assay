@@ -118,3 +118,160 @@ def test_known_splits_cover_the_five_published_nutribench_files():
 def test_split_aliases_point_at_real_splits():
     assert runner.SPLIT_PATHS["v2"] == runner.SPLIT_PATHS["v2/train"]
     assert runner.SPLIT_PATHS["v1"] == runner.SPLIT_PATHS["v1/wweia_natural"]
+
+
+def test_zero_ground_truth_rejects_negative_and_non_finite_predictions():
+    assert within_tolerance(0.0, 0.0) is True
+    assert within_tolerance(0.0, 5.0) is True
+    assert within_tolerance(0.0, -5.0) is False
+    assert within_tolerance(0.0, -0.01) is False
+    assert within_tolerance(100.0, float("nan")) is False
+    assert within_tolerance(100.0, float("inf")) is False
+    assert within_tolerance(100.0, float("-inf")) is False
+
+
+def test_pass_rate_uses_total_rows_across_judge_and_local_runners(monkeypatch, capsys):
+    import nutribench_judge as judge
+    import nutribench_runner_cot as cot_runner
+    import nutribench_runner_rag as rag_runner
+
+    rows = [
+        {"meal_description": f"meal {i}", "energy": 400.0, "protein": 20.0, "carb": 50.0, "fat": 10.0}
+        for i in range(10)
+    ]
+    good = '{"energy": 400, "protein": 20, "carb": 50, "fat": 10}'
+    good_cot = '{"reasoning": "exact", "energy": 400, "protein": 20, "carb": 50, "fat": 10}'
+    raw_outputs = [good, good] + ["not valid json"] * 8
+
+    # Judge mean pass rate over the 10-row batch is 20.0%.
+    judge_passes = [
+        judge.get_assert(
+            raw,
+            {
+                "vars": {
+                    "expected_energy": row["energy"],
+                    "expected_protein": row["protein"],
+                    "expected_carb": row["carb"],
+                    "expected_fat": row["fat"],
+                }
+            },
+        )["pass"]
+        for row, raw in zip(rows, raw_outputs, strict=True)
+    ]
+    assert 100.0 * sum(judge_passes) / len(rows) == pytest.approx(20.0)
+
+    # Base runner
+    base_iter = iter(raw_outputs)
+    monkeypatch.setattr(runner, "load_split", lambda split, max_rows: rows)
+    monkeypatch.setattr(runner, "_post_json", lambda url, payload, timeout=120: {"response": next(base_iter)})
+    monkeypatch.setattr(sys, "argv", ["nutribench_runner.py", "--max-rows", "10"])
+    assert runner.main() == 0
+    base_out = capsys.readouterr().out
+    assert "parse rate: 20.0%  (2/10)" in base_out
+    assert "energy     20.0%" in base_out
+
+    # CoT runner
+    cot_iter = iter([good_cot, good_cot] + ["not valid json"] * 8)
+    monkeypatch.setattr(cot_runner, "load_split", lambda split, max_rows: rows)
+    monkeypatch.setattr(
+        cot_runner, "_post_json", lambda url, payload, timeout=300: {"response": next(cot_iter)}
+    )
+    monkeypatch.setattr(sys, "argv", ["nutribench_runner_cot.py", "--max-rows", "10"])
+    assert cot_runner.main() == 0
+    cot_out = capsys.readouterr().out
+    assert "parse rate: 20.0%  (2/10)" in cot_out
+    assert "energy     20.0%" in cot_out
+
+    # RAG runner
+    rag_iter = iter(raw_outputs)
+    monkeypatch.setattr(rag_runner, "load_split", lambda split, max_rows: rows)
+    monkeypatch.setattr(rag_runner, "retrieve_for_row", lambda desc: ([], []))
+    monkeypatch.setattr(
+        rag_runner, "_post_json", lambda url, payload, timeout=180: {"response": next(rag_iter)}
+    )
+    monkeypatch.setattr(sys, "argv", ["nutribench_runner_rag.py", "--max-rows", "10"])
+    assert rag_runner.main() == 0
+    rag_out = capsys.readouterr().out
+    assert "parse rate: 20.0%  (2/10)" in rag_out
+    assert "energy     20.0%" in rag_out
+
+
+def test_local_runners_handle_missing_null_string_nan_inf_without_crashing_or_poisoning(monkeypatch, capsys):
+    import nutribench_runner_cot as cot_runner
+    import nutribench_runner_rag as rag_runner
+
+    rows = [
+        {"meal_description": "water", "energy": 0.0, "protein": 0.0, "carb": 0.0, "fat": 0.0},
+        {"meal_description": "meal", "energy": 400.0, "protein": 20.0, "carb": 50.0, "fat": 10.0},
+    ]
+    responses = [
+        '{"energy": null, "protein": "zero", "carb": NaN}',
+        '{"energy": 400, "protein": 20, "carb": Infinity, "fat": -5.0}',
+    ]
+
+    for mod, argv in (
+        (runner, ["nutribench_runner.py", "--max-rows", "2"]),
+        (cot_runner, ["nutribench_runner_cot.py", "--max-rows", "2"]),
+        (rag_runner, ["nutribench_runner_rag.py", "--max-rows", "2"]),
+    ):
+        resp_iter = iter(responses)
+        monkeypatch.setattr(mod, "load_split", lambda split, max_rows: rows)
+        monkeypatch.setattr(
+            mod, "_post_json", lambda url, payload, timeout=120, it=resp_iter: {"response": next(it)}
+        )
+        if mod is rag_runner:
+            monkeypatch.setattr(mod, "retrieve_for_row", lambda desc: ([], []))
+        monkeypatch.setattr(sys, "argv", argv)
+        assert mod.main() == 0
+        out = capsys.readouterr().out
+        summary = out.split("pass rate by axis", 1)[1]
+        assert "nan" not in summary.lower()
+        assert "inf" not in summary.lower()
+        assert "N/A" in out
+        # Row 1 has invalid axes at actual == 0 (all fail); row 2 passes energy & protein only -> 50.0%
+        assert "energy     50.0%   MAE=0.0   MAPE=0.0%" in out
+        assert "protein    50.0%   MAE=0.0   MAPE=0.0%" in out
+        assert "carb        0.0%   MAE=0.0   MAPE=0.0%" in out
+        assert "fat         0.0%   MAE=15.0   MAPE=150.0%" in out
+
+
+def test_load_split_orders_deterministically_before_limit(monkeypatch, tmp_path):
+    import duckdb
+
+    parquet_path = tmp_path / "v2" / "train-00000-of-00001.parquet"
+    parquet_path.parent.mkdir(parents=True)
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            """
+            CREATE TABLE meals (
+                meal_description VARCHAR,
+                carb DOUBLE,
+                fat DOUBLE,
+                energy DOUBLE,
+                protein DOUBLE
+            )
+            """
+        )
+        con.executemany(
+            "INSERT INTO meals VALUES (?, ?, ?, ?, ?)",
+            [
+                ("zeta bowl", 40.0, 10.0, 300.0, 15.0),
+                ("alpha bowl", 30.0, 8.0, 250.0, 12.0),
+                ("alpha bowl", 20.0, 5.0, 200.0, 10.0),
+                ("beta bowl", 50.0, 12.0, 400.0, 20.0),
+            ],
+        )
+        con.table("meals").write_parquet(str(parquet_path))
+    finally:
+        con.close()
+
+    monkeypatch.setattr(runner, "NB_DATA", tmp_path)
+    first = runner.load_split("v2", max_rows=3)
+    second = runner.load_split("v2", max_rows=3)
+    assert first == second
+    assert [(r["meal_description"], r["energy"]) for r in first] == [
+        ("alpha bowl", 200.0),
+        ("alpha bowl", 250.0),
+        ("beta bowl", 400.0),
+    ]

@@ -88,3 +88,38 @@ def test_reason_is_ascii():
     # the promptfoo HTML report. Keep it ASCII.
     r = get_assert('{"energy": 400, "protein": 1, "carb": 50, "fat": 10}', CTX)
     r["reason"].encode("ascii")
+
+
+def test_zero_ground_truth_rejects_negative_predictions():
+    assert _within_tol(0.0, 0.0) is True
+    assert _within_tol(0.0, 5.0) is True
+    assert _within_tol(0.0, -0.01) is False
+    assert _within_tol(0.0, -5.0) is False
+
+
+@pytest.mark.parametrize(
+    "raw_output",
+    [
+        '{"energy": 400, "protein": 20, "carb": 50}',
+        '{"energy": 400, "protein": 20, "carb": 50, "fat": null}',
+        '{"energy": 400, "protein": 20, "carb": 50, "fat": "0"}',
+        '{"energy": 400, "protein": 20, "carb": 50, "fat": "twenty"}',
+        '{"energy": 400, "protein": 20, "carb": 50, "fat": NaN}',
+        '{"energy": 400, "protein": 20, "carb": 50, "fat": Infinity}',
+        '{"energy": 400, "protein": 20, "carb": 50, "fat": -Infinity}',
+    ],
+)
+def test_invalid_axis_values_fail_at_zero_ground_truth_and_keep_ascii_reason(raw_output):
+    zero_fat_ctx = {
+        "vars": {
+            "expected_energy": 400.0,
+            "expected_protein": 20.0,
+            "expected_carb": 50.0,
+            "expected_fat": 0.0,
+        }
+    }
+    r = get_assert(raw_output, zero_fat_ctx)
+    assert r["pass"] is False
+    assert r["score"] == pytest.approx(0.75)
+    r["reason"].encode("ascii")
+    assert "f=X(" in r["reason"]

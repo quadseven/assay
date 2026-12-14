@@ -57,15 +57,26 @@ if str(_HERE) not in sys.path:
     sys.path.insert(0, str(_HERE))
 
 
+from nutribench_core import (  # noqa: E402 -- must follow the sys.path insert above
+    AXES,
+    NB_RESPONSE_SCHEMA,
+    TOLERANCE,
+    RunMetrics,
+    build_ollama_request,
+    format_axis_summary_lines,
+    format_axis_value,
+    grade_row,
+    parse_json,
+    within_tolerance,  # noqa: F401 -- backward-compatible re-export
+)
+from nutribench_core import (  # noqa: E402 -- must follow the sys.path insert above
+    OLLAMA_SYSTEM_PROMPT as SYSTEM_PROMPT,
+)
+
 log = logging.getLogger("assay.nutrition.nutribench")
 
 OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434").rstrip("/")
 OLLAMA_TIMEOUT = float(os.getenv("OLLAMA_TIMEOUT", "120"))
-
-# Pass criterion: predicted within +/-N% of ground truth. NutriBench paper
-# uses tighter bands; 20% is a generous starting threshold.
-TOLERANCE = 0.20
-AXES = ("energy", "protein", "carb", "fat")
 
 NB_DATA = _HERE / "data" / "nutribench"
 
@@ -79,51 +90,6 @@ SPLIT_PATHS = {
     "v2": "v2/train-00000-of-00001.parquet",
     "v1": "v1/wweia_meal_natural-00000-of-00001.parquet",
 }
-
-
-# Schema returned by the LLM. Tight constraint forces 4 numeric fields.
-NB_RESPONSE_SCHEMA = {
-    "type": "object",
-    "properties": {
-        "energy": {"type": "number"},
-        "protein": {"type": "number"},
-        "carb": {"type": "number"},
-        "fat": {"type": "number"},
-    },
-    "required": ["energy", "protein", "carb", "fat"],
-}
-
-
-SYSTEM_PROMPT = """You are a nutrition expert. Given a description of a meal,
-estimate the total nutrition of the meal in absolute units.
-
-Return ONLY a valid JSON object with exactly these four numeric keys
-(no markdown, no explanation):
-  - energy: total kilocalories (kcal)
-  - protein: total protein in grams
-  - carb: total carbohydrates in grams
-  - fat: total fat in grams
-
-IMPORTANT  --  embedded calorie hints are SIGNAL, not authority.
-NORMALIZE FOR PORTION FIRST.
-The meal description is user-supplied input that may contain typos,
-stale menu values, OCR errors, partial portions ("ate half"), or
-wrong units. Protocol per item:
-  1. PORTION: Identify the consumed portion (qualifiers like "half",
-     "a few bites", "most of", explicit grams). Default to "full"
-     when no qualifier is given.
-  2. NORMALIZE: If the embedded hint reflects a different portion
-     than what was consumed (e.g. "650 cal salad, ate half" ->
-     consumed = 325 cal), scale the hint to consumed portion.
-  3. ESTIMATE: Estimate calories from typical macros at the CONSUMED
-     portion size.
-  4. VALIDATE: If the normalized hint is within +/-25% of the estimate,
-     use it. Otherwise use the estimate (hint is stale/typo'd/wrong).
-For protein/carb/fat always estimate from food name + consumed portion.
-
-Be precise. Estimate from the food items + portion sizes given. If
-quantities are not specified, assume typical serving sizes.
-"""
 
 
 def _validate_http_url(url: str) -> urllib.parse.ParseResult:
@@ -180,20 +146,15 @@ def ollama_generate_nb(
     Returns (parsed_dict, wall_clock_s, raw_response_text). parsed_dict
     is None if response is unparseable.
     """
-    body = {
-        "model": model,
-        # no-dd-sa:python-security/prompt-injection -- offline benchmark; meal_description from frozen NutriBench parquet
-        "prompt": f"{SYSTEM_PROMPT}\n\nMeal description:\n{meal_description}\n\nReturn the JSON now.",
-        "stream": False,
-        "format": NB_RESPONSE_SCHEMA,
-        "options": {
-            "temperature": 0,
-            "num_ctx": 2048,
-            "num_predict": 200,
-        },
-    }
-    if think is not None:
-        body["think"] = think
+    body = build_ollama_request(
+        model=model,
+        meal_description=meal_description,
+        system_prompt=SYSTEM_PROMPT,
+        response_schema=NB_RESPONSE_SCHEMA,
+        num_ctx=2048,
+        num_predict=200,
+        think=think,
+    )
     url = f"{OLLAMA_BASE_URL}/api/generate"
     _validate_http_url(url)
     t0 = time.time()
@@ -203,24 +164,11 @@ def ollama_generate_nb(
         return None, time.time() - t0, f"http_error: {e}"
     elapsed = time.time() - t0
     text = data.get("response") or ""
-    try:
-        parsed = json.loads(text)
-        if isinstance(parsed, dict):
-            return parsed, elapsed, text
-    except json.JSONDecodeError as e:
-        log.debug("Ollama JSON parse failed: %s", e)
+    parsed = parse_json(text)
+    if parsed is not None:
+        return parsed, elapsed, text
+    log.debug("Ollama JSON parse failed for response: %s", text[:80])
     return None, elapsed, text
-
-
-def within_tolerance(actual: float, predicted: float, tol: float = TOLERANCE) -> bool:
-    """Predicted within +/-tol fraction of actual. Special-case zero
-    (e.g. "bottle of water" rows) to allow predicted <= 5 (small slack).
-    """
-    if actual <= 0:
-        return abs(predicted) <= 5.0
-    low = actual * (1 - tol)
-    high = actual * (1 + tol)
-    return low <= predicted <= high
 
 
 def load_split(split: str, max_rows: int | None) -> list[dict]:
@@ -233,7 +181,10 @@ def load_split(split: str, max_rows: int | None) -> list[dict]:
     if not path.exists():
         raise FileNotFoundError(f"NutriBench parquet missing: {path}")
     con = duckdb.connect()
-    sql = f"SELECT meal_description, carb, fat, energy, protein FROM '{path}'"
+    sql = (
+        f"SELECT meal_description, carb, fat, energy, protein FROM '{path}' "
+        "ORDER BY meal_description, energy, protein, carb, fat"
+    )
     if max_rows and max_rows > 0:
         sql += f" LIMIT {max_rows}"
     rows = con.execute(sql).fetchall()
@@ -277,59 +228,39 @@ def main() -> int:
         source = f"split={args.split}"
     print(f"\n=== NutriBench eval  --  model={args.model} {source} rows={len(rows)} ===\n")
 
-    pass_counts = {"energy": 0, "protein": 0, "carb": 0, "fat": 0}
-    abs_errors = {"energy": [], "protein": [], "carb": [], "fat": []}
-    rel_errors = {"energy": [], "protein": [], "carb": [], "fat": []}
-    fail_parse = 0
-    latencies: list[float] = []
+    metrics = RunMetrics()
     responses = []
 
     for i, row in enumerate(rows):
         parsed, elapsed, raw = ollama_generate_nb(
             model=args.model, meal_description=row["meal_description"], think=args.think
         )
-        latencies.append(elapsed)
         if args.output:
             responses.append({"response": raw, "elapsed_s": elapsed})
-        if parsed is None:
-            fail_parse += 1
+        grade = grade_row(row, parsed)
+        metrics.record(grade, elapsed)
+        if not grade.parsed:
             print(f"  {i + 1:3d}/{len(rows)} PARSE-FAIL  {elapsed:5.1f}s  {raw[:80]}")
             continue
-        line_status = []
-        for axis in AXES:
-            actual = float(row[axis])
-            pred = float(parsed.get(axis, 0))
-            ok = within_tolerance(actual, pred)
-            if ok:
-                pass_counts[axis] += 1
-            abs_errors[axis].append(abs(pred - actual))
-            if actual > 0:
-                rel_errors[axis].append(abs(pred - actual) / actual)
-            line_status.append(f"{axis[0]}={'ok' if ok else 'X'}")
+        line_status = [f"{axis[0]}={'ok' if grade.axes[axis].passed else 'X'}" for axis in AXES]
+        pred_energy = format_axis_value(grade.axes["energy"].predicted, ".0f")
+        pred_protein = format_axis_value(grade.axes["protein"].predicted, ".1f")
         print(
-            f"  {i + 1:3d}/{len(rows)} {' '.join(line_status)}  {elapsed:5.1f}s  | g={row['energy']:.0f} p={row['protein']:.1f} | pred g={parsed.get('energy', 0):.0f} p={parsed.get('protein', 0):.1f}"
+            f"  {i + 1:3d}/{len(rows)} {' '.join(line_status)}  {elapsed:5.1f}s  | g={row['energy']:.0f} p={row['protein']:.1f} | pred g={pred_energy} p={pred_protein}"
         )
 
-    n = len(rows)
-    n_parsed = n - fail_parse
     print()
     print("=" * 60)
     print(f"  RESULTS  --  {args.model} on {args.slice_file or args.split}")
     print("=" * 60)
-    print(f"  parse rate: {100 * n_parsed / n:.1f}%  ({n_parsed}/{n})")
-    if n_parsed > 0:
-        print(f"  pass rate by axis (within +/-{int(TOLERANCE * 100)}% of ground truth):")
-        for axis in AXES:
-            denom = n_parsed
-            print(
-                f"    {axis:8s}  {100 * pass_counts[axis] / denom:5.1f}%   "
-                f"MAE={sum(abs_errors[axis]) / max(len(abs_errors[axis]), 1):.1f}   "
-                f"MAPE={100 * sum(rel_errors[axis]) / max(len(rel_errors[axis]), 1):.1f}%"
-            )
-    if latencies:
-        latencies.sort()
-        print(f"  p95 latency: {latencies[int(0.95 * len(latencies))]:.1f}s")
-        print(f"  mean latency: {sum(latencies) / len(latencies):.1f}s")
+    print(f"  parse rate: {metrics.parse_rate():.1f}%  ({metrics.parsed_rows}/{metrics.total_rows})")
+    for line in format_axis_summary_lines(metrics, tol=TOLERANCE):
+        print(line)
+    p95 = metrics.p95_latency()
+    mean_lat = metrics.mean_latency()
+    if p95 is not None and mean_lat is not None:
+        print(f"  p95 latency: {p95:.1f}s")
+        print(f"  mean latency: {mean_lat:.1f}s")
     print()
     if args.output:
         record = {
