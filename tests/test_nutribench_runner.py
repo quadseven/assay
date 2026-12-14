@@ -275,3 +275,46 @@ def test_load_split_orders_deterministically_before_limit(monkeypatch, tmp_path)
         ("alpha bowl", 250.0),
         ("beta bowl", 400.0),
     ]
+
+
+def test_load_split_parameterizes_parquet_path_and_limit(monkeypatch, tmp_path):
+    import duckdb
+
+    filename = "split' OR '1'='1.parquet"
+    parquet_path = tmp_path / filename
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            """
+            CREATE TABLE meals (
+                meal_description VARCHAR,
+                carb DOUBLE,
+                fat DOUBLE,
+                energy DOUBLE,
+                protein DOUBLE
+            )
+            """
+        )
+        con.executemany(
+            "INSERT INTO meals VALUES (?, ?, ?, ?, ?)",
+            [
+                ("zeta bowl", 40.0, 10.0, 300.0, 15.0),
+                ("alpha bowl", 20.0, 5.0, 200.0, 10.0),
+                ("beta bowl", 50.0, 12.0, 400.0, 20.0),
+            ],
+        )
+        con.table("meals").write_parquet(str(parquet_path))
+    finally:
+        con.close()
+
+    monkeypatch.setattr(runner, "NB_DATA", tmp_path)
+    monkeypatch.setitem(runner.SPLIT_PATHS, "quoted", filename)
+
+    limited = runner.load_split("quoted", max_rows=2)
+    assert limited == [
+        {"meal_description": "alpha bowl", "carb": 20.0, "fat": 5.0, "energy": 200.0, "protein": 10.0},
+        {"meal_description": "beta bowl", "carb": 50.0, "fat": 12.0, "energy": 400.0, "protein": 20.0},
+    ]
+
+    all_rows = runner.load_split("quoted", max_rows=None)
+    assert [r["meal_description"] for r in all_rows] == ["alpha bowl", "beta bowl", "zeta bowl"]
