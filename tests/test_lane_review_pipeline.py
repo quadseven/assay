@@ -11,6 +11,7 @@ import os
 import sys
 import textwrap
 import threading
+import time
 import types
 from concurrent.futures import ThreadPoolExecutor
 
@@ -487,3 +488,108 @@ def test_reply_cache_finalizer_closes_handle_without_context_manager(tmp_path):
     del cache
     gc.collect()
     assert handle.closed
+
+
+def test_context_executor_stress_isolates_and_restores_current_run():
+    unset = object()
+    submitters = 4
+    per_submitter = 25
+    start_barrier = threading.Barrier(submitters, timeout=5)
+
+    def check_task(expected, should_fail):
+        before = getattr(lr_pipeline._CURRENT, "run", unset)
+        time.sleep(0)
+        after = getattr(lr_pipeline._CURRENT, "run", unset)
+        if before is not expected or after is not expected:
+            raise AssertionError(f"context mismatch: expected={expected!r} before={before!r} after={after!r}")
+        if should_fail:
+            raise RuntimeError("expected task failure")
+        return before, after
+
+    def submit_batch(pool, sid):
+        start_barrier.wait()
+        submitted = []
+        try:
+            for idx in range(per_submitter):
+                expected = unset if idx % 4 == 0 else object()
+                should_fail = idx % 5 == 0
+                if expected is unset:
+                    if hasattr(lr_pipeline._CURRENT, "run"):
+                        del lr_pipeline._CURRENT.run
+                else:
+                    lr_pipeline._CURRENT.run = expected
+                submitted.append((pool.submit(check_task, expected, should_fail), expected, should_fail))
+        finally:
+            if hasattr(lr_pipeline._CURRENT, "run"):
+                del lr_pipeline._CURRENT.run
+        return submitted
+
+    with lr_pipeline._ContextThreadPoolExecutor(max_workers=2) as pool:
+        with ThreadPoolExecutor(max_workers=submitters) as callers:
+            batches = [
+                f.result() for f in [callers.submit(submit_batch, pool, sid) for sid in range(submitters)]
+            ]
+
+        for batch in batches:
+            for future, expected, should_fail in batch:
+                if should_fail:
+                    with pytest.raises(RuntimeError, match="expected task failure"):
+                        future.result()
+                else:
+                    assert future.result() == (expected, expected)
+
+        # Verify both reused worker threads have no stale _CURRENT.run when submitted unset.
+        reuse_barrier = threading.Barrier(2, timeout=5)
+
+        def check_clean():
+            reuse_barrier.wait()
+            time.sleep(0)
+            return hasattr(lr_pipeline._CURRENT, "run")
+
+        clean_futures = [pool.submit(check_clean) for _ in range(2)]
+        assert [future.result() for future in clean_futures] == [False, False]
+
+
+def test_reply_cache_stress_serializes_concurrent_put_and_close(tmp_path):
+    path = tmp_path / "replies.jsonl"
+    writer_threads = 4
+    per_writer = 40
+    closer_threads = 2
+    barrier = threading.Barrier(writer_threads + closer_threads, timeout=5)
+    done = threading.Event()
+    cache = lr_pipeline.ReplyCache(path)
+
+    def writer(wid):
+        barrier.wait()
+        for idx in range(per_writer):
+            digest = cache.digest("cave:/v1", [{"role": "user", "content": f"w{wid}-{idx}"}])
+            cache.put(cache.next_key(digest), {"body": {"wid": wid, "idx": idx}, "model": "m1"})
+            time.sleep(0)
+
+    def closer():
+        barrier.wait()
+        while not done.is_set():
+            cache.close()
+            time.sleep(0)
+
+    try:
+        with ThreadPoolExecutor(max_workers=writer_threads + closer_threads) as pool:
+            writer_futures = [pool.submit(writer, wid) for wid in range(writer_threads)]
+            closer_futures = [pool.submit(closer) for _ in range(closer_threads)]
+            for future in writer_futures:
+                future.result()
+            done.set()
+            for future in closer_futures:
+                future.result()
+    finally:
+        cache.close()
+
+    assert cache._file is None
+    assert cache.misses == writer_threads * per_writer
+
+    lines = path.read_text(encoding="utf-8").splitlines()
+    rows = [json.loads(line) for line in lines]
+    assert len(rows) == writer_threads * per_writer
+    assert {(row["body"]["wid"], row["body"]["idx"]) for row in rows} == {
+        (wid, idx) for wid in range(writer_threads) for idx in range(per_writer)
+    }
