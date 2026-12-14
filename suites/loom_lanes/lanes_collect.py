@@ -218,6 +218,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--bot", default=DEFAULT_BOT, help="login of the review bot (default %(default)s)")
     ap.add_argument(
         "--trusted-author",
+        dest="commenter_filter",
+        metavar="AUTHOR",
         action="append",
         default=None,
         help="count only ticket comments by this login; repeatable. Without it any author counts.",
@@ -239,27 +241,27 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
     if args.gh_workers < 1:
         ap.error("--gh-workers must be >= 1")
-    if args.trusted_author and args.all_authors:
+    if args.commenter_filter and args.all_authors:
         ap.error("cannot combine --trusted-author with --all-authors")
 
     if args.rescore:
         saved = json.loads(args.rescore.read_text())
         repos, window, measured = saved["repos"], tuple(saved["window"]), saved["measured"]
         bot = saved.get("bot", args.bot)
-        if args.trusted_author:
-            trusted = set(args.trusted_author)
+        if args.commenter_filter:
+            commenter_filter = set(args.commenter_filter)
         elif args.all_authors:
-            trusted = None
+            commenter_filter = None
         elif "trusted_authors" in saved:
-            raw_trusted = saved["trusted_authors"]
-            if raw_trusted is None:
-                trusted = None
-            elif isinstance(raw_trusted, list) and all(isinstance(a, str) for a in raw_trusted):
-                trusted = set(raw_trusted)
+            raw_filter = saved["trusted_authors"]
+            if raw_filter is None:
+                commenter_filter = None
+            elif isinstance(raw_filter, list) and all(isinstance(a, str) for a in raw_filter):
+                commenter_filter = set(raw_filter)
             else:
                 raise ValueError("saved collection has invalid trusted_authors")
         else:
-            trusted = None
+            commenter_filter = None
             print(
                 "warning: saved collection has no trusted_authors field; scoring without author filtering "
                 "(pass --trusted-author or --all-authors)",
@@ -268,7 +270,7 @@ def main(argv: list[str] | None = None) -> int:
     else:
         if not args.repo:
             ap.error("give at least one --repo, or --rescore")
-        trusted = set(args.trusted_author) if args.trusted_author else None
+        commenter_filter = set(args.commenter_filter) if args.commenter_filter else None
         now = datetime.now(UTC).replace(microsecond=0)
         window = (
             (now - timedelta(days=args.days)).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -289,7 +291,7 @@ def main(argv: list[str] | None = None) -> int:
                     "measured": measured,
                     "window": window,
                     "bot": bot,
-                    "trusted_authors": sorted(trusted) if trusted is not None else None,
+                    "trusted_authors": sorted(commenter_filter) if commenter_filter is not None else None,
                     "repos": repos,
                 },
                 indent=1,
@@ -297,7 +299,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         print(f"raw collection (gitignored): {raw.relative_to(HERE)}", file=sys.stderr)
 
-    doc = lanes_score.publish(repos, window, bot, measured, trusted)
+    doc = lanes_score.publish(repos, window, bot, measured, commenter_filter)
     args.out.write_text(json.dumps(doc, indent=2) + "\n")
     for r in doc["rows"]:
         print(
