@@ -42,14 +42,61 @@ rather than treated as setup noise.
 
 ## Method
 
-`sparkrun` is the fleet's own launcher, so its recipe catalogue is the
-candidate list and its `benchmark` verb is the measurement -- rather than a
-bespoke harness that would measure something subtly different from what
-production runs.
+Internal fleet runs use two tools that do not ship in this repository:
+`sparkrun` (the fleet's launcher, whose recipe catalogue is the candidate list
+and whose `benchmark` verb runs the measurement) and `infra`'s
+`smoke_test_consumers.py` (run before and after each sweep to confirm the six
+real consumer paths recovered -- a run that leaves a consumer down is a failed
+run even if the model measured well).
 
-Before/after each run, `infra`'s `smoke_test_consumers.py` establishes that
-the six real consumer paths recovered. A run that leaves a consumer down is a
-failed run even if the model measured well.
+The standalone harness shipped in this repository splits HTTP IO from contract
+grading across two modules:
+
+- `probe.py` -- the thin HTTP client that sends the `json_object`,
+  `tool_calling`, `vision`, and decode-throughput requests to
+  `/v1/chat/completions` and hands each response body to `contracts.py`.
+- `contracts.py` -- pure, unit-testable contract graders with no IO:
+  `holds_json_object`, `holds_tool_calling`, `holds_vision`, and `qualifies`
+  (which requires every contract to hold rather than averaging a score).
+
+To verify the contract grading rules offline without a model server:
+
+```bash
+uv run pytest tests/test_spark_serving_contracts.py
+```
+
+## Run the probe
+
+After installing dependencies with `uv sync --locked`, run the standalone probe
+against any OpenAI-compatible HTTP endpoint:
+
+```bash
+uv run python suites/spark_serving/probe.py --url http://<host>:<port> --model <served-id>
+# Example using an RFC 5737 documentation address:
+uv run python suites/spark_serving/probe.py --url http://192.0.2.1:8000 --model <served-id>
+```
+
+- `--url` (required): base URL of the served endpoint. Must use the `http://`
+  or `https://` scheme; `_post` rejects any other scheme with `ValueError`.
+- `--model` (required): served model identifier passed in each chat-completions
+  request.
+- Run with `uv run python` (after `uv sync --locked`) rather than bare
+  `python3`: `probe.py` lazily imports `PIL.Image` (`pillow>=10.0` in
+  `pyproject.toml`) to generate the red test PNG for the vision probe outside
+  the vision request's error handler. Without Pillow installed, `--help`
+  succeeds, but running the probe aborts at runtime instead of recording
+  `vision: held=False` against the model.
+
+The probe prints a JSON object to stdout with the following fields:
+
+- `model`: the `--model` value passed on the command line
+- `url`: the `--url` base URL passed on the command line
+- `qualifies`: boolean (`true` only when every contract holds)
+- `contracts`: list of verdict objects (`name`, `held`, `detail`) for
+  `json_object`, `tool_calling`, and `vision`
+- `timings`: wall-clock seconds per contract (`json_object_s`,
+  `tool_calling_s`, `vision_s`) plus decode throughput (`decode_tok_s`,
+  `decode_tokens`)
 
 ## Results
 
