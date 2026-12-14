@@ -487,14 +487,16 @@ def test_guard_catches_missing_suite_entry_and_stale_count(tmp_path: Path):
 
 def test_guard_catches_hygiene_violations_in_suite_readme(tmp_path: Path):
     _build_synthetic_repo(tmp_path)
+    disallowed_repo = "disallowed-example"
+    bad_repo_url = "https://" + "github.com/" + "quadseven" + f"/{disallowed_repo}"
     (tmp_path / "suites" / "alpha" / "README.md").write_text(
-        "# alpha\n\nEm dash \u2014 not allowed.\n+------+\nSee https://github.com/quadseven/private-repo\n",
+        f"# alpha\n\nEm dash \u2014 not allowed.\n+------+\nSee {bad_repo_url}\n",
         encoding="utf-8",
     )
     errors = find_hygiene_errors(tmp_path)
     assert any("non-ASCII" in err for err in errors), errors
     assert any("box art" in err for err in errors), errors
-    assert any("private-repo" in err for err in errors), errors
+    assert any(disallowed_repo in err for err in errors), errors
 
 
 def test_guard_catches_broken_relative_links_and_local_refs(tmp_path: Path):
