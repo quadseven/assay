@@ -327,6 +327,118 @@ def _build_line_index(text: str) -> tuple[list[str], list[int]]:
     return lines, starts
 
 
+class _FileScanState:
+    __slots__ = ("text", "text_len", "path", "lines", "line_starts", "file_hits", "seen")
+
+    def __init__(self, text: str, path: Path) -> None:
+        self.text = text
+        self.text_len = len(text)
+        self.path = path
+        self.lines: list[str] | None = None
+        self.line_starts: list[int] | None = None
+        self.file_hits: list[tuple[int, int, str, str]] = []
+        self.seen: set[tuple[str, int]] = set()
+
+    def ensure_lines(self) -> tuple[list[str], list[int]]:
+        if self.lines is None or self.line_starts is None:
+            self.lines, self.line_starts = _build_line_index(self.text)
+        return self.lines, self.line_starts
+
+    def record_hit(self, entry: _ScanEntry, lineno: int, line: str) -> None:
+        key = (entry.name, lineno)
+        if key in self.seen or _is_own_control_table(entry.name, self.path, lineno):
+            return
+        self.seen.add(key)
+        self.file_hits.append((lineno, entry.index, entry.name, line.strip()[:160]))
+
+
+def _resolve_fallback_rx(entry: _ScanEntry, lazy_local_rx: dict[int, re.Pattern[str]]) -> re.Pattern[str]:
+    if entry.rx is not None:
+        return entry.rx
+    rx = lazy_local_rx.get(entry.index)
+    if rx is None:
+        rx = re.compile(entry.pattern)
+        lazy_local_rx[entry.index] = rx
+    return rx
+
+
+def _scan_lines_with_regex(state: _FileScanState, entry: _ScanEntry, rx: re.Pattern[str]) -> None:
+    file_lines, _ = state.ensure_lines()
+    for lineno, line in enumerate(file_lines, 1):
+        if rx.search(line):
+            state.record_hit(entry, lineno, line)
+
+
+def _scan_local_ascii(state: _FileScanState, entry: _ScanEntry, search_text: str) -> None:
+    needle = entry.anchors[0]
+    start = 0
+    while (pos := search_text.find(needle, start)) != -1:
+        file_lines, starts = state.ensure_lines()
+        line_idx = bisect.bisect_right(starts, pos) - 1
+        state.record_hit(entry, line_idx + 1, file_lines[line_idx])
+        start = starts[line_idx + 1] if line_idx + 1 < len(starts) else state.text_len
+
+
+def _scan_filter(state: _FileScanState, entry: _ScanEntry, search_text: str) -> None:
+    if not any(anchor in search_text for anchor in entry.anchors):
+        return
+    assert entry.rx is not None
+    _scan_lines_with_regex(state, entry, entry.rx)
+
+
+def _confirm_anchored_hit(state: _FileScanState, entry: _ScanEntry, rx: re.Pattern[str], pos: int) -> int:
+    file_lines, starts = state.ensure_lines()
+    line_idx = bisect.bisect_right(starts, pos) - 1
+    lineno = line_idx + 1
+    next_line = starts[line_idx + 1] if line_idx + 1 < len(starts) else state.text_len
+    if (entry.name, lineno) in state.seen:
+        return next_line
+    line = file_lines[line_idx]
+    # Confirm on the single line to reject cross-newline \s matches.
+    if rx.search(line):
+        state.record_hit(entry, lineno, line)
+        return next_line
+    return pos + 1
+
+
+def _scan_anchored_entry(state: _FileScanState, entry: _ScanEntry, search_text: str) -> None:
+    rx = entry.rx
+    assert rx is not None
+    offset = 1 if entry.mode == "email" else 0
+    text = state.text
+    for anchor in entry.anchors:
+        start = 0
+        while (pos := search_text.find(anchor, start)) != -1:
+            match_pos = pos - offset
+            if match_pos < 0 or rx.match(text, match_pos) is None:
+                start = pos + 1
+            else:
+                start = _confirm_anchored_hit(state, entry, rx, pos)
+
+
+def _scan_entry(
+    state: _FileScanState,
+    entry: _ScanEntry,
+    text_lower: str | None,
+    lower_aligned: bool,
+    lazy_local_rx: dict[int, re.Pattern[str]],
+) -> None:
+    if entry.mode == "fallback" or (entry.case_insensitive and not lower_aligned):
+        rx = _resolve_fallback_rx(entry, lazy_local_rx)
+        _scan_lines_with_regex(state, entry, rx)
+        return
+
+    search_text = text_lower if entry.case_insensitive else state.text
+    assert search_text is not None
+
+    if entry.mode == "local_ascii":
+        _scan_local_ascii(state, entry, search_text)
+    elif entry.mode == "filter":
+        _scan_filter(state, entry, search_text)
+    else:
+        _scan_anchored_entry(state, entry, search_text)
+
+
 def _scan_text(
     text: str,
     path: Path,
@@ -340,103 +452,15 @@ def _scan_text(
 
     text_lower = text.lower() if needs_lower else None
     lower_aligned = text_lower is not None and len(text_lower) == len(text)
-    lines: list[str] | None = None
-    line_starts: list[int] | None = None
-    file_hits: list[tuple[int, int, str, str]] = []
-    seen: set[tuple[str, int]] = set()
-    text_len = len(text)
-
-    def ensure_lines() -> tuple[list[str], list[int]]:
-        nonlocal lines, line_starts
-        if lines is None or line_starts is None:
-            lines, line_starts = _build_line_index(text)
-        return lines, line_starts
-
-    def record_hit(entry_idx: int, name: str, lineno: int, line: str) -> None:
-        key = (name, lineno)
-        if key in seen or _is_own_control_table(name, path, lineno):
-            return
-        seen.add(key)
-        file_hits.append((lineno, entry_idx, name, line.strip()[:160]))
+    state = _FileScanState(text, path)
 
     for entry in plan:
-        mode = entry.mode
-        use_fallback = mode == "fallback" or (entry.case_insensitive and not lower_aligned)
+        _scan_entry(state, entry, text_lower, lower_aligned, lazy_local_rx)
 
-        if use_fallback:
-            rx = entry.rx
-            if rx is None:
-                rx = lazy_local_rx.get(entry.index)
-                if rx is None:
-                    rx = re.compile(entry.pattern)
-                    lazy_local_rx[entry.index] = rx
-            file_lines, _ = ensure_lines()
-            for lineno, line in enumerate(file_lines, 1):
-                if rx.search(line):
-                    record_hit(entry.index, entry.name, lineno, line)
-            continue
-
-        search_text = text_lower if entry.case_insensitive else text
-        assert search_text is not None
-
-        if mode == "local_ascii":
-            needle = entry.anchors[0]
-            start = 0
-            while True:
-                pos = search_text.find(needle, start)
-                if pos == -1:
-                    break
-                file_lines, starts = ensure_lines()
-                line_idx = bisect.bisect_right(starts, pos) - 1
-                record_hit(entry.index, entry.name, line_idx + 1, file_lines[line_idx])
-                start = starts[line_idx + 1] if line_idx + 1 < len(starts) else text_len
-            continue
-
-        rx = entry.rx
-        assert rx is not None
-
-        if mode == "filter":
-            if not any(anchor in search_text for anchor in entry.anchors):
-                continue
-            file_lines, _ = ensure_lines()
-            for lineno, line in enumerate(file_lines, 1):
-                if rx.search(line):
-                    record_hit(entry.index, entry.name, lineno, line)
-            continue
-
-        # "prefix" and "email" modes
-        is_email = mode == "email"
-        for anchor in entry.anchors:
-            start = 0
-            while True:
-                pos = search_text.find(anchor, start)
-                if pos == -1:
-                    break
-                if is_email:
-                    if pos == 0 or rx.match(text, pos - 1) is None:
-                        start = pos + 1
-                        continue
-                elif rx.match(text, pos) is None:
-                    start = pos + 1
-                    continue
-                file_lines, starts = ensure_lines()
-                line_idx = bisect.bisect_right(starts, pos) - 1
-                lineno = line_idx + 1
-                line = file_lines[line_idx]
-                if (entry.name, lineno) in seen:
-                    start = starts[line_idx + 1] if line_idx + 1 < len(starts) else text_len
-                    continue
-                # Confirm on the single line to reject cross-newline \s matches.
-                if rx.search(line):
-                    record_hit(entry.index, entry.name, lineno, line)
-                    start = starts[line_idx + 1] if line_idx + 1 < len(starts) else text_len
-                else:
-                    start = pos + 1
-
-    if not file_hits:
+    if not state.file_hits:
         return []
-    file_hits.sort()
-    return [(name, rel, lineno, snippet) for lineno, _, name, snippet in file_hits]
+    state.file_hits.sort()
+    return [(name, rel, lineno, snippet) for lineno, _, name, snippet in state.file_hits]
 
 
 def scan_tree(root: Path, patterns, only: set[str] | None = None):
