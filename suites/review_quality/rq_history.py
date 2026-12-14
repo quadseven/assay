@@ -12,11 +12,17 @@ from __future__ import annotations
 
 import hashlib
 import json
-import subprocess
+import sys
 from collections.abc import Callable
 from pathlib import Path
 
 import rq_corpus
+
+_TOOLS = str(Path(__file__).resolve().parents[2] / "tools")
+if _TOOLS not in sys.path:
+    sys.path.insert(0, _TOOLS)
+
+import gh_client  # noqa: E402
 
 SIZE = "hist"
 PR_REVIEW = Path(__file__).resolve().parent.parent / "pr_review"
@@ -48,21 +54,51 @@ def to_case(raw: dict, diff: str) -> rq_corpus.Case:
     )
 
 
-def gh_diff(repo: str, pr: int) -> str:
-    """The pull request's unified diff, read with the GitHub CLI."""
-    out = subprocess.run(  # noqa: S603 - fixed argv, no shell
-        ["gh", "api", f"repos/{repo}/pulls/{pr}", "-H", "Accept: application/vnd.github.diff"],  # noqa: S607
-        capture_output=True,
-        text=True,
-        check=True,
+def gh_diff(
+    repo: str,
+    pr: int,
+    *,
+    cache: gh_client.DiskCache | None = None,
+    no_cache: bool = False,
+) -> str:
+    """The pull request's unified diff, read with the GitHub CLI (retried and cached)."""
+    disk = cache if cache is not None else gh_client.DiskCache()
+    return disk.get_or_fetch(
+        ("rq_history.gh_diff", repo, str(pr)),
+        lambda: gh_client.gh(
+            "api",
+            f"repos/{repo}/pulls/{pr}",
+            "-H",
+            "Accept: application/vnd.github.diff",
+        ),
+        no_cache=no_cache,
     )
-    return out.stdout
 
 
-def load_cases(fetch: Callable[[str, int], str] = gh_diff) -> list[rq_corpus.Case]:
+def load_cases(
+    fetch: Callable[[str, int], str] | None = None,
+    *,
+    gh_workers: int = gh_client.DEFAULT_WORKERS,
+    no_cache: bool = False,
+    cache: gh_client.DiskCache | None = None,
+) -> list[rq_corpus.Case]:
     """Every case in the frozen pr_review corpus, with its diff from `fetch`."""
     recorded = SIDECAR.read_text(encoding="utf-8").split()[0]
     if hashlib.sha256(CASES.read_bytes()).hexdigest() != recorded:
         raise CorpusDrift(f"{CASES} does not match {SIDECAR}")
     raws = json.loads(CASES.read_text(encoding="utf-8"))["cases"]
-    return [to_case(raw, fetch(raw["repo"], int(raw["pr"]))) for raw in raws]
+    if fetch is None:
+        disk = cache if cache is not None else gh_client.DiskCache()
+
+        def _fetch(repo: str, pr: int) -> str:
+            return gh_diff(repo, pr, cache=disk, no_cache=no_cache)
+
+        fetch_fn = _fetch
+    else:
+        fetch_fn = fetch
+    diffs = gh_client.map_bounded(
+        raws,
+        lambda raw: fetch_fn(raw["repo"], int(raw["pr"])),
+        max_workers=gh_workers,
+    )
+    return [to_case(raw, diff) for raw, diff in zip(raws, diffs, strict=True)]

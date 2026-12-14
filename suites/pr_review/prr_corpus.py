@@ -25,12 +25,17 @@ import argparse
 import hashlib
 import json
 import re
-import subprocess
 import sys
-import time
 from pathlib import Path
 
 import prr_diff
+
+_TOOLS = str(Path(__file__).resolve().parents[2] / "tools")
+if _TOOLS not in sys.path:
+    sys.path.insert(0, _TOOLS)
+
+import gh_client  # noqa: E402
+from gh_client import GitHubError  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
 SEEDS = HERE / "seeds.json"
@@ -49,27 +54,17 @@ _REVERT_TITLE = re.compile(r'^Revert "(.+)"\s*$')
 _REVERTS_BODY = re.compile(r"(?i)\bReverts\s+[\w.-]+/[\w.-]+#(\d+)")
 
 
-class GitHubError(RuntimeError):
-    """A read that did not return what was asked for."""
+class CorpusDrift(RuntimeError):
+    """cases.json no longer matches the digest recorded beside it."""
 
 
-_TRANSIENT = re.compile(r"(?i)timeout|timed out|HTTP 50[234]|connection reset|EOF")
+def gh(*args: str, attempts: int = gh_client.DEFAULT_ATTEMPTS) -> str:
+    """Run `gh`; retry transport faults, 5xx, truncated JSON, and rate limits."""
+    return gh_client.gh(*args, attempts=attempts)
 
 
-def gh(*args: str, attempts: int = 4) -> str:
-    """Run `gh`; retry transport faults and 5xx, never a 4xx."""
-    for attempt in range(1, attempts + 1):
-        proc = subprocess.run(["gh", *args], capture_output=True, text=True)
-        if proc.returncode == 0:
-            return proc.stdout
-        if attempt == attempts or not _TRANSIENT.search(proc.stderr):
-            break
-        time.sleep(2 * attempt)
-    raise GitHubError(f"gh {' '.join(args[:3])} failed: {proc.stderr.strip()[:300]}")
-
-
-def gh_json(*args: str):
-    return json.loads(gh(*args) or "null")
+def gh_json(*args: str, attempts: int = gh_client.DEFAULT_ATTEMPTS):
+    return gh_client.gh_json(*args, attempts=attempts)
 
 
 def is_private(repo: str) -> bool:
@@ -262,6 +257,13 @@ def fingerprint(path: Path = CASES) -> str:
 
 def recorded_fingerprint() -> str:
     return SIDECAR.read_text(encoding="utf-8").split()[0]
+
+
+def verify(path: Path | None = None) -> None:
+    """Raise CorpusDrift when the frozen public corpus drifts from corpus.sha256."""
+    target = CASES if path is None else path
+    if target == CASES and fingerprint(target) != recorded_fingerprint():
+        raise CorpusDrift(f"{target} does not match {SIDECAR}")
 
 
 def load(path: Path = CASES) -> list[dict]:
