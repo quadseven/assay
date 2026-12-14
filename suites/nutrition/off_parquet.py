@@ -140,8 +140,9 @@ def _ensure_parquet_exists() -> bool:
         return False
     raise FileNotFoundError(
         f"OFF parquet missing at {PARQUET_PATH}. RAG evaluation requires the "
-        f"6.9GB OFF dump. Pull via `suites/nutrition/data/README.md` "
-        f"recipe, or set OFF_PARQUET_OPTIONAL=1 to silently degrade."
+        f"6.9GB Open Food Facts `openfoodfacts/product-database` `food` split "
+        f"parquet (set OFF_PARQUET_PATH or see `suites/nutrition/README.md`), "
+        f"or set OFF_PARQUET_OPTIONAL=1 to silently degrade."
     )
 
 

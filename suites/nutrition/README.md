@@ -46,7 +46,7 @@ the published numbers.
 | `nutribench_provider.py` | promptfoo provider dispatching to any of the above |
 | `nutribench_judge.py` | the grading rule; pure, 10 unit tests |
 | `off_parquet.py` | Open Food Facts retriever, DuckDB over a local parquet dump |
-| `off_retriever.py` | live Open Food Facts API fallback (`OFF_USE_API=1`) |
+| `off_retriever.py` | standalone Open Food Facts API client and `Product` dataclass module |
 
 ## Results
 
@@ -161,12 +161,27 @@ to learn from N=1. See [`notes/realworld_meals.md`](notes/realworld_meals.md).
 
 ## Running it
 
+The frozen 30-row CSV (`eval_prompts_nutribench.csv`) and the promptfoo matrix
+need no parquet downloads. To run against the full NutriBench splits or the
+retrieval arm, download the benchmark corpora locally (`suites/*/data/*` is
+gitignored so downloaded parquet dumps are never committed):
+
+- **NutriBench** ([`dongx1997/NutriBench`](https://huggingface.co/datasets/dongx1997/NutriBench),
+  CC-BY-NC-SA-4.0, not redistributed here): place the split parquet files under
+  `suites/nutrition/data/nutribench/` (for example,
+  `suites/nutrition/data/nutribench/v2/train-00000-of-00001.parquet` for `--split v2`,
+  or the `v1/*.parquet` files for `--split v1/...`).
+- **Open Food Facts** ([`openfoodfacts/product-database`](https://huggingface.co/datasets/openfoodfacts/product-database),
+  `food` split, ODbL, ~6.9GB): place the parquet dump at
+  `suites/nutrition/data/food.parquet`, or set `OFF_PARQUET_PATH` to your local
+  parquet path.
+
 ```bash
 # From the repo root, once:
 uv sync
 
-# Base arm, 5 rows, any Ollama host. Needs the NutriBench parquet
-# (see data/README.md).
+# Base arm, 5 rows, any Ollama host. Needs the NutriBench parquet under
+# suites/nutrition/data/nutribench/ (see above).
 cd suites/nutrition
 OLLAMA_BASE_URL=http://localhost:11434 \
   uv run python nutribench_runner.py --model llama3.2:3b --split v2 --max-rows 5
@@ -176,7 +191,8 @@ OLLAMA_BASE_URL=http://localhost:11434 OLLAMA_TIMEOUT=120 \
   uv run python nutribench_runner.py --model nemotron-3-nano:30b-a3b-q4_K_M \
     --no-think --slice-file eval_prompts_nutribench.csv --output results/reproduction.json
 
-# Retrieval arm. Additionally needs the 6.9GB Open Food Facts parquet.
+# Retrieval arm. Additionally needs the Open Food Facts `food` split parquet
+# at suites/nutrition/data/food.parquet (or set OFF_PARQUET_PATH).
 OLLAMA_BASE_URL=http://localhost:11434 \
   uv run python nutribench_runner_rag.py --model nemotron-3-nano:30b-a3b-q4_K_M --split v2 --max-rows 30
 
@@ -224,9 +240,10 @@ npx --yes promptfoo@0.121.11 view      # browser report
 | `promptfooconfig_nutribench_full.yaml` | adds OpenRouter free-tier cells; needs more keys. |
 | `promptfooconfig_realworld.yaml` | same cells against the real-world corpus. |
 
-Set `DD_LLMOBS_ENABLED=1` (with `assay[llmobs]` installed) to emit Datadog LLM
-Observability spans per cell. Every import of it is behind that check, so the
-suite runs without it.
+Set `DD_LLMOBS_ENABLED=1` after installing the optional extra
+(`uv sync --extra llmobs`, or run via `uv run --extra llmobs`) to emit Datadog
+LLM Observability spans per cell. Every import of it is behind that check, so
+the suite runs without it.
 
 ## Reading the caveats
 
