@@ -484,3 +484,40 @@ def test_search_many_matches_sequential_search_with_regex_metacharacters(monkeyp
     assert [p.barcode for p in batched["chicken+drumstick"]] == ["3003"]
     assert [p.barcode for p in batched["oat|barley"]] == ["3005"]
     assert [p.barcode for p in batched["a.b*"]] == ["3007"]
+
+
+def test_missing_parquet_error_message_and_optional_fallback(monkeypatch, tmp_path):
+    missing_path = tmp_path / "missing_food.parquet"
+    monkeypatch.setattr(off_parquet, "PARQUET_PATH", missing_path)
+    monkeypatch.delenv("OFF_PARQUET_OPTIONAL", raising=False)
+
+    with pytest.raises(FileNotFoundError) as exc_info:
+        off_parquet.search("chicken", k=5)
+
+    message = str(exc_info.value)
+    assert str(missing_path) in message
+    assert "openfoodfacts/product-database" in message
+    assert "OFF_PARQUET_PATH" in message
+    assert "suites/nutrition/README.md" in message
+    assert "OFF_PARQUET_OPTIONAL=1" in message
+    assert "data/README.md" not in message
+
+    monkeypatch.setenv("OFF_PARQUET_OPTIONAL", "1")
+    assert off_parquet.search("chicken", k=5) == []
+
+
+def test_nutrition_readme_has_no_stale_setup_references():
+    readme = (Path(__file__).resolve().parent.parent / "suites" / "nutrition" / "README.md").read_text(
+        encoding="utf-8"
+    )
+    assert "data/README.md" not in readme
+    assert "OFF_USE_API" not in readme
+    assert "assay[llmobs]" not in readme
+
+    assert "dongx1997/NutriBench" in readme
+    assert "suites/nutrition/data/nutribench/" in readme
+    assert "openfoodfacts/product-database" in readme
+    assert "suites/nutrition/data/food.parquet" in readme
+    assert "OFF_PARQUET_PATH" in readme
+    assert "uv sync --extra llmobs" in readme
+    assert "uv run --extra llmobs" in readme
