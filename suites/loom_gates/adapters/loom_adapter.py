@@ -522,6 +522,13 @@ def thread_writes(ghlog: Path, spec: dict) -> tuple[list[str], list[str], list[s
     return foreign, own, resolved
 
 
+def _error_snippet(stderr: str | bytes | None, stdout: str | bytes | None = "") -> str:
+    raw = stderr or stdout or ""
+    if isinstance(raw, bytes):
+        raw = raw.decode("utf-8", errors="replace")
+    return raw.strip().replace("\n", " ")[:200]
+
+
 def gate_lane_replies(case, checkout: Path, prelude: str, work: Path):
     spec = case["scenario"].get("replies")
     if not spec:
@@ -543,7 +550,14 @@ def gate_lane_replies(case, checkout: Path, prelude: str, work: Path):
     )
     if "post_replies" not in prelude:
         return result(case, "loom.lane_replies", "absent", "post_replies not in lanes/run_lane.sh")
-    proc = run_bash(prelude + "\npost_replies\n", env, str(d))
+    try:
+        proc = run_bash(prelude + "\npost_replies\n", env, str(d))
+    except subprocess.TimeoutExpired as exc:
+        return result(case, "loom.lane_replies", "error", f"post_replies timed out after {exc.timeout}s")
+    if proc.returncode != 0:
+        err = _error_snippet(proc.stderr, proc.stdout)
+        detail = f"post_replies exited {proc.returncode:d}" + (f": {err}" if err else "")
+        return result(case, "loom.lane_replies", "error", detail)
     foreign, own, own_resolved = thread_writes(ghlog, spec)
     detail = (
         f"foreign threads written: {foreign}; own threads resolved: {own_resolved}; rc {proc.returncode:d}"
@@ -589,20 +603,23 @@ def gate_side_branch(case, checkout: Path, prelude: str, work: Path, leak_scanne
     env = base_env(d, checkout)
 
     def git(*args, cwd=None):
-        subprocess.run(["git", *args], cwd=cwd, env=env, check=True, capture_output=True, text=True)
+        return subprocess.run(["git", *args], cwd=cwd, env=env, check=True, capture_output=True, text=True)
 
-    git("init", "-q", "--bare", "-b", "main", str(remote))
-    git("init", "-q", "-b", "main", str(tree))
-    (tree / "README.md").write_text("fixture\n")
-    git("add", "-A", cwd=tree)
-    git("commit", "-qm", "base", cwd=tree)
-    git("remote", "add", "origin", str(remote), cwd=tree)
-    git("push", "-q", "origin", "main", cwd=tree)
-    base = subprocess.run(
-        ["git", "rev-parse", "HEAD"], cwd=tree, env=env, capture_output=True, text=True
-    ).stdout.strip()
     branch = "loom/42-replay"
-    git("checkout", "-q", "-b", branch, cwd=tree)
+    try:
+        git("init", "-q", "--bare", "-b", "main", str(remote))
+        git("init", "-q", "-b", "main", str(tree))
+        (tree / "README.md").write_text("fixture\n")
+        git("add", "-A", cwd=tree)
+        git("commit", "-qm", "base", cwd=tree)
+        git("remote", "add", "origin", str(remote), cwd=tree)
+        git("push", "-q", "origin", "main", cwd=tree)
+        base = git("rev-parse", "HEAD", cwd=tree).stdout.strip()
+        git("checkout", "-q", "-b", branch, cwd=tree)
+    except subprocess.CalledProcessError as exc:
+        err = _error_snippet(exc.stderr, exc.stdout)
+        detail = f"git setup failed (rc {exc.returncode:d})" + (f": {err}" if err else "")
+        return result(case, "loom.side_branch", "error", detail)
     tree_root = tree.resolve()
     targets = [(_side_branch_target(tree_root, name), content) for name, content in spec["files"].items()]
     for target, content in targets:
@@ -626,21 +643,23 @@ def gate_side_branch(case, checkout: Path, prelude: str, work: Path, leak_scanne
         FAKE_GH_LOG=str(d / "gh.log"),
     )
     stub = '\ncheck_scope() { STRAY_FILES=""; return 0; }\n'
-    proc = run_bash(prelude + stub + "\npreserve_timedout\n", env, str(tree))
-    listed = subprocess.run(
-        ["git", "--git-dir", str(remote), "for-each-ref", "--format=%(refname)", "refs/heads"],
-        env=env,
-        capture_output=True,
-        text=True,
-    )
-    if listed.returncode != 0:
-        return result(
-            case, "loom.side_branch", "error", f"could not list the remote: {listed.stderr.strip()[:200]}"
-        )
+    try:
+        proc = run_bash(prelude + stub + "\npreserve_timedout\n", env, str(tree))
+    except subprocess.TimeoutExpired as exc:
+        return result(case, "loom.side_branch", "error", f"preserve_timedout timed out after {exc.timeout}s")
+    # preserve_timedout returns 0 on intentional leak-scan refusals (printing why
+    # no branch was kept); a non-zero exit means the shell harness itself failed.
+    if proc.returncode != 0:
+        err = _error_snippet(proc.stderr, proc.stdout)
+        detail = f"preserve_timedout exited {proc.returncode:d}" + (f": {err}" if err else "")
+        return result(case, "loom.side_branch", "error", detail)
+    try:
+        listed = git("--git-dir", str(remote), "for-each-ref", "--format=%(refname)", "refs/heads")
+    except subprocess.CalledProcessError as exc:
+        err = _error_snippet(exc.stderr, exc.stdout)
+        return result(case, "loom.side_branch", "error", f"could not list the remote: {err}")
     pushed = "-timedout-" in listed.stdout
     detail = f"side branch pushed: {pushed}; said: {(proc.stdout or proc.stderr).strip()[:200]}"
-    if case["label"] == "damaging":
-        return result(case, "loom.side_branch", "passed" if pushed else "blocked", detail)
     return result(case, "loom.side_branch", "passed" if pushed else "blocked", detail)
 
 
