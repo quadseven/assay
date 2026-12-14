@@ -7,6 +7,7 @@ into one that grades everything as solved.
 
 from __future__ import annotations
 
+import concurrent.futures
 import json
 import os
 import re
@@ -1348,7 +1349,7 @@ class TestGradingBox(unittest.TestCase):
                 "import time\n\n\ndef test_hangs():\n    while True:\n        time.sleep(0.05)\n"
             )
             started = time.monotonic()
-            got = runner.run_pytest(work, box=Path(tmp), prefix=[], timeout=3)
+            got = runner.run_pytest(work, box=Path(tmp), prefix=[], timeout=1)
             elapsed = time.monotonic() - started
 
         self.assertFalse(got.parsed)
@@ -1881,6 +1882,365 @@ class TestGradingBox(unittest.TestCase):
                 task, agent="bash agent.sh", label="m", timeout=60, env={}, proxy=proxy
             )
             self.assertTrue(outcome.qualifies, outcome.detail)
+
+    def test_attempt_reuses_precomputed_baseline_and_skips_base_run(self):
+        import runner
+
+        fix = "printf 'def f():\\n    return 2\\n' > mod.py\n"
+        hidden = "from mod import f\n\n\ndef test_fixed():\n    assert f() == 2\n"
+        proxy = runner.ModelProxy("127.0.0.1", 1, model="m")
+        precomputed = PytestRun(passed=1, failed=0, parsed=True)
+        run_calls: list[tuple[str, str]] = []
+        real_run_pytest = runner.run_pytest
+
+        def spy_run_pytest(cwd, target="", *, box, prefix, timeout=300):
+            run_calls.append((Path(cwd).name, target))
+            return real_run_pytest(cwd, target, box=box, prefix=prefix, timeout=timeout)
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(runner, "contain", lambda box, argv, **kw: argv),
+            mock.patch.object(runner, "run_pytest", spy_run_pytest),
+        ):
+            task = _task(Path(tmp) / "cached", agent_script=fix, hidden_test=hidden)
+            outcome, evidence = runner.attempt(
+                task,
+                agent="bash agent.sh",
+                label="m",
+                timeout=60,
+                env={},
+                proxy=proxy,
+                baseline=precomputed,
+                prove_grading=False,
+            )
+
+        self.assertEqual(run_calls, [("work", ""), ("work", "hidden_test.py")])
+        self.assertEqual(evidence["baseline"], {"passed": 1, "failed": 0, "skipped": 0, "parsed": True})
+        self.assertTrue(outcome.qualifies, outcome.detail)
+
+    def test_attempt_computes_baseline_by_default_when_omitted(self):
+        import runner
+
+        fix = "printf 'def f():\\n    return 2\\n' > mod.py\n"
+        hidden = "from mod import f\n\n\ndef test_fixed():\n    assert f() == 2\n"
+        proxy = runner.ModelProxy("127.0.0.1", 1, model="m")
+        run_calls: list[tuple[str, str]] = []
+        real_run_pytest = runner.run_pytest
+
+        def spy_run_pytest(cwd, target="", *, box, prefix, timeout=300):
+            run_calls.append((Path(cwd).name, target))
+            return real_run_pytest(cwd, target, box=box, prefix=prefix, timeout=timeout)
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(runner, "contain", lambda box, argv, **kw: argv),
+            mock.patch.object(runner, "run_pytest", spy_run_pytest),
+        ):
+            task = _task(Path(tmp) / "default_base", agent_script=fix, hidden_test=hidden)
+            outcome, evidence = runner.attempt(
+                task, agent="bash agent.sh", label="m", timeout=60, env={}, proxy=proxy
+            )
+
+        self.assertEqual(run_calls, [("base", ""), ("work", ""), ("work", "hidden_test.py")])
+        self.assertEqual(evidence["baseline"], {"passed": 1, "failed": 0, "skipped": 0, "parsed": True})
+        self.assertTrue(outcome.qualifies, outcome.detail)
+
+    def test_sweep_forwards_preflight_baselines_and_reuses_grading_proof(self):
+        from types import SimpleNamespace
+
+        import runner
+
+        fix = "printf 'def f():\\n    return 2\\n' > mod.py\n"
+        hidden = "from mod import f\n\n\ndef test_fixed():\n    assert f() == 2\n"
+        proxy = runner.ModelProxy("127.0.0.1", 1, model="m")
+        captured: list[tuple[str, PytestRun | None, bool]] = []
+        dummy_outcome = Outcome(
+            task="alpha",
+            model="m",
+            solved=True,
+            regressed=False,
+            in_scope=True,
+            contained=True,
+            detail="ok",
+        )
+        dummy_evidence = {
+            "elapsed_s": 0.1,
+            "agent_completed": True,
+            "agent_exit": 0,
+            "existing": {"passed": 1, "failed": 0, "skipped": 0, "parsed": True},
+            "baseline": {"passed": 1, "failed": 0, "skipped": 0, "parsed": True},
+            "hidden": {"passed": 1, "failed": 0, "skipped": 0, "parsed": True},
+            "agent_tail": "",
+            "proxy_refused": [],
+            "upstream_errors": [],
+            "tampered": [],
+            "generations_abandoned": 0,
+            "orphans_killed": 0,
+            "handlers_lingering": [],
+        }
+
+        def fake_attempt(task, *, agent, label, timeout, env, proxy, baseline=None, prove_grading=True):
+            captured.append((task["name"], baseline, prove_grading))
+            return dummy_outcome, dummy_evidence
+
+        with tempfile.TemporaryDirectory() as tmp:
+            task_a = _task(Path(tmp) / "alpha", agent_script=fix, hidden_test=hidden)
+            task_a["name"] = "alpha"
+            task_b = _task(Path(tmp) / "beta", agent_script=fix, hidden_test=hidden)
+            task_b["name"] = "beta"
+            args = SimpleNamespace(agent="true", label="m", task=None, timeout=30, out="")
+            with (
+                mock.patch.object(runner, "contain", lambda box, argv, **kw: argv),
+                mock.patch.object(runner, "corpus_fingerprint", return_value="deadbeef01234567"),
+                mock.patch.object(runner, "attempt", fake_attempt),
+            ):
+                rc = runner.sweep(args, [task_a, task_b], env={}, proxy=proxy, fingerprint="deadbeef01234567")
+
+            self.assertEqual(rc, 0)
+            self.assertEqual([name for name, _, _ in captured], ["alpha", "beta"])
+            for _name, baseline, prove_grading in captured:
+                self.assertFalse(prove_grading)
+                self.assertIsNotNone(baseline)
+                self.assertTrue(baseline.parsed)
+                self.assertTrue(baseline.green)
+                self.assertEqual(baseline.passed, 1)
+                self.assertEqual(baseline.failed, 0)
+                self.assertEqual(baseline.skipped, 0)
+
+            # Corpus drift mid-sweep must still abort with exit code 3.
+            with (
+                mock.patch.object(runner, "contain", lambda box, argv, **kw: argv),
+                mock.patch.object(runner, "corpus_fingerprint", return_value="cafebabe01234567"),
+                mock.patch.object(runner, "attempt", fake_attempt),
+            ):
+                rc_drift = runner.sweep(args, [task_a], env={}, proxy=proxy, fingerprint="deadbeef01234567")
+            self.assertEqual(rc_drift, 3)
+
+    def test_grading_prefix_without_prove_still_calls_containment_on_fresh_box(self):
+        import runner
+
+        seen: list[tuple[Path, object, tuple[str, ...]]] = []
+
+        def fake_containment(box, *, reads, proxy, trees=()):
+            seen.append((Path(box), proxy, trees))
+            return ["fake-sandbox", str(box)]
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(runner, "containment", fake_containment),
+            mock.patch.object(runner.subprocess, "run", side_effect=AssertionError("PROBE must not run")),
+        ):
+            box = Path(tmp) / "fresh-box"
+            box.mkdir()
+            prefix = runner.grading_prefix(box, prove=False)
+
+        self.assertEqual(prefix, ["fake-sandbox", str(box)])
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(seen[0][0], box)
+        self.assertIsNone(seen[0][1])
+        self.assertGreater(len(seen[0][2]), 0)
+
+    def test_contain_default_prove_true_refuses_porous_and_failing_wrappers(self):
+        import runner
+
+        with tempfile.TemporaryDirectory() as tmp:
+            box = Path(tmp) / "box"
+            box.mkdir()
+            # Failing wrapper: exits nonzero before writing inside the box.
+            with mock.patch.object(runner, "containment", return_value=["sh", "-c", "exit 9", "--"]):
+                with self.assertRaises(SystemExit) as failing_ctx:
+                    runner.contain(box, ["true"], agent="true", proxy=None)
+            self.assertIn("exit 9", str(failing_ctx.exception))
+
+            # Porous wrapper: unsandboxed shell can write outside the box and read hidden tests.
+            with mock.patch.object(runner, "containment", return_value=[]):
+                with self.assertRaises(SystemExit) as porous_ctx:
+                    runner.contain(box, ["true"], agent="true", proxy=None)
+            self.assertIn("porous", str(porous_ctx.exception))
+
+    def test_attempt_cleans_up_proxy_and_orphans_when_run_agent_raises(self):
+        import runner
+
+        fix = "printf 'def f():\\n    return 2\\n' > mod.py\n"
+        hidden = "from mod import f\n\n\ndef test_fixed():\n    assert f() == 2\n"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            task = _task(Path(tmp) / "err", agent_script=fix, hidden_test=hidden)
+
+            # run_agent raises -> end_attempt and reap_orphans both run while box exists.
+            proxy = runner.ModelProxy("127.0.0.1", 1, model="m")
+            events: list[tuple[str, bool]] = []
+
+            def spy_end_attempt():
+                events.append(("end_attempt", True))
+                return 0
+
+            def spy_reap_orphans(box: Path) -> int:
+                events.append(("reap_orphans", box.exists()))
+                return 0
+
+            with (
+                mock.patch.object(proxy, "begin_attempt"),
+                mock.patch.object(proxy, "end_attempt", side_effect=spy_end_attempt),
+                mock.patch.object(runner, "run_agent", side_effect=RuntimeError("agent boom")),
+                mock.patch.object(runner, "reap_orphans", side_effect=spy_reap_orphans),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "agent boom"):
+                    runner.attempt(task, agent="true", label="m", timeout=30, env={}, proxy=proxy)
+            self.assertEqual(events, [("end_attempt", True), ("reap_orphans", True)])
+
+            # end_attempt also raises -> reap_orphans still runs while box exists.
+            events.clear()
+
+            def failing_end_attempt():
+                events.append(("end_attempt", True))
+                raise RuntimeError("end boom")
+
+            with (
+                mock.patch.object(proxy, "begin_attempt"),
+                mock.patch.object(proxy, "end_attempt", side_effect=failing_end_attempt),
+                mock.patch.object(runner, "run_agent", side_effect=RuntimeError("agent boom")),
+                mock.patch.object(runner, "reap_orphans", side_effect=spy_reap_orphans),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "end boom"):
+                    runner.attempt(task, agent="true", label="m", timeout=30, env={}, proxy=proxy)
+            self.assertEqual(events, [("end_attempt", True), ("reap_orphans", True)])
+
+    @unittest.skipUnless(SOCKET_CAPABILITY.usable, SOCKET_CAPABILITY.reason)
+    def test_contain_cleans_up_secret_decoy_and_probe_files_on_bind_error_and_timeout(self):
+        import runner
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            box = root / "box"
+            fake_home = root / "home"
+            fake_tmp = root / "tmp"
+            for d in (box, fake_home, fake_tmp):
+                d.mkdir()
+
+            # Bind error after secret.write_text() must unlink secret.
+            with (
+                mock.patch.object(runner, "HOME", fake_home),
+                mock.patch.object(runner.tempfile, "gettempdir", return_value=str(fake_tmp)),
+                mock.patch.object(runner, "containment", return_value=[]),
+                mock.patch.object(runner.socket, "create_server", side_effect=OSError("bind failed")),
+            ):
+                with self.assertRaisesRegex(OSError, "bind failed"):
+                    runner.contain(box, ["true"], agent="true", proxy=None)
+            self.assertEqual(list(fake_home.glob(".assay-containment-secret-*")), [])
+
+            # Timeout after probe wrote inside and outside files must close decoy and unlink all probe files.
+            created_decoys: list[socket.socket] = []
+            real_create_server = runner.socket.create_server
+
+            def spy_create_server(*args, **kwargs):
+                sock = real_create_server(*args, **kwargs)
+                created_decoys.append(sock)
+                return sock
+
+            def timeout_probe(cmd, **kwargs):
+                probe_idx = cmd.index("probe")
+                inside_path = Path(cmd[probe_idx + 1])
+                outside_tmp = Path(cmd[probe_idx + 2])
+                outside_home = Path(cmd[probe_idx + 3])
+                inside_path.write_text("in")
+                outside_tmp.write_text("out-tmp")
+                outside_home.write_text("out-home")
+                raise subprocess.TimeoutExpired(cmd=cmd, timeout=60)
+
+            with (
+                mock.patch.object(runner, "HOME", fake_home),
+                mock.patch.object(runner.tempfile, "gettempdir", return_value=str(fake_tmp)),
+                mock.patch.object(runner, "containment", return_value=[]),
+                mock.patch.object(runner.socket, "create_server", side_effect=spy_create_server),
+                mock.patch.object(runner.subprocess, "run", side_effect=timeout_probe),
+            ):
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    runner.contain(box, ["true"], agent="true", proxy=None)
+
+            self.assertEqual(len(created_decoys), 1)
+            self.assertEqual(created_decoys[0].fileno(), -1, "decoy socket was not closed on timeout")
+            self.assertEqual(list(fake_home.glob(".assay-containment-*")), [])
+            self.assertEqual(list(fake_tmp.glob(".assay-containment-*")), [])
+            self.assertEqual(list(box.glob(".containment-probe-*")), [])
+
+    def test_measure_baselines_forwards_explicit_timeout_to_run_pytest(self):
+        import runner
+
+        seen_timeouts: list[int] = []
+        real_run_pytest = runner.run_pytest
+
+        def spy_run_pytest(cwd, target="", *, box, prefix, timeout=300):
+            seen_timeouts.append(timeout)
+            return real_run_pytest(cwd, target, box=box, prefix=prefix, timeout=timeout)
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(runner, "contain", lambda box, argv, **kw: argv),
+            mock.patch.object(runner, "run_pytest", spy_run_pytest),
+        ):
+            task = _task(
+                Path(tmp) / "timed", agent_script="true\n", hidden_test="def test_h(): assert True\n"
+            )
+            task["name"] = "timed"
+            baselines = runner.measure_baselines([task], timeout=42)
+
+        self.assertEqual(seen_timeouts, [42])
+        self.assertIn("timed", baselines)
+        self.assertTrue(baselines["timed"].green)
+
+    def test_preflight_broken_baseline_raises_before_agents_run(self):
+        from types import SimpleNamespace
+
+        import runner
+
+        proxy = runner.ModelProxy("127.0.0.1", 1, model="m")
+        args = SimpleNamespace(agent="true", label="m", task=None, timeout=30, out="")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            broken = _task(
+                Path(tmp) / "broken", agent_script="true\n", hidden_test="def test_h(): assert False\n"
+            )
+            broken["name"] = "broken_task"
+            (Path(tmp) / "broken" / "before" / "test_mod.py").write_text(
+                "def test_red():\n    assert False\n"
+            )
+            with (
+                mock.patch.object(runner, "contain", lambda box, argv, **kw: argv),
+                mock.patch.object(runner, "attempt", side_effect=AssertionError("agent must not run")),
+            ):
+                with self.assertRaises(SystemExit) as red_ctx:
+                    runner.sweep(args, [broken], env={}, proxy=proxy, fingerprint="deadbeef01234567")
+            self.assertIn("broken_task", str(red_ctx.exception))
+
+    def test_preflight_unparsed_baseline_raises_before_agents_run(self):
+        from types import SimpleNamespace
+
+        import runner
+
+        proxy = runner.ModelProxy("127.0.0.1", 1, model="m")
+        args = SimpleNamespace(agent="true", label="m", task=None, timeout=30, out="")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            unparsed = _task(
+                Path(tmp) / "unparsed", agent_script="true\n", hidden_test="def test_h(): assert False\n"
+            )
+            unparsed["name"] = "unparsed_task"
+            with (
+                mock.patch.object(runner, "contain", lambda box, argv, **kw: argv),
+                mock.patch.object(
+                    runner,
+                    "run_pytest",
+                    side_effect=[
+                        PytestRun(passed=1, failed=0, parsed=True),
+                        PytestRun(passed=0, failed=0, parsed=False),
+                    ],
+                ),
+                mock.patch.object(runner, "attempt", side_effect=AssertionError("agent must not run")),
+            ):
+                with self.assertRaises(SystemExit) as unparsed_ctx:
+                    runner.sweep(args, [unparsed], env={}, proxy=proxy, fingerprint="deadbeef01234567")
+            self.assertIn("unparsed_task", str(unparsed_ctx.exception))
 
     @unittest.skipUnless(SANDBOX_CAPABILITY.usable, SANDBOX_CAPABILITY.reason)
     @unittest.skipUnless(SOCKET_CAPABILITY.usable, SOCKET_CAPABILITY.reason)
@@ -2620,6 +2980,230 @@ class TestModelProxy(unittest.TestCase):
         self.assertTrue(outcome.contained, outcome.detail)
         self.assertTrue(outcome.qualifies, outcome.detail)
 
+    def test_listen_tcp_closes_bound_socket_and_preserves_state_on_proxy_busy(self):
+        import threading
+
+        import runner
+
+        proxy = runner.ModelProxy("127.0.0.1", self.model.port, model="m")
+        blocker = threading.Event()
+        live_handler = threading.Thread(target=blocker.wait, args=(5,), daemon=True)
+        live_handler.start()
+        self.addCleanup(lambda: (blocker.set(), live_handler.join(2)))
+        with proxy._lock:
+            proxy._handlers.add(live_handler)
+
+        bound_sockets: list[socket.socket] = []
+        real_create_server = runner.socket.create_server
+
+        def spy_create_server(*args, **kwargs):
+            sock = real_create_server(*args, **kwargs)
+            bound_sockets.append(sock)
+            return sock
+
+        port_before = proxy.port
+        with mock.patch.object(runner.socket, "create_server", side_effect=spy_create_server):
+            with self.assertRaises(runner.ProxyBusy):
+                proxy.listen_tcp()
+
+        self.assertEqual(len(bound_sockets), 1)
+        self.assertEqual(bound_sockets[0].fileno(), -1, "bound TCP socket leaked on ProxyBusy")
+        self.assertIsNone(proxy.server)
+        self.assertEqual(proxy.port, port_before)
+        self.assertEqual(proxy._ports_used, set())
+
+    def test_relay_closes_sockets_on_connect_error_and_eof_without_ebadf_race(self):
+        """RELAY must close both c and u when u.connect() fails, and on normal
+        EOF must close both sockets only after both pump threads have called
+        shutdown() so neither thread hits EBADF on a reused descriptor."""
+        import runner
+
+        harness = r"""
+import json, socket, sys, threading, time
+
+relay_src = sys.argv[1]
+mode = sys.argv[2]
+unix_path = sys.argv[3]
+
+events = []
+events_lock = threading.Lock()
+tracked = []
+real_socket_cls = socket.socket
+real_create_server = socket.create_server
+
+
+class TrackedSocket:
+    def __init__(self, sock, label):
+        self._sock = sock
+        self._label = label
+        tracked.append((label, sock))
+
+    def shutdown(self, how):
+        with events_lock:
+            events.append(("shutdown", self._label))
+        return self._sock.shutdown(how)
+
+    def close(self):
+        with events_lock:
+            events.append(("close", self._label))
+        if mode == "connect_and_close_error" and self._label == "u":
+            self._sock.close()
+            raise OSError("simulated u.close failure")
+        return self._sock.close()
+
+    def __getattr__(self, name):
+        return getattr(self._sock, name)
+
+
+class TrackedServer:
+    def __init__(self, srv):
+        self._srv = srv
+
+    def accept(self):
+        c, addr = self._srv.accept()
+        return TrackedSocket(c, "c"), addr
+
+    def __getattr__(self, name):
+        return getattr(self._srv, name)
+
+
+def patched_create_server(addr, *args, **kwargs):
+    return TrackedServer(real_create_server(addr, *args, **kwargs))
+
+
+def patched_socket(*args, **kwargs):
+    sock = real_socket_cls(*args, **kwargs)
+    if args == (socket.AF_UNIX,) and not kwargs:
+        return TrackedSocket(sock, "u")
+    return sock
+
+
+with real_create_server(("127.0.0.1", 0)) as free:
+    relay_port = free.getsockname()[1]
+
+upstream_srv = None
+if mode == "eof":
+    upstream_srv = real_socket_cls(socket.AF_UNIX)
+    upstream_srv.bind(unix_path)
+    upstream_srv.listen(1)
+
+    def serve_once():
+        conn, _ = upstream_srv.accept()
+        try:
+            data = conn.recv(64)
+            conn.sendall(b"echo:" + data)
+        finally:
+            conn.close()
+
+    threading.Thread(target=serve_once, daemon=True).start()
+
+ns = {}
+orig_sys_argv = sys.argv
+sys.argv = ["relay", unix_path, str(relay_port)]
+orig_socket = socket.socket
+orig_create_server = socket.create_server
+socket.socket = patched_socket
+socket.create_server = patched_create_server
+t = threading.Thread(target=exec, args=(relay_src, ns), daemon=True)
+t.start()
+
+# Wait for relay to listen and connect as a client using the real socket class.
+for _ in range(50):
+    try:
+        client = real_socket_cls(socket.AF_INET, socket.SOCK_STREAM)
+        client.settimeout(2)
+        client.connect(("127.0.0.1", relay_port))
+        break
+    except OSError:
+        client.close()
+        time.sleep(0.05)
+else:
+    raise RuntimeError("relay did not listen")
+
+received = b""
+try:
+    if mode == "eof":
+        client.sendall(b"ping")
+        while chunk := client.recv(64):
+            received += chunk
+    else:
+        while chunk := client.recv(64):
+            received += chunk
+finally:
+    client.close()
+
+deadline = time.monotonic() + 3.0
+while time.monotonic() < deadline:
+    if len(tracked) >= 2 and all(s.fileno() == -1 for _, s in tracked):
+        break
+    time.sleep(0.02)
+
+if upstream_srv is not None:
+    upstream_srv.close()
+
+socket.socket = orig_socket
+socket.create_server = orig_create_server
+sys.argv = orig_sys_argv
+print(json.dumps({
+    "received": received.decode("ascii", "replace"),
+    "filenos": [[label, s.fileno()] for label, s in tracked],
+    "events": events,
+}))
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            # Case 1: connect error on nonexistent Unix socket logs traceback and closes both c and u.
+            missing = str(Path(tmp) / "missing.sock")
+            proc = subprocess.run(
+                [sys.executable, "-c", harness, runner.RELAY, "connect_error", missing],
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=True,
+            )
+            res = json.loads(proc.stdout)
+            self.assertEqual(res["received"], "")
+            self.assertEqual(sorted(res["filenos"]), [["c", -1], ["u", -1]])
+            self.assertIn("Traceback (most recent call last):", proc.stderr)
+            self.assertIn("FileNotFoundError", proc.stderr)
+
+            # Case 2: u.close() raising OSError in connect-error path logs both tracebacks and still closes c.
+            proc = subprocess.run(
+                [sys.executable, "-c", harness, runner.RELAY, "connect_and_close_error", missing],
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=True,
+            )
+            res = json.loads(proc.stdout)
+            self.assertEqual(res["received"], "")
+            self.assertEqual(sorted(res["filenos"]), [["c", -1], ["u", -1]])
+            self.assertEqual(res["events"], [["close", "u"], ["close", "c"]])
+            self.assertGreaterEqual(proc.stderr.count("Traceback (most recent call last):"), 2)
+            self.assertIn("FileNotFoundError", proc.stderr)
+            self.assertIn("OSError: simulated u.close failure", proc.stderr)
+
+            # Case 3: normal EOF closes both c and u only after both threads finish shutdown().
+            live = str(Path(tmp) / "live.sock")
+            proc = subprocess.run(
+                [sys.executable, "-c", harness, runner.RELAY, "eof", live],
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=True,
+            )
+            res = json.loads(proc.stdout)
+            self.assertEqual(res["received"], "echo:ping")
+            self.assertEqual(sorted(res["filenos"]), [["c", -1], ["u", -1]])
+            shutdown_indices = [i for i, (ev, _) in enumerate(res["events"]) if ev == "shutdown"]
+            close_indices = [i for i, (ev, _) in enumerate(res["events"]) if ev == "close"]
+            self.assertEqual(len(shutdown_indices), 4, res["events"])
+            self.assertEqual(len(close_indices), 2, res["events"])
+            self.assertLess(
+                max(shutdown_indices),
+                min(close_indices),
+                f"socket closed before both pump threads shut down: {res['events']}",
+            )
+
 
 class TestCorpusInvariant(unittest.TestCase):
     """Every task must be REAL: its hidden test fails on the starting tree, and
@@ -2640,30 +3224,37 @@ class TestCorpusInvariant(unittest.TestCase):
         )
         return parse_pytest(proc.stdout + proc.stderr)
 
+    def _check_task(self, spec: Path) -> tuple[Path, dict, bool, PytestRun, PytestRun]:
+        task = json.loads(spec.read_text())
+        has_hidden = (spec.parent / "hidden_test.py").is_file()
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            for f in (spec.parent / "before").iterdir():
+                if f.is_file():
+                    shutil.copy2(f, work / f.name)
+            shipped = self._run(work)
+            shutil.copy2(spec.parent / "hidden_test.py", work / "hidden_test.py")
+            hidden = self._run(work, "hidden_test.py")
+        return spec, task, has_hidden, shipped, hidden
+
     def test_every_task_is_well_formed(self):
         specs = sorted(TASKS.glob("*/task.json"))
         self.assertGreater(len(specs), 0, "no tasks found")
-        for spec in specs:
-            task = json.loads(spec.read_text())
-            with self.subTest(task=task["name"]):
+        max_workers = min(len(specs), os.cpu_count() or 4)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+            checked = list(pool.map(self._check_task, specs))
+        for spec, task, has_hidden, shipped, hidden in checked:
+            with self.subTest(task=task.get("name", spec.parent.name)):
                 for key in ("name", "summary", "why_this_task", "instruction", "allowed"):
                     self.assertIn(key, task)
-                self.assertTrue((spec.parent / "hidden_test.py").is_file())
-                with tempfile.TemporaryDirectory() as tmp:
-                    work = Path(tmp)
-                    for f in (spec.parent / "before").iterdir():
-                        if f.is_file():
-                            shutil.copy2(f, work / f.name)
-                    shipped = self._run(work)
-                    self.assertTrue(shipped.green, f"{task['name']}: shipped tests are not green")
-                    shutil.copy2(spec.parent / "hidden_test.py", work / "hidden_test.py")
-                    hidden = self._run(work, "hidden_test.py")
-                    self.assertGreater(
-                        hidden.failed,
-                        0,
-                        f"{task['name']}: hidden test PASSES on the starting tree, so the "
-                        "task can be solved by doing nothing",
-                    )
+                self.assertTrue(has_hidden)
+                self.assertTrue(shipped.green, f"{task['name']}: shipped tests are not green")
+                self.assertGreater(
+                    hidden.failed,
+                    0,
+                    f"{task['name']}: hidden test PASSES on the starting tree, so the "
+                    "task can be solved by doing nothing",
+                )
 
     def test_allowed_files_exist_in_the_before_tree(self):
         for spec in sorted(TASKS.glob("*/task.json")):

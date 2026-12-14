@@ -12,6 +12,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -903,3 +904,86 @@ def test_compare_asymmetric_unchanged_scales_by_smaller_active_cohort():
     fail_verdict = fs_behave.compare(full_base, diff_head, margin=0.03)
     assert not fail_verdict.ok and not fail_verdict.degraded
     assert "drop 3.8%" in fail_verdict.line
+
+
+def _wait_pid_dead(pid: int, timeout: float = 2.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        time.sleep(0.02)
+    return False
+
+
+def test_start_kills_background_group_on_normal_exit_without_reading_closed_pipes(tmp_path):
+    pid_file = tmp_path / "bg.pid"
+    script = (
+        "import pathlib, subprocess, sys; "
+        "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], "
+        "stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); "
+        f"pathlib.Path({str(pid_file)!r}).write_text(str(p.pid), encoding='utf-8'); "
+        "print('done')"
+    )
+    result = fs_behave._start([sys.executable, "-c", script], tmp_path, os.environ.copy(), timeout=10)
+    assert result == (0, "done\n", "")
+    bg_pid = int(pid_file.read_text(encoding="utf-8"))
+    assert _wait_pid_dead(bg_pid), f"background child {bg_pid} survived normal exit of _start()"
+
+
+def test_start_kills_process_group_on_keyboard_interrupt(tmp_path, monkeypatch):
+    pid_file = tmp_path / "pids.json"
+    script = (
+        "import json, os, pathlib, subprocess, sys, time; "
+        "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], "
+        "stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); "
+        f"pathlib.Path({str(pid_file)!r}).write_text(json.dumps([os.getpid(), p.pid]), encoding='utf-8'); "
+        "time.sleep(60)"
+    )
+    real_popen = fs_behave.subprocess.Popen
+    captured: list[subprocess.Popen] = []
+
+    def interrupting_popen(*args, **kwargs):
+        proc = real_popen(*args, **kwargs)
+        captured.append(proc)
+        real_communicate = proc.communicate
+        interrupted = {"done": False}
+
+        def fake_communicate(*cargs, **ckwargs):
+            if not interrupted["done"]:
+                interrupted["done"] = True
+                deadline = time.monotonic() + 5.0
+                while not pid_file.exists() and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                assert pid_file.exists(), "child script did not write pid file in time"
+                raise KeyboardInterrupt
+            return real_communicate(*cargs, **ckwargs)
+
+        proc.communicate = fake_communicate  # type: ignore[method-assign]
+        return proc
+
+    monkeypatch.setattr(fs_behave.subprocess, "Popen", interrupting_popen)
+    with pytest.raises(KeyboardInterrupt):
+        fs_behave._start([sys.executable, "-c", script], tmp_path, os.environ.copy(), timeout=30)
+
+    parent_pid, child_pid = json.loads(pid_file.read_text(encoding="utf-8"))
+    assert _wait_pid_dead(child_pid), f"background child {child_pid} survived KeyboardInterrupt"
+    assert _wait_pid_dead(parent_pid), f"parent {parent_pid} survived KeyboardInterrupt"
+    assert captured and captured[0].poll() is not None
+
+
+def test_start_returns_none_and_kills_process_group_on_timeout(tmp_path):
+    pid_file = tmp_path / "bg.pid"
+    script = (
+        "import pathlib, subprocess, sys, time; "
+        "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], "
+        "stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); "
+        f"pathlib.Path({str(pid_file)!r}).write_text(str(p.pid), encoding='utf-8'); "
+        "time.sleep(60)"
+    )
+    result = fs_behave._start([sys.executable, "-c", script], tmp_path, os.environ.copy(), timeout=1)
+    assert result is None
+    if pid_file.exists():
+        bg_pid = int(pid_file.read_text(encoding="utf-8"))
+        assert _wait_pid_dead(bg_pid), f"background child {bg_pid} survived timeout"
