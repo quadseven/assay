@@ -353,7 +353,9 @@ class _Run:
         self.fixture = fixture
         self.seed = seed
         self._rng_lock = threading.Lock()
-        self.rng = random.Random(_fixture_seed(seed, fixture["id"]))
+        self.rng = random.Random(  # noqa: S311 - deterministic replay sampling, not security
+            _fixture_seed(seed, fixture["id"])
+        )
         self.added = _added_contents(fixture)
         self.base = {
             (f.get("previous_path") or f["path"]): "\n" * f["base_lines"]
@@ -383,25 +385,8 @@ class _Run:
         }
 
 
-@contextlib.contextmanager
-def _patched(gateway_host: str, runs: dict[int, _Run], cache: ReplyCache, *, seed: int = 0) -> Iterator[None]:
-    """Stand the fixtures in for GitHub, keep every other host offline, and
-    route model calls through the cache."""
-    import github_app_auth
+def _make_cached_call(real_call, cache: ReplyCache):
     import httpx
-    import llm_client
-    from adapters import install_store
-    from personas import review_publish
-    from personas.code_reviewer import dispatch as cr
-
-    real_send = httpx.Client.send
-
-    def guarded_send(self, request, *a, **k):
-        if request.url.host != gateway_host:
-            raise httpx.ConnectError(f"replay: {request.url.host} is offline", request=request)
-        return real_send(self, request, *a, **k)
-
-    real_call = llm_client._call_backend
 
     def cached_call(config, messages, cancel_event=None):
         tier = f"{config.backend.value}:{urlparse(config.url).path}"
@@ -427,7 +412,11 @@ def _patched(gateway_host: str, runs: dict[int, _Run], cache: ReplyCache, *, see
             cache.put(key, _outcome(resp, config))
         return resp
 
-    fallback_rng = random.Random(seed)
+    return cached_call
+
+
+def _make_seeded_random(seed: int):
+    fallback_rng = random.Random(seed)  # noqa: S311 - deterministic replay sampling, not security
     fallback_lock = threading.Lock()
 
     def _seeded_random(method_name: str):
@@ -440,6 +429,30 @@ def _patched(gateway_host: str, runs: dict[int, _Run], cache: ReplyCache, *, see
                 return getattr(fallback_rng, method_name)(*args, **kwargs)
 
         return _call
+
+    return _seeded_random
+
+
+@contextlib.contextmanager
+def _patched(gateway_host: str, runs: dict[int, _Run], cache: ReplyCache, *, seed: int = 0) -> Iterator[None]:
+    """Stand the fixtures in for GitHub, keep every other host offline, and
+    route model calls through the cache."""
+    import github_app_auth
+    import httpx
+    import llm_client
+    from adapters import install_store
+    from personas import review_publish
+    from personas.code_reviewer import dispatch as cr
+
+    real_send = httpx.Client.send
+
+    def guarded_send(self, request, *a, **k):
+        if request.url.host != gateway_host:
+            raise httpx.ConnectError(f"replay: {request.url.host} is offline", request=request)
+        return real_send(self, request, *a, **k)
+
+    cached_call = _make_cached_call(llm_client._call_backend, cache)
+    _seeded_random = _make_seeded_random(seed)
 
     def run_of(number) -> _Run:
         return runs[int(number)]

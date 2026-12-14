@@ -595,12 +595,8 @@ def test_reply_cache_stress_serializes_concurrent_put_and_close(tmp_path):
     }
 
 
-def test_reply_cache_concurrent_cold_and_warm_reserve_has_no_duplicate_keys(tmp_path):
-    path = tmp_path / "replies.jsonl"
-    threads = 8
+def _run_concurrent_cold_reserve(path, messages, threads):
     barrier = threading.Barrier(threads, timeout=5)
-    messages = [{"role": "user", "content": "same prompt"}]
-
     with lr_pipeline.ReplyCache(path) as cache:
         digest = cache.digest("cave:/v1", messages)
 
@@ -612,8 +608,31 @@ def test_reply_cache_concurrent_cold_and_warm_reserve_has_no_duplicate_keys(tmp_
             return key
 
         with ThreadPoolExecutor(max_workers=threads) as pool:
-            cold_keys = list(pool.map(cold_worker, range(threads)))
+            return digest, list(pool.map(cold_worker, range(threads)))
 
+
+def _run_concurrent_warm_reserve(path, messages, threads):
+    barrier = threading.Barrier(threads, timeout=5)
+    with lr_pipeline.ReplyCache(path) as reloaded:
+        digest = reloaded.digest("cave:/v1", messages)
+
+        def warm_worker(_):
+            barrier.wait()
+            key, row = reloaded.reserve(digest, scope="fx-1")
+            assert row is not None
+            return key, row["body"]["tid"]
+
+        with ThreadPoolExecutor(max_workers=threads) as pool:
+            warm_results = list(pool.map(warm_worker, range(threads)))
+        return warm_results, (reloaded.hits, reloaded.misses)
+
+
+def test_reply_cache_concurrent_cold_and_warm_reserve_has_no_duplicate_keys(tmp_path):
+    path = tmp_path / "replies.jsonl"
+    threads = 8
+    messages = [{"role": "user", "content": "same prompt"}]
+
+    digest, cold_keys = _run_concurrent_cold_reserve(path, messages, threads)
     assert len(set(cold_keys)) == threads
     assert set(cold_keys) == {f"fx-1:{digest}:{i}" for i in range(threads)}
 
@@ -622,21 +641,8 @@ def test_reply_cache_concurrent_cold_and_warm_reserve_has_no_duplicate_keys(tmp_
     assert len({r["key"] for r in disk_rows}) == threads
     assert {r["body"]["tid"] for r in disk_rows} == set(range(threads))
 
-    warm_barrier = threading.Barrier(threads, timeout=5)
-    with lr_pipeline.ReplyCache(path) as reloaded:
-        digest = reloaded.digest("cave:/v1", messages)
-
-        def warm_worker(_):
-            warm_barrier.wait()
-            key, row = reloaded.reserve(digest, scope="fx-1")
-            assert row is not None
-            return key, row["body"]["tid"]
-
-        with ThreadPoolExecutor(max_workers=threads) as pool:
-            warm_results = list(pool.map(warm_worker, range(threads)))
-
-        assert (reloaded.hits, reloaded.misses) == (threads, 0)
-
+    warm_results, counts = _run_concurrent_warm_reserve(path, messages, threads)
+    assert counts == (threads, 0)
     assert len({k for k, _ in warm_results}) == threads
     assert {tid for _, tid in warm_results} == set(range(threads))
 
