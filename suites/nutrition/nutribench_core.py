@@ -145,7 +145,10 @@ PROVIDERS: dict[str, CloudProvider] = {
         default_model="deepseek/deepseek-chat-v3-0324:free",
         api_key_env="OPENROUTER_API_KEY",
         extra_headers={
-            "HTTP-Referer": os.getenv("OPENROUTER_REFERER", "https://github.com/quadseven/assay"),
+            "HTTP-Referer": os.getenv(
+                "OPENROUTER_REFERER",
+                "https://github.com/quadseven/assay",  # leak-guard-allow
+            ),
             # Sent to the provider on every call and visible in their dashboards, so
             # it names the SUITE rather than the private project it was built for.
             "X-Title": "assay-nutribench-eval",
