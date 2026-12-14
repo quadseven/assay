@@ -902,7 +902,7 @@ def _effective_drop(base: dict[str, Any], head: dict[str, Any]) -> tuple[float, 
         return 0.0, unchanged
     if base_unchanged == 0 and head_unchanged == 0:
         return base["pass_rate"] - head["pass_rate"], 0
-    weight = max(base_active / base["cases"], head_active / head["cases"])
+    weight = min(base_active / base["cases"], head_active / head["cases"])
     return (base["pass_rate"] - head["pass_rate"]) * weight, unchanged
 
 

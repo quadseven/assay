@@ -887,3 +887,19 @@ def test_compare_unchanged_cases_preserve_full_corpus_margin_and_degraded_guard(
     }
     deg_verdict = fs_behave.compare(base_1, degraded_head, margin=0.10)
     assert deg_verdict.degraded and fs_behave.exit_code(deg_verdict, "advisory") == 2
+
+
+def test_compare_asymmetric_unchanged_scales_by_smaller_active_cohort():
+    # Full base (26/26 active, 0 unchanged) vs diff-skipped head (1/26 active, 25 unchanged)
+    # should scale the drop by 1/26 (~3.8%), not inflate it back to 100%.
+    full_base = {"cases": 26, "graded": 26, "degraded": 0, "unchanged": 0, "pass_rate": 1.0, "results": []}
+    diff_head = {"cases": 26, "graded": 1, "degraded": 0, "unchanged": 25, "pass_rate": 0.0, "results": []}
+
+    ok_verdict = fs_behave.compare(full_base, diff_head, margin=0.10)
+    assert ok_verdict.ok and not ok_verdict.degraded
+    assert "drop 3.8%" in ok_verdict.line
+    assert "25 unchanged" in ok_verdict.line
+
+    fail_verdict = fs_behave.compare(full_base, diff_head, margin=0.03)
+    assert not fail_verdict.ok and not fail_verdict.degraded
+    assert "drop 3.8%" in fail_verdict.line
