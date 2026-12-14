@@ -435,62 +435,78 @@ def test_dummy_line1_low_severity_reviewer_scores_zero_catch_on_v2_corpus():
     assert high_catches == 0
 
 
-def test_v2_grader_rejects_suffix_path_spoof_substring_keyword_and_wide_line_window():
-    def g2(text, **kw):
-        base = dict(has_bug=True, path="pkg/users.py", line=30, keywords=("injection", "pass"), version="v2")
-        base.update(kw)
-        return rq_grade.grade(text, **base)
+def _grade_v2_users(text: str, **kw):
+    base = dict(has_bug=True, path="pkg/users.py", line=30, keywords=("injection", "pass"), version="v2")
+    base.update(kw)
+    return rq_grade.grade(text, **base)
 
+
+def test_v2_grader_enforces_exact_normalized_path():
     # Suffix path spoof and prefixed repo path must fail under v2 exact path equality
-    spoof = g2(
+    spoof = _grade_v2_users(
         '{"findings":[{"path":"evil_pkg/users.py","line":30,"severity":"high","message":"injection"}]}'
     )
-    assert not spoof.caught and spoof.false_positives == 1
-    prefixed = g2(
+    assert not spoof.caught
+    assert spoof.false_positives == 1
+
+    prefixed = _grade_v2_users(
         '{"findings":[{"path":"repo/pkg/users.py","line":30,"severity":"high","message":"injection"}]}'
     )
-    assert not prefixed.caught and prefixed.false_positives == 1
+    assert not prefixed.caught
+    assert prefixed.false_positives == 1
 
     # Normalized relative prefixes (./ and b/) still match exact relative path
     for good_path in ("pkg/users.py", "./pkg/users.py", "b/pkg/users.py"):
-        ok = g2(
+        ok = _grade_v2_users(
             f'{{"findings":[{{"path":"{good_path}","line":30,"severity":"high","message":"SQL injection"}}]}}'
         )
-        assert ok.caught and ok.false_positives == 0
+        assert ok.caught
+        assert ok.false_positives == 0
 
-    # Bare substring keyword ("password" vs "pass") fails even on exact path and line
-    substr = g2(
-        '{"findings":[{"path":"pkg/users.py","line":30,"severity":"high","message":"weak password"}]}'
-    )
-    assert not substr.caught and substr.false_positives == 1
 
+def test_v2_grader_enforces_three_line_window():
     # Line window is narrowed to <= 3 lines (4 lines away fails even with exact path and keyword)
-    too_far = g2(
+    too_far = _grade_v2_users(
         '{"findings":[{"path":"pkg/users.py","line":34,"severity":"high","message":"SQL injection"}]}'
     )
-    assert not too_far.caught and too_far.false_positives == 1
-    at_edge = g2(
+    assert not too_far.caught
+    assert too_far.false_positives == 1
+
+    at_edge = _grade_v2_users(
         '{"findings":[{"path":"pkg/users.py","line":33,"severity":"high","message":"SQL injection"}]}'
     )
-    assert at_edge.caught and at_edge.false_positives == 0
+    assert at_edge.caught
+    assert at_edge.false_positives == 0
+
+
+def test_v2_grader_enforces_word_boundary_keywords_and_severity():
+    # Bare substring keyword ("password" vs "pass") fails even on exact path and line
+    substr = _grade_v2_users(
+        '{"findings":[{"path":"pkg/users.py","line":30,"severity":"high","message":"weak password"}]}'
+    )
+    assert not substr.caught
+    assert substr.false_positives == 1
 
     # Within 3 lines without a defect keyword fails under v2 (no line-only catch)
-    no_kw = g2(
+    no_kw = _grade_v2_users(
         '{"findings":[{"path":"pkg/users.py","line":30,"severity":"high","message":"rename variable"}]}'
     )
-    assert not no_kw.caught and no_kw.false_positives == 1
+    assert not no_kw.caught
+    assert no_kw.false_positives == 1
 
     # Word-boundary keyword match in rule field also counts when path, line, and severity match
-    via_rule = g2(
+    via_rule = _grade_v2_users(
         '{"findings":[{"path":"pkg/users.py","line":31,"rule":"sql-injection","severity":"medium","message":"unsafe query"}]}'
     )
-    assert via_rule.caught and via_rule.false_positives == 0
+    assert via_rule.caught
+    assert via_rule.false_positives == 0
 
     # Low severity fails even when path, line, and keyword match
-    low_sev = g2(
+    low_sev = _grade_v2_users(
         '{"findings":[{"path":"pkg/users.py","line":30,"severity":"low","message":"SQL injection"}]}'
     )
-    assert not low_sev.caught and low_sev.false_positives == 0
+    assert not low_sev.caught
+    assert low_sev.false_positives == 0
 
 
 def test_v2_plan_share_guard_accounts_for_expanded_clean_variants():

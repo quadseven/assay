@@ -252,6 +252,9 @@ _FILLER_MODULES_V2: tuple[str, ...] = tuple(
     if path not in _PLANT_PATHS_V2
 )
 
+# Deliberately planted synthetic benchmark defect fixtures for v2 cases.
+# Each entry pairs a defective triple-quoted source string with its fixed
+# counterpart used for clean cases.
 _PLANTS_V2 = {
     "off_by_one": (
         "pkg/paging.py",
@@ -491,6 +494,8 @@ def count_active_users(conn) -> int:
             "placeholders",
         ),
     ),
+    # Deliberately planted synthetic benchmark defect fixture (swallowed exception)
+    # followed by its fixed counterpart for clean cases.
     "swallowed_error": (
         "pkg/billing.py",
         '''"""Order billing and settlement helpers."""
