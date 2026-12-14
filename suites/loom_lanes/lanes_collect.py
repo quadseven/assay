@@ -222,7 +222,11 @@ def main(argv: list[str] | None = None) -> int:
         metavar="AUTHOR",
         action="append",
         default=None,
-        help="count only ticket comments by this login; repeatable. Without it any author counts.",
+        help=(
+            "count only ticket comments by this login; repeatable. "
+            "Omitting it counts all authors on fresh runs; --rescore reuses saved "
+            "trusted_authors unless --all-authors is passed."
+        ),
     )
     ap.add_argument(
         "--all-authors",
