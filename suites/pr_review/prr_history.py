@@ -104,6 +104,23 @@ def pushed_at(check_suites: list[dict], committer_date: str | None) -> str | Non
     return min(stamps) if stamps else committer_date
 
 
+def _merge_paginated_pages(pages: object, key: str, context: str) -> list[dict]:
+    """Merge `page[key]` across paginated `gh api --paginate --slurp` responses."""
+    if isinstance(pages, dict):
+        items = pages.get(key)
+        if not isinstance(items, list):
+            raise GitHubError(f"{context}: unreadable check data")
+        return list(items)
+    if isinstance(pages, list) and pages:
+        merged: list[dict] = []
+        for page in pages:
+            if not isinstance(page, dict) or not isinstance(page.get(key), list):
+                raise GitHubError(f"{context}: unreadable check data")
+            merged.extend(page[key])
+        return merged
+    raise GitHubError(f"{context}: unreadable check data")
+
+
 def collect(
     repo: str,
     pr: int,
@@ -121,12 +138,26 @@ def collect(
         runs = gh_json(
             "api",
             f"repos/{repo}/commits/{head_sha}/check-runs?per_page=100&check_name={quote(VERDICT_CHECK)}",
+            "--paginate",
+            "--slurp",
         )
-        suites = gh_json("api", f"repos/{repo}/commits/{head_sha}/check-suites?per_page=100")
+        suites = gh_json(
+            "api",
+            f"repos/{repo}/commits/{head_sha}/check-suites?per_page=100",
+            "--paginate",
+            "--slurp",
+        )
+        check_runs = _merge_paginated_pages(runs, "check_runs", f"{repo} {pr}")
+        check_suites = _merge_paginated_pages(suites, "check_suites", f"{repo} {pr}")
         commit = gh_json("api", f"repos/{repo}/commits/{head_sha}")
-        if not isinstance(runs, dict) or not isinstance(suites, dict) or not isinstance(commit, dict):
+        if not isinstance(commit, dict):
             raise GitHubError(f"{repo} {pr}: unreadable check data")
-        return {"comments": comments, "runs": runs, "suites": suites, "commit": commit}
+        return {
+            "comments": comments,
+            "runs": {"check_runs": check_runs},
+            "suites": {"check_suites": check_suites},
+            "commit": commit,
+        }
 
     disk = cache if cache is not None else gh_client.DiskCache()
     data = disk.get_or_fetch(("prr_history", repo, str(pr), head_sha), _fetch_raw, no_cache=no_cache)

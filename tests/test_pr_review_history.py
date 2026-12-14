@@ -86,3 +86,212 @@ def test_pushed_at_prefers_the_earliest_check_suite():
     suites = [{"created_at": "2026-11-01T00:02:00Z"}, {"created_at": "2026-11-01T00:01:00Z"}]
     assert h.pushed_at(suites, "2026-10-31T00:00:00Z") == "2026-11-01T00:01:00Z"
     assert h.pushed_at([], "2026-10-31T00:00:00Z") == "2026-10-31T00:00:00Z"
+
+
+def test_collect_paginates_check_runs_and_check_suites_across_pages(tmp_path, monkeypatch):
+    import json
+
+    import gh_client
+
+    head_sha = "a" * 40
+    runs_ep = f"repos/quadseven/x/commits/{head_sha}/check-runs"
+    suites_ep = f"repos/quadseven/x/commits/{head_sha}/check-suites"
+    commit_ep = f"repos/quadseven/x/commits/{head_sha}"
+    responses = {
+        runs_ep: [
+            {"total_count": 2, "check_runs": [_run(completed="2026-11-01T00:10:00Z")]},
+            {
+                "total_count": 2,
+                "check_runs": [_run(completed="2026-11-01T00:04:00Z", title="Elder clear p2")],
+            },
+        ],
+        suites_ep: [
+            {"total_count": 2, "check_suites": [{"created_at": "2026-11-01T00:03:00Z"}]},
+            {"total_count": 2, "check_suites": [{"created_at": "2026-11-01T00:01:00Z"}]},
+        ],
+        commit_ep: {"commit": {"committer": {"date": "2026-10-31T23:59:00Z"}}},
+    }
+    json_calls: dict[str, tuple[str, ...]] = {}
+
+    def fake_gh(*args: str, **kwargs):
+        assert "/comments" in " ".join(args)
+        return json.dumps(_comment(LIVE)) + "\n"
+
+    def fake_gh_json(*args: str, **kwargs):
+        endpoint = args[1].split("?")[0]
+        json_calls[endpoint] = args
+        return responses[endpoint]
+
+    monkeypatch.setattr(h, "gh", fake_gh)
+    monkeypatch.setattr(h, "gh_json", fake_gh_json)
+    cache = gh_client.DiskCache(tmp_path / "cache")
+    got = h.collect("quadseven/x", 12, head_sha, "2026-11-02T00:00:00Z", cache=cache, no_cache=True)
+    assert got["verdict"]["completed_at"] == "2026-11-01T00:04:00Z"
+    assert got["verdict"]["title"] == "Elder clear p2"
+    assert got["pushed_at"] == "2026-11-01T00:01:00Z"
+    assert len(got["findings"]) == 1
+    assert "--paginate" in json_calls[runs_ep]
+    assert "--slurp" in json_calls[runs_ep]
+    assert "--paginate" in json_calls[suites_ep]
+    assert "--slurp" in json_calls[suites_ep]
+
+
+def test_observe_history_marks_degraded_verdict_as_error_and_runner_exits_1(tmp_path, monkeypatch):
+    import json
+
+    import prr_corpus as corpus
+    import prr_runner as runner
+
+    degraded_verdict = {
+        "completed_at": "2026-11-01T00:05:00Z",
+        "conclusion": "neutral",
+        "title": "Degraded review (timeout): not a verdict",
+        "degraded": True,
+    }
+    good_verdict = {
+        "completed_at": "2026-11-01T00:05:00Z",
+        "conclusion": "success",
+        "title": "Elder clear",
+        "degraded": False,
+    }
+
+    def fake_collect(repo, pr, head_sha, merged_at, *, cache=None, no_cache=False):
+        if pr == 1:
+            return {
+                "findings": [{"path": "a.py", "line": 10, "severity": "high", "rule": "r"}],
+                "verdict": degraded_verdict,
+                "pushed_at": "2026-11-01T00:04:00Z",
+            }
+        return {
+            "findings": [],
+            "verdict": good_verdict,
+            "pushed_at": "2026-11-01T00:04:00Z",
+        }
+
+    monkeypatch.setattr(h, "collect", fake_collect)
+    case_bad = {
+        "id": "x-1",
+        "repo": "quadseven/x",
+        "pr": 1,
+        "kind": "bug",
+        "base_sha": "b" * 40,
+        "head_sha": "h" * 40,
+        "merged_at": "2026-11-02T00:00:00Z",
+        "defects": [
+            {
+                "id": "d1",
+                "scope": "lines",
+                "description": "bug",
+                "evidence": "https://github.com/quadseven/x/pull/2",
+                "locations": [{"path": "a.py", "start": 10, "end": 10}],
+            }
+        ],
+    }
+    case_clean = {
+        "id": "x-2",
+        "repo": "quadseven/x",
+        "pr": 2,
+        "kind": "clean",
+        "base_sha": "b" * 40,
+        "head_sha": "c" * 40,
+        "merged_at": "2026-11-02T00:00:00Z",
+        "defects": [],
+    }
+
+    obs = runner.observe_history(case_bad)
+    assert obs["status"] == "error"
+    assert obs["findings"] == []
+    assert "degraded" in obs["error"].lower()
+
+    monkeypatch.setattr(corpus, "verify", lambda path=None: None)
+    monkeypatch.setattr(corpus, "load", lambda path=corpus.CASES: [case_bad, case_clean])
+    monkeypatch.setattr(corpus, "PRIVATE_CASES", tmp_path / "none.json")
+    out = tmp_path / "hist.json"
+    code = runner.main(["--historical", "--grug-sha", "abc1234", "--out", str(out), "--no-cache"])
+    assert code == 1
+    stored = json.loads(out.read_text(encoding="utf-8"))
+    summary = stored["summary"]["public"]["all"]
+    assert summary["bug_cases"] == 0
+    assert summary["clean_cases"] == 1
+    assert summary["not_scored"] == {"error": 1}
+    by_id = {c["id"]: c for c in stored["cases"]}
+    assert by_id["x-1"]["status"] == "error"
+    assert by_id["x-1"]["findings"] == []
+    assert "degraded" in by_id["x-1"]["error"].lower()
+
+
+def test_historical_runner_scores_non_degraded_cases_and_exits_0(tmp_path, monkeypatch):
+    import json
+
+    import prr_corpus as corpus
+    import prr_runner as runner
+
+    good_verdict = {
+        "completed_at": "2026-11-01T00:05:00Z",
+        "conclusion": "success",
+        "title": "Elder clear",
+        "degraded": False,
+    }
+    collected = {
+        1: {
+            "findings": [{"path": "a.py", "line": 10, "severity": "high", "rule": "r"}],
+            "verdict": good_verdict,
+            "pushed_at": "2026-11-01T00:04:00Z",
+        },
+        2: {
+            "findings": [],
+            "verdict": good_verdict,
+            "pushed_at": "2026-11-01T00:04:00Z",
+        },
+    }
+
+    monkeypatch.setattr(
+        h,
+        "collect",
+        lambda repo, pr, head_sha, merged_at, *, cache=None, no_cache=False: collected[pr],
+    )
+    case_bug = {
+        "id": "x-1",
+        "repo": "quadseven/x",
+        "pr": 1,
+        "kind": "bug",
+        "base_sha": "b" * 40,
+        "head_sha": "h" * 40,
+        "merged_at": "2026-11-02T00:00:00Z",
+        "defects": [
+            {
+                "id": "d1",
+                "scope": "lines",
+                "description": "bug",
+                "evidence": "https://github.com/quadseven/x/pull/2",
+                "locations": [{"path": "a.py", "start": 10, "end": 10}],
+            }
+        ],
+    }
+    case_clean = {
+        "id": "x-2",
+        "repo": "quadseven/x",
+        "pr": 2,
+        "kind": "clean",
+        "base_sha": "b" * 40,
+        "head_sha": "c" * 40,
+        "merged_at": "2026-11-02T00:00:00Z",
+        "defects": [],
+    }
+
+    monkeypatch.setattr(corpus, "verify", lambda path=None: None)
+    monkeypatch.setattr(corpus, "load", lambda path=corpus.CASES: [case_bug, case_clean])
+    monkeypatch.setattr(corpus, "PRIVATE_CASES", tmp_path / "none.json")
+    out = tmp_path / "hist_ok.json"
+    code = runner.main(["--historical", "--grug-sha", "abc1234", "--out", str(out), "--no-cache"])
+    assert code == 0
+    stored = json.loads(out.read_text(encoding="utf-8"))
+    summary = stored["summary"]["public"]["all"]
+    assert summary["bug_cases"] == 1
+    assert summary["caught"] == 1
+    assert summary["clean_cases"] == 1
+    assert summary["false_positives_on_clean"] == 0
+    assert summary["not_scored"] == {}
+    by_id = {c["id"]: c for c in stored["cases"]}
+    assert by_id["x-1"]["status"] == "scored"
+    assert by_id["x-2"]["status"] == "scored"

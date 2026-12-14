@@ -3,6 +3,7 @@ handling, over fakes. No network, no model, no grug checkout."""
 
 from __future__ import annotations
 
+import hashlib
 import json
 import types
 
@@ -217,3 +218,90 @@ def test_prr_replay_seed_flag_defaults_to_zero_and_threads_to_pipeline(tmp_path,
     review_fn = replay._pipeline_review(seeded_args)
     assert review_fn([]) == []
     assert captured["seed"] == 17
+
+
+def test_runner_fails_closed_on_missing_replay_cases_unless_allow_partial(tmp_path, monkeypatch):
+    cases = [_case("present", line=1), _case("missing", line=1)]
+    findings = tmp_path / "partial.json"
+    findings.write_text(
+        json.dumps({"cases": {"present": {"status": "scored", "findings": [], "verdict_seconds": 5}}}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(corpus, "load", lambda path=corpus.CASES: cases)
+    monkeypatch.setattr(corpus, "PRIVATE_CASES", tmp_path / "none.json")
+
+    out_fail = tmp_path / "fail.json"
+    code_fail = runner.main(["--findings", str(findings), "--grug-sha", "abc1234", "--out", str(out_fail)])
+    assert code_fail == 1
+    stored_fail = json.loads(out_fail.read_text(encoding="utf-8"))
+    assert stored_fail["summary"]["public"]["all"]["not_scored"] == {"not-replayed": 1}
+
+    out_ok = tmp_path / "ok.json"
+    code_ok = runner.main(
+        ["--findings", str(findings), "--grug-sha", "abc1234", "--out", str(out_ok), "--allow-partial"]
+    )
+    assert code_ok == 0
+    stored_ok = json.loads(out_ok.read_text(encoding="utf-8"))
+    assert stored_ok["summary"]["public"]["all"]["not_scored"] == {"not-replayed": 1}
+    assert stored_ok["summary"]["public"]["all"]["bug_cases"] == 1
+
+
+def test_runner_allow_partial_still_exits_1_when_other_case_errors(tmp_path, monkeypatch):
+    cases = [_case("err_case", line=1), _case("missing", line=1)]
+    findings = tmp_path / "partial_err.json"
+    findings.write_text(
+        json.dumps(
+            {"cases": {"err_case": {"status": "error", "error": "degraded: timeout", "findings": []}}}
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(corpus, "load", lambda path=corpus.CASES: cases)
+    monkeypatch.setattr(corpus, "PRIVATE_CASES", tmp_path / "none.json")
+    out = tmp_path / "out.json"
+    code = runner.main(
+        ["--findings", str(findings), "--grug-sha", "abc1234", "--out", str(out), "--allow-partial"]
+    )
+    assert code == 1
+
+
+def test_replay_detects_diff_and_pr_text_digest_drift():
+    diff, text = _fetchers()
+    pinned_diff = hashlib.sha256(DIFF.encode("utf-8")).hexdigest()
+    pinned_text = hashlib.sha256(b'{"body":"B","title":"T7"}').hexdigest()
+
+    ok_case = {
+        **_case("ok"),
+        "replay_digests": {"diff_sha256": pinned_diff, "pr_text_sha256": pinned_text},
+    }
+    diff_drift = {
+        **_case("diff-drift"),
+        "replay_digests": {"diff_sha256": "0" * 64, "pr_text_sha256": pinned_text},
+    }
+    text_drift = {
+        **_case("text-drift"),
+        "replay_digests": {"diff_sha256": pinned_diff, "pr_text_sha256": "f" * 64},
+    }
+    sidecar_drift = _case("sidecar-drift")
+
+    reviewed_ids: list[str] = []
+
+    def review(fixtures):
+        reviewed_ids.extend(fx["id"] for fx in fixtures)
+        return [_review() for _ in fixtures]
+
+    rows = replay.replay(
+        [ok_case, diff_drift, text_drift, sidecar_drift],
+        review,
+        diff,
+        lambda repo, number: {"title": " T7\r\n", "body": "B \r\n"},
+        digests={"sidecar-drift": {"diff_sha256": pinned_diff, "pr_text_sha256": "1" * 64}},
+    )
+    assert reviewed_ids == ["ok"]
+    assert rows["ok"]["status"] == "scored"
+    assert rows["diff-drift"]["status"] == "error"
+    assert "input drift" in rows["diff-drift"]["error"] and "diff_sha256" in rows["diff-drift"]["error"]
+    assert rows["text-drift"]["status"] == "error"
+    assert "input drift" in rows["text-drift"]["error"] and "pr_text_sha256" in rows["text-drift"]["error"]
+    assert rows["sidecar-drift"]["status"] == "error"
+    assert "input drift" in rows["sidecar-drift"]["error"]
+    assert all(rows[k]["findings"] == [] for k in ("diff-drift", "text-drift", "sidecar-drift"))
