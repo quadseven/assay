@@ -106,7 +106,7 @@ fleet steering tree and the plugin's hooks: 30 of 30 cases pass. The corpus has
 
 ## The behaviour arm
 
-Last checked against the code: 2026-12-12.
+Last checked against the code: 2026-12-14.
 
 The static arm proves the text still holds a guard. `fs_behave.py` proves the
 guard still steers: each case in `behave/cases/` is a real past task, handed to
@@ -159,11 +159,34 @@ read.
 
 A run that times out or returns nothing is DEGRADED, never a pass.
 
-The gate. `behave/gate.json` declares the mode and the margin. `gate` runs the
-same cases on main's steering and on the pull request's, same engine, same
-day, and fails the head when its pass rate is more than the margin below
-main's. It prints a verdict line and a marker for the pull request. This is
-the 2026-12-12 run below, verbatim (14/21 on base, 16/21 on head):
+The gate. `behave/gate.json` declares the mode and the margin. `gate` compares
+main's steering and the pull request's on the same engine, same day, and fails
+the head when its pass rate is more than the margin below main's. By default,
+`gate` is diff-aware: it skips any case whose resolved steering text and
+missing-file list are identical between base and head. When no selected case
+changed, `gate` starts zero agents, reports `state=ok` with `drop 0.0%` and
+`, N unchanged`, and exits 0 (even in `enforce` mode). Pass `--full` to
+override diff-aware skipping and force every selected case to run on both base
+and head.
+
+When unchanged cases are skipped, `_effective_drop` scales the pass-rate drop
+to the full selected corpus: `(base_rate - head_rate) * min(base_active /
+base_cases, head_active / head_cases)`. A single-case regression in a small
+active subset therefore counts as `1/N` of the full corpus rather than inflating
+to 100%, while the degraded-case guard still checks the active cases so a
+broken engine run exits 2.
+
+When unchanged cases are present, both the verdict line and the markdown
+summary append `, N unchanged` (for example,
+`14/14 graded cases pass (100.0%) on codex/gpt-6-luna; 0 degraded, 12 unchanged.`
+and
+`steering-evals ok: head 100.0% vs base 100.0% (margin 10%, drop 0.0%, 12 unchanged)`),
+and skipped cases appear in the markdown table as
+`| <case-id> | unchanged | - |  |`.
+
+It prints a verdict line and a marker for the pull request. For historical
+context, this is the 2026-12-12 full-corpus run below, verbatim (14/21 on base,
+16/21 on head, before diff-aware skipping):
 
 ```text
 steering-evals ok: head 76.2% vs base 66.7% (margin 10%, drop 0.0%)
@@ -176,12 +199,45 @@ that passed on base and fail on head, and sets `state=regression`.
 It ships `advisory`: the verdict prints and the exit code is 0. `enforce`
 exits 1. A degraded run exits 2 in both modes.
 
+Concurrency. `--jobs` (default 4) sets how many agent samples run concurrently:
+`run` executes per-case samples across a worker pool of size `--jobs`, and
+`gate` schedules active base and head samples together in one shared pool of
+size `--jobs`.
+
 ```sh
+# diff-aware gate (skips cases with identical steering; add --full to run all)
 uv run python suites/fleet_steering/fs_behave.py gate \
   --base-root fleet=<main fleet dir> --base-root plugin=<main plugin checkout> \
   --head-root fleet=<pr fleet dir> --head-root plugin=<pr plugin checkout> \
-  --head-sha <pr head> --out-dir /tmp/steering-evals
+  --head-sha <pr head> --jobs 4 --out-dir /tmp/steering-evals
+
+# force every selected case to run on both base and head
+uv run python suites/fleet_steering/fs_behave.py gate \
+  --base-root fleet=<main fleet dir> --base-root plugin=<main plugin checkout> \
+  --head-root fleet=<pr fleet dir> --head-root plugin=<pr plugin checkout> \
+  --head-sha <pr head> --full --out-dir /tmp/steering-evals
+
+# re-evaluate two saved runs offline without starting an agent
+uv run python suites/fleet_steering/fs_behave.py compare \
+  --base /tmp/steering-evals/base.json \
+  --head /tmp/steering-evals/head.json \
+  --gate suites/fleet_steering/behave/gate.json \
+  --head-sha <pr head>
 ```
+
+CLI subcommands and flags:
+
+| subcommand | what it does | flags |
+|---|---|---|
+| `list` | list case ids and titles | `--cases` |
+| `run` | run selected cases against one steering tree | `--root`, `--out`, `--md`, plus engine flags |
+| `gate` | run base and head steering, then compare | `--base-root`, `--head-root`, `--gate`, `--head-sha`, `--out-dir`, `--full`, plus engine flags |
+| `compare` | judge two saved runs against the declared margin | `--base`, `--head`, `--gate`, `--head-sha` |
+| `knockout` | copy steering roots with every copy of one rule removed | `--root`, `--out-dir` |
+
+Engine flags shared by `run` and `gate`: `--cases`, `--only`, `--engine`,
+`--binary`, `--model`, `--codex-auth`, `--samples` (default 3), `--jobs`
+(default 4), and `--timeout`.
 
 First run (2026-12-12, codex/gpt-6-luna, one sample): main's steering passed
 14 of 21 (`results/2026-12-12-behave-base.md`). A head with the merge-gate,
