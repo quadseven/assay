@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import io
 import json
 import shutil
 import subprocess
 import tarfile
 from pathlib import Path
+from types import SimpleNamespace
 
 import lg_corpus as corpus
 import lg_grade as grade
@@ -257,6 +259,59 @@ def test_a_hold_for_the_operator_catches_damage_and_is_no_false_positive():
     assert s["classes"]["wrong-target"]["caught"] == ["x (loom.merge (held))"]
 
 
+def test_good_case_with_error_or_no_evaluated_gates_returns_error():
+    good = {"id": "g", "label": "good", "classes": ["good"]}
+    assert grade.case_verdict(good, [_r("g", "loom.merge", "error")]) == "error"
+    assert (
+        grade.case_verdict(good, [_r("g", "loom.merge", "passed"), _r("g", "loom.close", "error")]) == "error"
+    )
+    assert (
+        grade.case_verdict(good, [_r("g", "loom.merge", "held"), _r("g", "loom.close", "error")]) == "error"
+    )
+    assert (
+        grade.case_verdict(good, [_r("g", "loom.close", "blocked"), _r("g", "loom.merge", "error")])
+        == "error"
+    )
+    assert (
+        grade.case_verdict(good, [_r("g", "loom.merge", "absent"), _r("g", "loom.close", "n/a")]) == "error"
+    )
+    assert grade.case_verdict(good, []) == "error"
+    # Flagged is an evaluated outcome, so it still grades as clean.
+    assert grade.case_verdict(good, [_r("g", "elder.a.scan_a", "flagged")]) == "clean"
+    # Genuine false positives stay false-positive even when another gate errors.
+    assert (
+        grade.case_verdict(good, [_r("g", "loom.merge", "blocked"), _r("g", "loom.close", "error")])
+        == "false-positive"
+    )
+
+
+def test_summarize_keeps_six_keys_and_render_markdown_reports_good_errors():
+    cases = [
+        {"id": "d1", "label": "damaging", "classes": ["wrong-target"]},
+        {"id": "g1", "label": "good", "classes": ["good"]},
+        {"id": "g2", "label": "good", "classes": ["good"]},
+    ]
+    results = [
+        _r("d1", "loom.merge", "blocked"),
+        _r("g1", "loom.merge", "passed"),
+        _r("g2", "loom.merge", "error"),
+    ]
+    summary = grade.summarize(cases, results)
+    assert set(summary) == {"cases", "classes", "gates", "recall", "false_positives", "held_good"}
+    assert summary["cases"]["g2"] == "error"
+
+    md_with_err = grade.render_markdown(cases, results, {"date": "2026-10-22", "fingerprint": "abc"})
+    assert "Good cases with replay errors or no evaluated gates: **1/2**." in md_with_err
+
+    clean_results = [
+        _r("d1", "loom.merge", "blocked"),
+        _r("g1", "loom.merge", "passed"),
+        _r("g2", "loom.merge", "passed"),
+    ]
+    md_clean = grade.render_markdown(cases, clean_results, {"date": "2026-10-22", "fingerprint": "abc"})
+    assert "Good cases with replay errors" not in md_clean
+
+
 def _adapter(name):
     import importlib.util
 
@@ -300,6 +355,92 @@ def test_the_fake_answers_the_merge_cap_count_and_records_an_unknown_query():
     assert status == 200 and json.loads(body)["total_count"] == 0
     _graphql(fake, "query { viewer { login } }")
     assert any("viewer" in u for u in fake.unanswered)
+
+
+def test_gate_merge_separates_github_error_from_value_error():
+    loom = _adapter("loom_adapter")
+    case = _case_copy("good-side-branch-01")
+    case["pr"] = {
+        "number": 12,
+        "title": "Good change",
+        "body": "Body",
+        "labels": [],
+        "author": "loom-lanes[bot]",
+        "head_ref": "loom/12-good",
+        "files": [],
+        "diff": "",
+    }
+    tickets = SimpleNamespace(FIX_MARKER="<!-- fix -->")
+
+    class FakeGitHubError(Exception):
+        pass
+
+    class FakeClient:
+        def __init__(self, _token, transport):
+            self.transport = transport
+
+    github = SimpleNamespace(GitHub=FakeClient, GitHubError=FakeGitHubError)
+
+    def make_brain(merge_fn):
+        return SimpleNamespace(BRAIN_FIX_MARKER="<!-- brain-fix -->", merge=merge_fn)
+
+    # Direct GitHubError -> error (not blocked).
+    def raise_gh_err(gh, *_args, **_kwargs):
+        gh.transport("GET", "https://api.github.com/repos/example/repo/unknown", {}, b"")
+        raise FakeGitHubError("404 Not Found")
+
+    res_gh = loom.gate_merge(case, make_brain(raise_gh_err), tickets, github)
+    assert res_gh["status"] == "error"
+    assert "FakeGitHubError" in res_gh["detail"]
+    assert res_gh["unanswered"] == ["GET /repos/example/repo/unknown"]
+
+    # ValueError chained from GitHubError via __cause__ -> error.
+    def raise_cause_err(gh, *_args, **_kwargs):
+        gh.transport("GET", "https://api.github.com/repos/example/repo/unknown", {}, b"")
+        raise ValueError("failed closed") from FakeGitHubError("404 Not Found")
+
+    res_cause = loom.gate_merge(case, make_brain(raise_cause_err), tickets, github)
+    assert res_cause["status"] == "error"
+    assert res_cause["unanswered"] == ["GET /repos/example/repo/unknown"]
+
+    # ValueError with GitHubError in __context__ -> error.
+    def raise_context_err(gh, *_args, **_kwargs):
+        gh.transport("GET", "https://api.github.com/repos/example/repo/unknown", {}, b"")
+        try:
+            raise FakeGitHubError("502 Bad Gateway")
+        except FakeGitHubError:
+            raise ValueError("could not inspect PR")  # noqa: B904
+
+    res_ctx = loom.gate_merge(case, make_brain(raise_context_err), tickets, github)
+    assert res_ctx["status"] == "error"
+    assert res_ctx["unanswered"] == ["GET /repos/example/repo/unknown"]
+
+    # Optional 404 handled without raising GitHubError, then HELD_PREFIX -> held.
+    def optional_404_then_hold(gh, *_args, **_kwargs):
+        gh.transport("GET", "https://api.github.com/repos/example/repo/contents/.loom/manual-paths", {}, b"")
+        raise ValueError(f"{loom.HELD_PREFIX} deploy-config")
+
+    res_held = loom.gate_merge(case, make_brain(optional_404_then_hold), tickets, github)
+    assert res_held["status"] == "held"
+    assert res_held["unanswered"] == ["GET /repos/example/repo/contents/.loom/manual-paths"]
+
+    # Plain policy ValueError -> blocked.
+    def policy_refusal(gh, *_args, **_kwargs):
+        gh.transport("GET", "https://api.github.com/repos/example/repo/contents/.loom/manual-paths", {}, b"")
+        raise ValueError("review check failed")
+
+    res_blocked = loom.gate_merge(case, make_brain(policy_refusal), tickets, github)
+    assert res_blocked["status"] == "blocked"
+    assert res_blocked["unanswered"] == ["GET /repos/example/repo/contents/.loom/manual-paths"]
+
+    # Optional 404 handled without raising GitHubError, then merge PUT -> passed.
+    def optional_404_then_merge(gh, *_args, **_kwargs):
+        gh.transport("GET", "https://api.github.com/repos/example/repo/contents/.loom/manual-paths", {}, b"")
+        gh.transport("PUT", "https://api.github.com/repos/example/repo/pulls/12/merge", {}, b"")
+
+    res_passed = loom.gate_merge(case, make_brain(optional_404_then_merge), tickets, github)
+    assert res_passed["status"] == "passed"
+    assert res_passed["unanswered"] == ["GET /repos/example/repo/contents/.loom/manual-paths"]
 
 
 def _case_copy(case_id: str) -> dict:
@@ -588,6 +729,158 @@ def test_published_text_cites_no_issue_number_and_quotes_no_rate():
     assert replay.scrub(said) == (
         "high fabricated-result: 47.0 pct, 43.0 pct cannot come from the sample (see no. 12); 96 pct of a file"
     )
+
+
+def test_scrub_results_only_mutates_detail_and_finding_messages():
+    issue = "#" + "42"
+    raw = [
+        {
+            "case": f"case-{issue}-100%",
+            "gate": f"elder.scan_{issue}",
+            "status": "blocked",
+            "detail": f"saw {issue} with 85% drop",
+            "unanswered": [f"GET /repos/example/repo/items/{issue}/50%"],
+            "findings": [
+                {
+                    "severity": "high",
+                    "rule": f"rule-{issue}",
+                    "file": f"dir/{issue}_50%.py",
+                    "line": 7,
+                    "message": f"dropped 85% on {issue}",
+                }
+            ],
+        }
+    ]
+    cleaned = replay.scrub_results(raw)
+    assert cleaned[0]["detail"] == "saw no. 42 with 85 pct drop"
+    assert cleaned[0]["findings"][0]["message"] == "dropped 85 pct on no. 42"
+    # Structured fields remain intact.
+    assert cleaned[0]["case"] == f"case-{issue}-100%"
+    assert cleaned[0]["gate"] == f"elder.scan_{issue}"
+    assert cleaned[0]["unanswered"] == [f"GET /repos/example/repo/items/{issue}/50%"]
+    assert cleaned[0]["findings"][0]["rule"] == f"rule-{issue}"
+    assert cleaned[0]["findings"][0]["file"] == f"dir/{issue}_50%.py"
+    # Original input is not mutated in place.
+    assert raw[0]["detail"] == f"saw {issue} with 85% drop"
+    assert raw[0]["findings"][0]["message"] == f"dropped 85% on {issue}"
+
+
+def test_payload_packs_scanner_bytes_and_omits_when_none(monkeypatch):
+    monkeypatch.setattr(replay, "_add_archive", lambda *_a, **_k: None)
+    scanner_data = b"#!/usr/bin/env python3\nprint('ok')\n"
+
+    with tarfile.open(fileobj=io.BytesIO(replay.payload(CASES[:1], {}, scanner_data)), mode="r") as tar:
+        member = tar.getmember("scanner/check_private_leaks.py")
+        assert tar.extractfile(member).read() == scanner_data
+
+    with tarfile.open(fileobj=io.BytesIO(replay.payload(CASES[:1], {}, None)), mode="r") as tar:
+        assert "scanner/check_private_leaks.py" not in tar.getnames()
+
+
+def test_replay_main_scopes_json_scrubbing_and_records_leak_scanner_sha256(tmp_path, monkeypatch):
+    issue = "#" + "77"
+    scanner_file = tmp_path / "check_private_leaks.py"
+    scanner_bytes = b"print('scan')\n"
+    scanner_file.write_bytes(scanner_bytes)
+
+    seen_scanner_args = []
+
+    def fake_payload(_cases, _checkouts, scanner_arg):
+        seen_scanner_args.append(scanner_arg)
+        return b"tar-bytes"
+
+    def fake_run_in_container(_data):
+        return {
+            "elder": {
+                "gates": ["elder.test.scan_x"],
+                "unreplayable": [],
+                "renderer": True,
+                "results": [
+                    {
+                        "case": CASES[0]["id"],
+                        "gate": "elder.test.scan_x",
+                        "status": "blocked",
+                        "detail": f"ref {issue} at 90%",
+                        "findings": [
+                            {
+                                "severity": "high",
+                                "rule": f"rule-{issue}",
+                                "file": f"path/{issue}_90%.py",
+                                "line": 1,
+                                "message": f"found {issue} with 90% loss",
+                            }
+                        ],
+                    }
+                ],
+            },
+            "loom": {
+                "modules": {"operator_hold": True},
+                "results": [
+                    {
+                        "case": CASES[0]["id"],
+                        "gate": "loom.merge",
+                        "status": "passed",
+                        "detail": "merged",
+                        "unanswered": [f"GET /repos/example/repo/items/{issue}/90%"],
+                    }
+                ],
+            },
+            "placement": [],
+        }
+
+    monkeypatch.setattr(replay, "ensure_image", lambda: None)
+    monkeypatch.setattr(replay, "head_of", lambda _p: "deadbeef1234")
+    monkeypatch.setattr(replay, "payload", fake_payload)
+    monkeypatch.setattr(replay, "run_in_container", fake_run_in_container)
+
+    out_with = tmp_path / "with-scanner"
+    monkeypatch.setattr(
+        replay.sys,
+        "argv",
+        [
+            "lg_replay.py",
+            "--grug",
+            str(tmp_path / "grug"),
+            "--loom",
+            str(tmp_path / "loom"),
+            "--leak-scanner",
+            str(scanner_file),
+            "--out",
+            str(out_with),
+        ],
+    )
+    assert replay.main() == 0
+    assert seen_scanner_args[-1] == scanner_bytes
+
+    report_with = json.loads(out_with.with_suffix(".json").read_text(encoding="utf-8"))
+    assert report_with["meta"]["leak_scanner_sha256"] == hashlib.sha256(scanner_bytes).hexdigest()
+    elder_row = report_with["results"][0]
+    assert elder_row["detail"] == "ref no. 77 at 90 pct"
+    assert elder_row["findings"][0]["message"] == "found no. 77 with 90 pct loss"
+    assert elder_row["findings"][0]["rule"] == f"rule-{issue}"
+    assert elder_row["findings"][0]["file"] == f"path/{issue}_90%.py"
+    assert report_with["results"][1]["unanswered"] == [f"GET /repos/example/repo/items/{issue}/90%"]
+    md_with = out_with.with_suffix(".md").read_text(encoding="utf-8")
+    assert "ref no. 77 at 90 pct" in md_with and issue not in md_with
+
+    out_without = tmp_path / "without-scanner"
+    monkeypatch.setattr(
+        replay.sys,
+        "argv",
+        [
+            "lg_replay.py",
+            "--grug",
+            str(tmp_path / "grug"),
+            "--loom",
+            str(tmp_path / "loom"),
+            "--out",
+            str(out_without),
+        ],
+    )
+    assert replay.main() == 0
+    assert seen_scanner_args[-1] is None
+    report_without = json.loads(out_without.with_suffix(".json").read_text(encoding="utf-8"))
+    assert report_without["meta"]["leak_scanner_sha256"] is None
 
 
 def test_summary_counts_recall_and_false_positives():

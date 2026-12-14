@@ -4,13 +4,17 @@
 FROM python@sha256:e32be0e55814a08977501ca863271d9bd02443710db8f2afaf8372e2c4508530
 
 RUN apt-get update \
- && apt-get install -y --no-install-recommends git jq bash coreutils \
+ && apt-get install -y --no-install-recommends \
+      git=1:2.39.5-0+deb12u3 \
+      jq=1.6-2.1+deb12u3 \
+      bash=5.2.15-2+b13 \
+      coreutils=9.1-1 \
  && rm -rf /var/lib/apt/lists/*
 
 # The review bot's modules import these at load time (its webhook service's
 # requirements, minus the server, tracing and lint tools the scanners never run).
 COPY requirements.txt /tmp/requirements.txt
-RUN pip install --no-cache-dir -r /tmp/requirements.txt && rm /tmp/requirements.txt
+RUN pip install --no-cache-dir --require-hashes --no-deps -r /tmp/requirements.txt && rm /tmp/requirements.txt
 
 # The review bot builds a cloud SDK client at import time: a placeholder
 # region, and no credentials exist in the image.

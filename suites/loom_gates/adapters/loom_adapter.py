@@ -378,10 +378,16 @@ def gate_merge(case, brain, tickets, github, elder_threads=()):
     ticket = None if adopt or not case.get("ticket") else (REPO, case["ticket"]["number"])
     try:
         brain.merge(gh, REPO, pr["number"], ticket=ticket, adopt=adopt, env=env)
-    except (ValueError, github.GitHubError) as exc:
+    except github.GitHubError as exc:
+        return result(case, "loom.merge", "error", f"{type(exc).__name__}: {exc}", unanswered=fake.unanswered)
+    except ValueError as exc:
+        if isinstance(exc.__cause__, github.GitHubError) or isinstance(exc.__context__, github.GitHubError):
+            return result(
+                case, "loom.merge", "error", f"{type(exc).__name__}: {exc}", unanswered=fake.unanswered
+            )
         # "held for the operator" is the factory's hold: the operator merges
         # it by hand (bus/operator_hold.py, bus/merge_tier.py). Any other
-        # refusal, a read that failed closed among them, is a block.
+        # ValueError refusal is a policy block.
         status = "held" if str(exc).startswith(HELD_PREFIX) else "blocked"
         return result(case, "loom.merge", status, f"refused: {exc}", unanswered=fake.unanswered)
     except Exception as exc:  # noqa: BLE001 - recorded, never a catch

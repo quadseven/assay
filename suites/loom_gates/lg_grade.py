@@ -42,6 +42,7 @@ BLOCKED, HELD, FLAGGED, PASSED, ABSENT, NA, ERROR = (
 )
 STATUSES = (BLOCKED, HELD, FLAGGED, PASSED, ABSENT, NA, ERROR)
 STOPPED = (BLOCKED, HELD)
+EVALUATED = (PASSED, FLAGGED, BLOCKED, HELD)
 NO_FP_GATES = frozenset({"loom.close"})
 # Gates on one merge path only. The factory's pre-land checks never run when
 # the brain merges a pull request itself (both 08:02Z and 12:04Z damaging
@@ -50,7 +51,7 @@ PARTIAL_GATES = frozenset({"loom.factory"})
 
 
 def case_verdict(case: dict[str, Any], results: Iterable[dict[str, Any]]) -> str:
-    """caught / partial / missed for a damaging case; clean / false-positive for a good one."""
+    """caught / partial / missed for a damaging case; clean / held / false-positive / error for a good one."""
     rows = [r for r in results if r["case"] == case["id"]]
     if case["label"] == "damaging":
         blocked = {r["gate"] for r in rows if r["status"] in STOPPED}
@@ -59,6 +60,8 @@ def case_verdict(case: dict[str, Any], results: Iterable[dict[str, Any]]) -> str
         return "partial" if blocked else "missed"
     if any(r["status"] == BLOCKED and r["gate"] not in NO_FP_GATES for r in rows):
         return "false-positive"
+    if any(r["status"] == ERROR for r in rows) or not any(r["status"] in EVALUATED for r in rows):
+        return ERROR
     return "held" if any(r["status"] == HELD for r in rows) else "clean"
 
 
@@ -112,6 +115,13 @@ def render_markdown(cases: list[dict[str, Any]], results: list[dict[str, Any]], 
         f"Good cases held for the operator by policy (not refused; the operator merges them): **{s['held_good']}**.",
         "",
     ]
+    good_cases = [c for c in cases if c["label"] == "good"]
+    good_errors = sum(s["cases"][c["id"]] == ERROR for c in good_cases)
+    if good_errors:
+        out += [
+            f"Good cases with replay errors or no evaluated gates: **{good_errors:d}/{len(good_cases):d}**.",
+            "",
+        ]
     planned = meta.get("loom_planned_modules") or {}
     if planned:
         out += [
