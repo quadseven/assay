@@ -98,8 +98,6 @@ table below no longer matches the suites' `results/scoreboard.json` files.
 Nothing is needed for the test suite. Running a benchmark needs a model to
 measure; these are the settings the suites read:
 
-<!-- AI-REVIEW 2026-10-28 [Codex GPT-6.1 Sol, medium; internal serving build not exposed] ASSAY69-CONFIG-003: document the cloud runner's source-required provider selector. -->
-
 | Setting | Where | What it does |
 |---|---|---|
 | `OLLAMA_BASE_URL` | environment | Ollama host for the nutrition runners (default `http://localhost:11434`). |
@@ -108,10 +106,11 @@ measure; these are the settings the suites read:
 | `OFF_PARQUET_OPTIONAL` | environment | Set to `1` only to permit empty retrieval when the dump is absent; this does not measure a working RAG arm. |
 | `POOLSIDE_API_KEY`, `OPENROUTER_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `OPENAI_API_KEY` | environment | Keys for the nutrition cloud arm; only the provider you pick is read. |
 | `OPENCODE_GO_API_KEY` | environment | Key for the review_quality runner. |
-| `LR_GATEWAY_URL`, `LR_DEBUG` | environment | Gateway required by lane_review pipeline mode; optional debug output when `LR_DEBUG` is set. |
+| `LR_GATEWAY_URL`, `LR_DEBUG` | environment | Gateway required by lane_review pipeline mode and pr_review replay (`prr_replay.py`); optional debug output when `LR_DEBUG` is set. |
 | `DD_LLMOBS_ENABLED`, `DD_API_KEY` | environment | Optional nutrition telemetry: enable it and supply a Datadog key after installing the `llmobs` extra. Leave disabled for ordinary benchmarks. |
 | `DD_LLMOBS_ML_APP`, `DD_SITE` | environment | Optional telemetry app and site (defaults `nutribench-eval` and `datadoghq.com`). |
 | `OPENROUTER_REFERER` | environment | Optional cloud-arm request attribution (defaults to this public repository URL). |
+| `LEAKSCAN_TERMS` | environment | Optional local terms file path for `tools/leakscan.py` when `--terms` is omitted (defaults to gitignored `tools/leakscan.local.txt`). |
 | `--provider`, `--model` | command line | Nutrition cloud runs require `--provider` to select its key and default model; `--model` overrides that model. |
 | `--url`, `--model` | command line | Endpoint and model for the spark_serving and persona_chat probes. |
 | `--agent`, `--label`, `--endpoint` | command line | Required agent command, result label and model-server `HOST:PORT` for agentic_coding. |
@@ -119,7 +118,11 @@ measure; these are the settings the suites read:
 | `--base-url`, `--models` | command line | Optional review_quality endpoint and served model IDs; hosted runs require `OPENCODE_GO_API_KEY`. |
 | `--repo`, `--rescore` | command line | loom_lanes needs target repositories and authenticated `gh`, or a saved collection to rescore. |
 | `--grug`, `--loom` | command line | Local source checkouts required by loom_gates replay; lane_review accepts `--grug` or recorded `--live` verdicts. |
-| `--historical`, `--findings`, `--grug-sha` | command line | pr_review reads the review bot's posted findings with authenticated `gh`, or scores a replay's findings file. |
+| `--historical`, `--findings`, `--rescore`, `--grug-sha`, `--out` | command line | pr_review runner (`prr_runner.py`) reads posted findings with authenticated `gh`, scores a replay's findings file, or rescores a saved run; `--out` writes results and `--grug-sha` records the reviewer revision. |
+| `--grug`, `--live`, `--out` | command line | pr_review replay (`prr_replay.py`) requires `--grug`, `--live`, `--out`, and `LR_GATEWAY_URL` to run the reviewer against a local checkout. |
+| `--repo`, `--out`, `--after`, `--before` | command line | pr_review corpus (`prr_corpus.py`) `discover` and `controls` subcommands require target repositories, output path, and date bounds (`--after`, `--before`). |
+| `--root`, `--engine-url`, `--engine-model`, `--engine-key-env` | command line | fleet_steering static runner (`fs_runner.py`) requires `--root`; optional live-arm endpoint, model name, and environment variable holding the engine key. |
+| `--base-root`, `--head-root`, `--base`, `--head`, `--out-dir`, `--codex-auth` | command line | fleet_steering behavioural runner (`fs_behave.py`) uses `--root` (`run`/`knockout`), `--base-root`/`--head-root` (`gate`), `--base`/`--head` (`compare`), `--out-dir` for outputs, and `--codex-auth` for the linked Codex login file. |
 
 Settings are supplied through the environment or command-line flags; there is
 no configuration file to copy. No model server, agent CLI, replay checkout,
@@ -203,7 +206,6 @@ names what); the number it produced is not published.
 
 ### Interpreting agentic coding results
 
-<!-- AI-REVIEW 2026-10-28 [Codex GPT-6.1 Sol medium; internal serving build not exposed] ASSAY69-STALE-001: current measurements include valid runs and distinct corpus versions. -->
 The table contains both valid measurements and `void` runs. Each measurement
 records its date, corpus fingerprint and caveat in
 [`suites/agentic_coding/results/scoreboard.json`](suites/agentic_coding/results/scoreboard.json).
@@ -233,7 +235,6 @@ cd suites/agentic_coding
 python3 runner.py --agent '<agent>' --label '<model>' \
   --endpoint '<model-host>:11434' \
   --env '<HOST_VAR>={endpoint_host}' --env '<PORT_VAR>={endpoint_port}'
-# AI-REVIEW 2026-10-28 [Codex GPT-6.1 Sol, medium; internal serving build not exposed] ASSAY69-CWD-002:
 # Return to the repository root before editing records or running the renderer.
 cd ../..
 

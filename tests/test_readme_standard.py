@@ -18,6 +18,7 @@ import ast
 import json
 import re
 import shlex
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -37,6 +38,143 @@ SECTIONS = (
 
 # The public repositories the README may link to.
 PUBLIC_REPOS = {"assay", "infra-public"}
+
+# Non-user / internal environment variables excluded from the README config gate.
+# - LOOM_GATES_CONTAINER: internal guard set by the loom_gates container image (lg_guard.py).
+# - PATH: standard OS binary search path.
+EXCLUDED_CONFIG_ENV_VARS = frozenset({"LOOM_GATES_CONTAINER", "PATH"})
+
+# Internal container adapter scripts invoked by lg_replay.py inside the container,
+# not direct user entrypoints.
+EXCLUDED_CONFIG_PATHS = ("suites/loom_gates/adapters/",)
+
+
+def _iter_entrypoint_files(root: Path = ROOT) -> list[Path]:
+    """Return sorted Python files under suites/ and tools/, excluding internal adapters."""
+    files: list[Path] = []
+    for base in ("suites", "tools"):
+        base_dir = root / base
+        if not base_dir.is_dir():
+            continue
+        for path in sorted(base_dir.rglob("*.py")):
+            rel = path.relative_to(root).as_posix()
+            if any(rel.startswith(prefix) for prefix in EXCLUDED_CONFIG_PATHS):
+                continue
+            files.append(path)
+    return files
+
+
+def _is_os_environ(node: ast.AST) -> bool:
+    return (
+        isinstance(node, ast.Attribute)
+        and node.attr == "environ"
+        and isinstance(node.value, ast.Name)
+        and node.value.id == "os"
+    )
+
+
+def _extract_literal_env_reads(tree: ast.AST) -> set[str]:
+    """Extract literal environment variable names read via os.environ or os.getenv."""
+    found: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            # os.getenv("KEY", ...)
+            if (
+                node.func.attr == "getenv"
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id == "os"
+                and node.args
+                and isinstance(node.args[0], ast.Constant)
+                and isinstance(node.args[0].value, str)
+            ):
+                found.add(node.args[0].value)
+            # os.environ.get("KEY", ...)
+            elif (
+                node.func.attr == "get"
+                and _is_os_environ(node.func.value)
+                and node.args
+                and isinstance(node.args[0], ast.Constant)
+                and isinstance(node.args[0].value, str)
+            ):
+                found.add(node.args[0].value)
+        # os.environ["KEY"] (read only, not assignment or del)
+        elif (
+            isinstance(node, ast.Subscript)
+            and isinstance(node.ctx, ast.Load)
+            and _is_os_environ(node.value)
+            and isinstance(node.slice, ast.Constant)
+            and isinstance(node.slice.value, str)
+        ):
+            found.add(node.slice.value)
+        # "KEY" in os.environ / "KEY" not in os.environ
+        elif (
+            isinstance(node, ast.Compare)
+            and isinstance(node.left, ast.Constant)
+            and isinstance(node.left.value, str)
+        ):
+            for op, comp in zip(node.ops, node.comparators, strict=True):
+                if isinstance(op, (ast.In, ast.NotIn)) and _is_os_environ(comp):
+                    found.add(node.left.value)
+    return found
+
+
+def _extract_required_cli_flags(tree: ast.AST) -> set[str]:
+    """Extract CLI flags from add_argument(..., required=True) calls."""
+    found: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            if node.func.attr == "add_argument" and any(
+                kw.arg == "required" and isinstance(kw.value, ast.Constant) and kw.value.value is True
+                for kw in node.keywords
+            ):
+                flags = [
+                    arg.value
+                    for arg in node.args
+                    if isinstance(arg, ast.Constant)
+                    and isinstance(arg.value, str)
+                    and arg.value.startswith("-")
+                ]
+                if flags:
+                    long_flags = [f for f in flags if f.startswith("--")]
+                    found.add(long_flags[0] if long_flags else flags[0])
+    return found
+
+
+def _discover_config_settings(root: Path = ROOT) -> dict[str, list[str]]:
+    """Map each discovered user env var or required CLI flag to defining relative paths."""
+    discovered: dict[str, list[str]] = {}
+    for path in _iter_entrypoint_files(root):
+        rel = path.relative_to(root).as_posix()
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=rel)
+        settings = (
+            _extract_literal_env_reads(tree) - EXCLUDED_CONFIG_ENV_VARS
+        ) | _extract_required_cli_flags(tree)
+        for setting in sorted(settings):
+            discovered.setdefault(setting, []).append(rel)
+    return discovered
+
+
+def _find_missing_config_settings(config_body: str, root: Path = ROOT) -> list[tuple[str, list[str]]]:
+    """Return sorted (setting, paths) pairs discovered in code but absent from config_body."""
+    discovered = _discover_config_settings(root)
+    return [(setting, paths) for setting, paths in sorted(discovered.items()) if setting not in config_body]
+
+
+def _find_ai_review_markers(root: Path = ROOT) -> list[tuple[str, int, str]]:
+    """Return (rel_path, line_no, line) for any AI-REVIEW marker in root or suite READMEs."""
+    readmes = [root / "README.md"]
+    suites_dir = root / "suites"
+    if suites_dir.is_dir():
+        readmes.extend(sorted(suites_dir.rglob("README.md")))
+    hits: list[tuple[str, int, str]] = []
+    for path in readmes:
+        if not path.is_file():
+            continue
+        rel = path.relative_to(root).as_posix()
+        for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+            if "AI-REVIEW" in line:
+                hits.append((rel, lineno, line))
+    return hits
 
 
 def _sections(text: str) -> dict[str, str]:
@@ -109,6 +247,8 @@ class ReadmeStandardTest(unittest.TestCase):
                 self.assertIn(line.strip(), body)
 
     def test_configuration_names_the_settings_the_suites_read(self):
+        # Covers dynamically read env vars (e.g. cloud provider keys, --engine-key-env)
+        # and runtime-enforced flags that static AST traversal cannot infer.
         body = self.sections.get("Configuration", "")
         for setting in (
             "OLLAMA_BASE_URL",
@@ -116,6 +256,10 @@ class ReadmeStandardTest(unittest.TestCase):
             "OFF_PARQUET_PATH",
             "POOLSIDE_API_KEY",
             "OPENROUTER_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "GEMINI_API_KEY",
+            "OPENAI_API_KEY",
+            "OPENCODE_GO_API_KEY",
             "LR_GATEWAY_URL",
             "LR_DEBUG",
             "OFF_PARQUET_OPTIONAL",
@@ -124,9 +268,28 @@ class ReadmeStandardTest(unittest.TestCase):
             "DD_API_KEY",
             "DD_SITE",
             "OPENROUTER_REFERER",
+            "LEAKSCAN_TERMS",
             "--endpoint",
             "--env",
             "--url",
+            "--engine-url",
+            "--engine-model",
+            "--engine-key-env",
+            "--codex-auth",
+            "--root",
+            "--base-root",
+            "--head-root",
+            "--base",
+            "--head",
+            "--out-dir",
+            "--out",
+            "--grug-sha",
+            "--rescore",
+            "--live",
+            "--historical",
+            "--findings",
+            "--after",
+            "--before",
         ):
             with self.subTest(setting=setting):
                 self.assertIn(setting, body)
@@ -152,6 +315,49 @@ class ReadmeStandardTest(unittest.TestCase):
                 ):
                     self.assertIn(call.args[0].value, self.sections["Configuration"])
 
+    def test_discovered_config_settings_are_documented(self):
+        missing = _find_missing_config_settings(self.sections.get("Configuration", ""), ROOT)
+        if missing:
+            details = "; ".join(f"{setting} ({', '.join(paths)})" for setting, paths in missing)
+            self.fail(f"Undocumented configuration settings missing from README.md Configuration: {details}")
+
+    def test_readmes_have_no_ai_review_markers(self):
+        hits = _find_ai_review_markers(ROOT)
+        if hits:
+            details = "; ".join(f"{rel}:{lineno}" for rel, lineno, _ in hits)
+            self.fail(f"Leftover AI-REVIEW markers found in public READMEs: {details}")
+
+    def test_ast_config_gate_flags_synthetic_undocumented_settings(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_root = Path(tmp)
+            script = tmp_root / "suites" / "demo" / "demo_runner.py"
+            script.parent.mkdir(parents=True)
+            script.write_text(
+                "import argparse, os\n"
+                'VAL = os.environ.get("TEST_UNDOCUMENTED_VAR")\n'
+                "ap = argparse.ArgumentParser()\n"
+                'ap.add_argument("--test-undocumented", required=True)\n',
+                encoding="utf-8",
+            )
+            missing = _find_missing_config_settings("", tmp_root)
+            self.assertEqual(
+                missing,
+                [
+                    ("--test-undocumented", ["suites/demo/demo_runner.py"]),
+                    ("TEST_UNDOCUMENTED_VAR", ["suites/demo/demo_runner.py"]),
+                ],
+            )
+
+    def test_ai_review_hygiene_gate_flags_synthetic_marker_in_readme_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_root = Path(tmp)
+            (tmp_root / "README.md").write_text("# demo\n<!-- AI-REVIEW test -->\n", encoding="utf-8")
+            fixture = tmp_root / "suites" / "demo" / "cases" / "case.json"
+            fixture.parent.mkdir(parents=True)
+            fixture.write_text('{"pattern": "AI-REVIEW"}\n', encoding="utf-8")
+            hits = _find_ai_review_markers(tmp_root)
+            self.assertEqual(hits, [("README.md", 2, "<!-- AI-REVIEW test -->")])
+
     def test_scoreboard_walkthrough_paths_follow_its_directory_changes(self):
         section = self.text.split("### Adding a model to the scoreboard", 1)[1]
         block = re.search(r"```bash\n(.*?)```", section, re.S).group(1)
@@ -164,7 +370,8 @@ class ReadmeStandardTest(unittest.TestCase):
 
     def _source_text(self) -> str:
         if not hasattr(self, "_src"):
-            self._src = "\n".join(p.read_text(encoding="utf-8") for p in (ROOT / "suites").rglob("*.py"))
+            paths = list((ROOT / "suites").rglob("*.py")) + list((ROOT / "tools").rglob("*.py"))
+            self._src = "\n".join(p.read_text(encoding="utf-8") for p in paths)
         return self._src
 
     def test_status_links_one_live_issue_in_this_repo(self):
