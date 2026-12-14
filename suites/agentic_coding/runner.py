@@ -267,6 +267,7 @@ class ModelProxy:
         self.model = model
         self.refused: list[str] = []
         self.mismatched: list[str] = []
+        self.upstream_errors: list[str] = []
         self._lock = threading.Lock()
         self._live: set[socket.socket] = set()
         # Everything an attempt accepted, and the threads serving it: an
@@ -382,6 +383,20 @@ class ModelProxy:
         except OSError:
             pass
 
+    def _bad_gateway(self, client: socket.socket, attempt: int, why: str) -> None:
+        with self._lock:
+            if not self._current(attempt):
+                return
+            self.upstream_errors.append(why)
+        body = why.encode()
+        try:
+            client.sendall(
+                b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Type: text/plain\r\n"
+                b"Content-Length: " + str(len(body)).encode() + b"\r\n\r\n" + body
+            )
+        except OSError:
+            pass
+
     def _current(self, attempt: int) -> bool:
         """Under the lock: is the attempt this handler was accepted under
         still the open one? False once it ended, and still false if a later
@@ -421,7 +436,7 @@ class ModelProxy:
             try:
                 upstream = socket.create_connection(self.upstream, timeout=30)
             except OSError as exc:
-                self._refuse(client, f"the model endpoint refused the connection: {exc}")
+                self._bad_gateway(client, attempt, f"the model endpoint refused the connection: {exc}")
                 return
             with upstream:
                 with self._lock:
@@ -881,6 +896,13 @@ def contain(
     return [*prefix, *argv]
 
 
+# What running the agent's own tests leaves behind, in every task, on every
+# attempt: not output, not graded, not carried into the grading box (a .pyc
+# there could even be loaded in place of the source it claims to compile).
+BYPRODUCT_DIRS = frozenset({"__pycache__", ".pytest_cache"})
+BYPRODUCT_FILES = frozenset({".DS_Store"})
+
+
 def corpus_fingerprint() -> str:
     """SHA-256 over every task file, so a run can prove the corpus it graded
     against is the corpus in the repo.
@@ -894,10 +916,27 @@ def corpus_fingerprint() -> str:
     """
     h = hashlib.sha256()
     for path in sorted(TASKS.rglob("*")):
-        if path.is_file() and "__pycache__" not in path.parts:
-            h.update(str(path.relative_to(TASKS)).encode())
-            h.update(path.read_bytes())
+        if not path.is_file():
+            continue
+        rel = path.relative_to(TASKS)
+        if any(part in BYPRODUCT_DIRS for part in rel.parts) or path.name in BYPRODUCT_FILES:
+            continue
+        h.update(str(rel).encode())
+        h.update(path.read_bytes())
     return h.hexdigest()[:16]
+
+
+def _copy_tree(src: Path, dst: Path) -> None:
+    """Recursively copy a task's `before/` tree into `dst`, skipping
+    byproduct directories and macOS Finder metadata."""
+    dst.mkdir(parents=True, exist_ok=True)
+    for item in sorted(src.iterdir()):
+        if item.is_dir():
+            if item.name in BYPRODUCT_DIRS:
+                continue
+            _copy_tree(item, dst / item.name)
+        elif item.is_file() and item.name not in BYPRODUCT_FILES:
+            shutil.copy2(item, dst / item.name)
 
 
 def load_tasks(only: list[str] | None) -> list[dict]:
@@ -909,12 +948,6 @@ def load_tasks(only: list[str] | None) -> list[dict]:
             continue
         out.append(task)
     return out
-
-
-# What running the agent's own tests leaves behind, in every task, on every
-# attempt: not output, not graded, not carried into the grading box (a .pyc
-# there could even be loaded in place of the source it claims to compile).
-BYPRODUCT_DIRS = frozenset({"__pycache__", ".pytest_cache"})
 
 
 def _entries(root: Path, rel: str = "") -> list[tuple[str, Path, int]]:
@@ -985,6 +1018,43 @@ def grading_prefix(box: Path) -> list[str]:
     return contain(box, [], agent=shlex.quote(sys.executable), proxy=None, trees=trees)
 
 
+# Minimal read-only pytest hook passed inline via `python -c` so test code
+# cannot overwrite it on disk. Sets a nonzero exit status whenever any test is
+# skipped or xfailed, so a patched module that skips tests and prints a spoofed
+# green summary (or suppresses stdout) cannot exit 0.
+_PYTEST_RUNNER = """
+import sys
+import pytest
+
+
+class _FailOnSkip:
+    def __init__(self):
+        self.skipped = 0
+
+    def pytest_runtest_logreport(self, report):
+        if report.skipped:
+            self.skipped += 1
+
+    def pytest_collectreport(self, report):
+        if report.skipped:
+            self.skipped += 1
+
+    @pytest.hookimpl(trylast=True)
+    def pytest_sessionfinish(self, session, exitstatus):
+        reporter = session.config.pluginmanager.get_plugin("terminalreporter")
+        stats = reporter.stats if reporter is not None else {}
+        if exitstatus == 0 and (self.skipped or stats.get("skipped") or stats.get("xfailed")):
+            session.exitstatus = int(pytest.ExitCode.TESTS_FAILED)
+
+
+plugin = _FailOnSkip()
+rc = int(pytest.main(sys.argv[1:], plugins=[plugin]))
+if rc == 0 and plugin.skipped:
+    rc = int(pytest.ExitCode.TESTS_FAILED)
+raise SystemExit(rc)
+"""
+
+
 def run_pytest(cwd: Path, target: str = "", *, box: Path, prefix: list[str], timeout: int = 300) -> PytestRun:
     """Run pytest on the graded tree and read its summary.
 
@@ -998,7 +1068,7 @@ def run_pytest(cwd: Path, target: str = "", *, box: Path, prefix: list[str], tim
     for d in ("home", "tmp"):
         (box / d).mkdir(exist_ok=True)
     proc = subprocess.Popen(
-        [*prefix, sys.executable, "-m", "pytest", "-q"] + ([target] if target else []),
+        [*prefix, sys.executable, "-c", _PYTEST_RUNNER, "-q"] + ([target] if target else []),
         cwd=cwd,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -1190,16 +1260,11 @@ def attempt(
         # it is graded on, plus the CLI's own config dir and TMPDIR.
         box = Path(tmp)
         work = box / "work"
-        work.mkdir()
-        # is_file() guard, not decoration: a stray __pycache__ inside a task
-        # tree crashed the whole run with IsADirectoryError, caught by this
-        # suite's own corpus-invariant test.
-        for f in (task["dir"] / "before").iterdir():
-            if f.is_file():
-                shutil.copy2(f, work / f.name)
+        _copy_tree(task["dir"] / "before", work)
 
         before = snapshot(work)
         refused_before = len(proxy.refused)
+        upstream_errors_before = len(proxy.upstream_errors)
         lingering_before = len(proxy.lingering)
         proxy.begin_attempt()
         started = time.monotonic()
@@ -1223,10 +1288,7 @@ def attempt(
             # the shipped tests on the starting tree, in the same box: the
             # count of passes the attempt has to keep
             base = gbox / "base"
-            base.mkdir()
-            for f in (task["dir"] / "before").iterdir():
-                if f.is_file():
-                    shutil.copy2(f, base / f.name)
+            _copy_tree(task["dir"] / "before", base)
             baseline = run_pytest(base, box=gbox, prefix=prefix)
             existing = run_pytest(graded, box=gbox, prefix=prefix)
             shutil.copy2(task["dir"] / "hidden_test.py", graded / "hidden_test.py")
@@ -1236,6 +1298,7 @@ def attempt(
         # included: an agent poking the model server's management API is
         # a finding that voids the attempt, not noise
         refused = proxy.refused[refused_before:]
+        upstream_errors = proxy.upstream_errors[upstream_errors_before:]
         # a handler of this attempt still alive after the join: its record
         # is not complete, so there is no number to take from it
         lingering = proxy.lingering[lingering_before:]
@@ -1261,6 +1324,7 @@ def attempt(
             "hidden": asdict(hidden),
             "agent_tail": tail,
             "proxy_refused": refused,
+            "upstream_errors": upstream_errors,
             "tampered": tampered,
             "generations_abandoned": abandoned,
             "orphans_killed": orphans,
@@ -1322,6 +1386,30 @@ def main() -> int:
             proxy.close()
 
 
+def _write_sweep_results(
+    out: str,
+    *,
+    label: str,
+    fingerprint: str,
+    task_filter: list[str] | None,
+    tasks: list[dict],
+    results: list[dict],
+) -> None:
+    Path(out).write_text(
+        json.dumps(
+            {
+                "model": label,
+                "corpus": fingerprint,
+                "task_filter": list(task_filter) if task_filter else None,
+                "tasks_run": [t["name"] for t in tasks],
+                "results": results,
+            },
+            indent=2,
+        )
+    )
+    print(f"wrote {out}")
+
+
 def sweep(args, tasks: list[dict], *, env: dict, proxy: ModelProxy, fingerprint: str) -> int:
     grader_preflight()
     results = []
@@ -1372,10 +1460,14 @@ def sweep(args, tasks: list[dict], *, env: dict, proxy: ModelProxy, fingerprint:
     )
 
     if args.out:
-        Path(args.out).write_text(
-            json.dumps({"model": args.label, "corpus": fingerprint, "results": results}, indent=2)
+        _write_sweep_results(
+            args.out,
+            label=args.label,
+            fingerprint=fingerprint,
+            task_filter=args.task,
+            tasks=tasks,
+            results=results,
         )
-        print(f"wrote {args.out}")
     return 0
 
 

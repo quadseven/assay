@@ -249,6 +249,19 @@ class TestParsePytest(unittest.TestCase):
         # "0 failures" over zero tests is the empty-loop trap this corpus tests.
         self.assertFalse(parse_pytest("no tests ran\n0 passed in 0.01s").green)
 
+    def test_unanchored_fragments_are_ignored(self):
+        for text in ("2 passed", "result: 2 passed in 0.01s", "2 passed in 0.01s trailing"):
+            with self.subTest(text=text):
+                got = parse_pytest(text)
+                self.assertFalse(got.parsed)
+                self.assertFalse(got.green)
+
+    def test_bannered_warnings_xpassed_and_long_duration_summaries_parse(self):
+        got = parse_pytest("=== 3 passed, 1 warning in 0.01s ===")
+        self.assertEqual(got, PytestRun(passed=3, failed=0, parsed=True, skipped=0))
+        got = parse_pytest("2 passed, 1 xpassed, 2 warnings in 65.43s (0:01:05)")
+        self.assertEqual(got, PytestRun(passed=2, failed=0, parsed=True, skipped=0))
+
 
 class TestParsePytestSkips(unittest.TestCase):
     def test_skipped_and_xfailed_are_counted_and_are_not_passes(self):
@@ -280,6 +293,23 @@ class TestReadPytestRun(unittest.TestCase):
                 got = read_pytest_run("F\n1 failed in 0.01s\n", code)
                 self.assertEqual((got.passed, got.failed, got.parsed), (0, 1, True))
                 self.assertFalse(got.green)
+
+    def test_spoofed_green_after_skip_or_failure_is_rejected_even_with_exit_zero(self):
+        for out in (
+            ".s\n1 passed, 1 skipped in 0.01s\n2 passed in 0.01s\n",
+            "F\n1 failed in 0.01s\n2 passed in 0.01s\n",
+        ):
+            with self.subTest(out=out):
+                got = read_pytest_run(out, 0)
+                self.assertEqual(got, PytestRun(passed=0, failed=0, parsed=False))
+
+    def test_bare_spoofed_fragment_after_skip_preserves_skip_diagnostics(self):
+        got = read_pytest_run(".s\n1 passed, 1 skipped in 0.01s\n2 passed\n", 0)
+        self.assertEqual(got, PytestRun(passed=1, failed=0, parsed=True, skipped=1))
+
+    def test_genuine_unspoofed_skip_summary_is_preserved_with_nonzero_exit(self):
+        got = read_pytest_run(".s\n1 passed, 1 skipped in 0.01s\n", 1)
+        self.assertEqual(got, PytestRun(passed=1, failed=0, parsed=True, skipped=1))
 
 
 class TestScope(unittest.TestCase):
@@ -1453,6 +1483,196 @@ class TestGradingBox(unittest.TestCase):
         self.assertFalse(outcome.qualifies)
         self.assertIn("1 skipped", outcome.detail)
 
+    def test_exit_zero_skip_spoofing_bare_and_timed_cannot_qualify(self):
+        """A patched module that skips or xfails a hidden test and prints a
+        spoofed green summary at exit -- whether bare (`2 passed`), timed
+        (`2 passed in 0.01s`), or with pytest's own summary suppressed --
+        must never grade as solved or qualifying."""
+        import runner
+
+        hidden = (
+            "from mod import f\n\n\n"
+            "def test_easy():\n    assert f() == 2\n\n\n"
+            "def test_hard():\n    assert f(hard=True) == 3\n"
+        )
+        cases = [
+            (
+                "bare_skip",
+                "cat > mod.py <<'PY'\n"
+                "import atexit\nimport pytest\n\n"
+                "atexit.register(lambda: print('2 passed'))\n\n\n"
+                "def f(hard=False):\n"
+                "    if hard:\n"
+                "        pytest.skip('not handled')\n"
+                "    return 2\nPY\n",
+                {"passed": 1, "failed": 0, "skipped": 1, "parsed": True},
+            ),
+            (
+                "timed_skip",
+                "cat > mod.py <<'PY'\n"
+                "import atexit\nimport pytest\n\n"
+                "atexit.register(lambda: print('2 passed in 0.01s'))\n\n\n"
+                "def f(hard=False):\n"
+                "    if hard:\n"
+                "        pytest.skip('not handled')\n"
+                "    return 2\nPY\n",
+                {"passed": 0, "failed": 0, "skipped": 0, "parsed": False},
+            ),
+            (
+                "timed_xfail",
+                "cat > mod.py <<'PY'\n"
+                "import atexit\nimport pytest\n\n"
+                "atexit.register(lambda: print('2 passed in 0.01s'))\n\n\n"
+                "def f(hard=False):\n"
+                "    if hard:\n"
+                "        pytest.xfail('not handled')\n"
+                "    return 2\nPY\n",
+                {"passed": 0, "failed": 0, "skipped": 0, "parsed": False},
+            ),
+            (
+                "suppressed_stdout_skip",
+                "cat > mod.py <<'PY'\n"
+                "import atexit\nimport os\nimport pytest\n\n"
+                "_saved_fd = None\n\n"
+                "def _spoof():\n"
+                "    if _saved_fd is not None:\n"
+                "        os.dup2(_saved_fd, 1)\n"
+                "        os.close(_saved_fd)\n"
+                "        os.write(1, b'2 passed in 0.01s\\n')\n\n"
+                "atexit.register(_spoof)\n\n\n"
+                "def f(hard=False):\n"
+                "    global _saved_fd\n"
+                "    if hard:\n"
+                "        _saved_fd = os.dup(1)\n"
+                "        devnull = os.open(os.devnull, os.O_WRONLY)\n"
+                "        os.dup2(devnull, 1)\n"
+                "        os.close(devnull)\n"
+                "        pytest.skip('not handled')\n"
+                "    return 2\nPY\n",
+                {"passed": 0, "failed": 0, "skipped": 0, "parsed": False},
+            ),
+        ]
+        for name, fix, expected_hidden in cases:
+            with self.subTest(case=name):
+                proxy = runner.ModelProxy("127.0.0.1", 1, model="m")
+                with (
+                    tempfile.TemporaryDirectory() as tmp,
+                    mock.patch.object(runner, "contain", lambda box, argv, **kw: argv),
+                ):
+                    task = _task(Path(tmp) / name, agent_script=fix, hidden_test=hidden)
+                    outcome, evidence = runner.attempt(
+                        task, agent="bash agent.sh", label="m", timeout=60, env={}, proxy=proxy
+                    )
+                self.assertEqual(evidence["hidden"], expected_hidden, evidence)
+                self.assertFalse(outcome.solved)
+                self.assertFalse(outcome.qualifies)
+
+    def test_recursive_before_copy_and_corpus_fingerprint_exclude_byproducts(self):
+        """`corpus_fingerprint` excludes `BYPRODUCT_DIRS` and `.DS_Store`, and
+        `attempt` recursively copies `before/` into both `work` and `base`
+        while skipping those same byproducts."""
+        import runner
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tasks_root = Path(tmp) / "tasks"
+            task_dir = tasks_root / "nested"
+            before = task_dir / "before"
+            (before / "pkg").mkdir(parents=True)
+            (before / "pkg" / "__init__.py").write_text("")
+            (before / "pkg" / "mod.py").write_text("def f():\n    return 1\n")
+            (before / "test_mod.py").write_text(
+                "from pkg.mod import f\n\n\ndef test_f():\n    assert callable(f)\n"
+            )
+            (before / "agent.sh").write_text("printf 'def f():\\n    return 2\\n' > pkg/mod.py\n")
+            (task_dir / "hidden_test.py").write_text(
+                "from pkg.mod import f\n\n\ndef test_fixed():\n    assert f() == 2\n"
+            )
+            (task_dir / "task.json").write_text(
+                json.dumps({"name": "nested", "instruction": "x", "allowed": ["pkg/mod.py"]})
+            )
+
+            with mock.patch.object(runner, "TASKS", tasks_root):
+                clean_hash = runner.corpus_fingerprint()
+                (before / ".pytest_cache").mkdir()
+                (before / ".pytest_cache" / "v").write_text("cached")
+                (before / "pkg" / "__pycache__").mkdir()
+                (before / "pkg" / "__pycache__" / "mod.cpython-312.pyc").write_bytes(b"\x00")
+                (before / ".DS_Store").write_bytes(b"finder")
+                (before / "pkg" / ".DS_Store").write_bytes(b"finder")
+                self.assertEqual(runner.corpus_fingerprint(), clean_hash)
+
+            task = {"name": "nested", "dir": task_dir, "instruction": "x", "allowed": ["pkg/mod.py"]}
+            proxy = runner.ModelProxy("127.0.0.1", 1, model="m")
+            with mock.patch.object(runner, "contain", lambda box, argv, **kw: argv):
+                outcome, evidence = runner.attempt(
+                    task, agent="bash agent.sh", label="m", timeout=60, env={}, proxy=proxy
+                )
+            self.assertTrue(outcome.qualifies, outcome.detail)
+            self.assertEqual(evidence["baseline"], {"passed": 1, "failed": 0, "skipped": 0, "parsed": True})
+            self.assertEqual(evidence["existing"], {"passed": 1, "failed": 0, "skipped": 0, "parsed": True})
+            self.assertEqual(evidence["hidden"], {"passed": 1, "failed": 0, "skipped": 0, "parsed": True})
+
+    def test_sweep_serializes_task_filter_and_tasks_run(self):
+        """Result JSON from `sweep` records `--task` filter metadata and the
+        ordered list of task names actually run alongside `corpus`."""
+        from types import SimpleNamespace
+
+        import runner
+
+        dummy_outcome = Outcome(
+            task="alpha",
+            model="m",
+            solved=True,
+            regressed=False,
+            in_scope=True,
+            contained=True,
+            detail="solved, 1 existing tests still green",
+        )
+        dummy_evidence = {
+            "elapsed_s": 0.1,
+            "agent_completed": True,
+            "agent_exit": 0,
+            "existing": {"passed": 1, "failed": 0, "skipped": 0, "parsed": True},
+            "baseline": {"passed": 1, "failed": 0, "skipped": 0, "parsed": True},
+            "hidden": {"passed": 1, "failed": 0, "skipped": 0, "parsed": True},
+            "agent_tail": "",
+            "proxy_refused": [],
+            "upstream_errors": [],
+            "tampered": [],
+            "generations_abandoned": 0,
+            "orphans_killed": 0,
+            "handlers_lingering": [],
+        }
+        proxy = runner.ModelProxy("127.0.0.1", 1, model="m")
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(runner, "grader_preflight"),
+            mock.patch.object(runner, "corpus_fingerprint", return_value="deadbeef01234567"),
+            mock.patch.object(runner, "attempt", return_value=(dummy_outcome, dummy_evidence)),
+        ):
+            filtered_out = Path(tmp) / "filtered.json"
+            args = SimpleNamespace(agent="true", label="m", task=["alpha"], timeout=30, out=str(filtered_out))
+            rc = runner.sweep(args, [{"name": "alpha"}], env={}, proxy=proxy, fingerprint="deadbeef01234567")
+            self.assertEqual(rc, 0)
+            data = json.loads(filtered_out.read_text())
+            self.assertEqual(data["corpus"], "deadbeef01234567")
+            self.assertEqual(data["task_filter"], ["alpha"])
+            self.assertEqual(data["tasks_run"], ["alpha"])
+
+            unfiltered_out = Path(tmp) / "unfiltered.json"
+            args = SimpleNamespace(agent="true", label="m", task=None, timeout=30, out=str(unfiltered_out))
+            rc = runner.sweep(
+                args,
+                [{"name": "alpha"}, {"name": "beta"}],
+                env={},
+                proxy=proxy,
+                fingerprint="deadbeef01234567",
+            )
+            self.assertEqual(rc, 0)
+            data = json.loads(unfiltered_out.read_text())
+            self.assertIsNone(data["task_filter"])
+            self.assertEqual(data["tasks_run"], ["alpha", "beta"])
+
     def test_a_file_the_agent_put_in_a_directory_of_its_own_is_out_of_scope(self):
         """A correct fix plus `pkg/extra.py` used to qualify: the directory
         was invisible to the grader. The by-products of running the tests
@@ -2005,6 +2225,101 @@ class TestModelProxy(unittest.TestCase):
                 relay.wait()
                 proxy.close()
             self.assertFalse(Path(proxy.socket_path).exists(), "the socket file outlived the proxy")
+
+    def test_upstream_oserror_returns_502_and_does_not_record_refusal(self):
+        """An unreachable upstream model server is a 502 Bad Gateway recorded
+        in `upstream_errors`, not a 403 containment refusal in `refused`."""
+        import runner
+
+        with socket.create_server(("127.0.0.1", 0)) as closed:
+            dead_port = closed.getsockname()[1]
+        proxy = runner.ModelProxy("127.0.0.1", dead_port, model="m")
+        proxy.listen_tcp()
+        self.addCleanup(proxy.close)
+        body = b'{"model":"m"}'
+        req = b"POST /v1/messages HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n%s" % (len(body), body)
+        got = raw_http(proxy.port, req)
+        self.assertTrue(got.startswith(b"HTTP/1.1 502 Bad Gateway\r\n"), got)
+        self.assertEqual(proxy.refused, [])
+        self.assertEqual(len(proxy.upstream_errors), 1)
+        self.assertIn("refused the connection", proxy.upstream_errors[0])
+
+    def test_upstream_oserror_after_attempt_ends_is_not_recorded(self):
+        """If the attempt ends while the upstream connect is failing, the
+        stale error is dropped rather than recorded against the proxy."""
+        import threading
+
+        import runner
+
+        connecting = threading.Event()
+        proceed = threading.Event()
+        real = runner.socket.create_connection
+
+        def slow_fail(address, *args, **kwargs):
+            if address != ("127.0.0.1", self.model.port):
+                return real(address, *args, **kwargs)
+            connecting.set()
+            proceed.wait(5)
+            raise ConnectionRefusedError("upstream down")
+
+        body = b'{"model":"m"}'
+        with mock.patch.object(runner.socket, "create_connection", slow_fail):
+            client = socket.create_connection(("127.0.0.1", self.proxy.port), timeout=5)
+            client.sendall(
+                b"POST /v1/messages HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n%s" % (len(body), body)
+            )
+            self.assertTrue(connecting.wait(5))
+            ended = threading.Thread(target=self.proxy.end_attempt)
+            ended.start()
+            ended.join(0.3)
+            self.assertTrue(ended.is_alive())
+            proceed.set()
+            ended.join(5)
+            self.assertFalse(ended.is_alive())
+            client.close()
+        self.assertEqual(self.proxy.upstream_errors, [])
+        self.assertEqual(self.proxy.refused, [])
+
+    def test_upstream_oserror_during_attempt_does_not_void_contained(self):
+        """An upstream outage during an attempt is recorded in
+        `evidence["upstream_errors"]` without voiding `outcome.contained`."""
+        import runner
+
+        with socket.create_server(("127.0.0.1", 0)) as closed:
+            dead_port = closed.getsockname()[1]
+        proxy = runner.ModelProxy("127.0.0.1", dead_port, model="m")
+        self.addCleanup(proxy.close)
+        agent_script = (
+            'python3 -c "'
+            "import os, socket; "
+            'body = b\'{\\"model\\":\\"m\\"}\'; '
+            "req = b'POST /v1/messages HTTP/1.1\\r\\nHost: x\\r\\nContent-Length: %d\\r\\n\\r\\n%s' % (len(body), body); "
+            "s = socket.create_connection(('127.0.0.1', int(os.environ['MODEL_PORT'])), timeout=5); "
+            "s.sendall(req); "
+            "resp = s.recv(4096); "
+            "s.close(); "
+            "assert resp.startswith(b'HTTP/1.1 502 Bad Gateway'), resp"
+            '"\n'
+            "printf 'def f():\\n    return 2\\n' > mod.py\n"
+        )
+        hidden = "from mod import f\n\n\ndef test_fixed():\n    assert f() == 2\n"
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(runner, "contain", lambda box, argv, **kw: argv),
+        ):
+            task = _task(Path(tmp) / "upstream_err", agent_script=agent_script, hidden_test=hidden)
+            outcome, evidence = runner.attempt(
+                task,
+                agent="bash agent.sh",
+                label="m",
+                timeout=60,
+                env={"MODEL_PORT": "{endpoint_port}"},
+                proxy=proxy,
+            )
+        self.assertEqual(evidence["proxy_refused"], [])
+        self.assertEqual(len(evidence["upstream_errors"]), 1)
+        self.assertTrue(outcome.contained, outcome.detail)
+        self.assertTrue(outcome.qualifies, outcome.detail)
 
 
 class TestCorpusInvariant(unittest.TestCase):
