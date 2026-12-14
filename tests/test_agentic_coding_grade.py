@@ -1863,6 +1863,127 @@ class TestModelProxy(unittest.TestCase):
         self.assertTrue(self.model.requests[0].endswith(body))
         self.assertNotIn(b"/api/delete", self.model.requests[0])
 
+    def test_malformed_http_framing_and_smuggling_attempts_are_refused(self):
+        """Strict HTTP/1.1 framing: bare CR/LF/NUL, malformed header names or
+        lines, duplicate or non-ASCII-digit Content-Length, non-zero
+        Content-Length on HEAD, and invalid HTTP versions are all refused
+        with 403 and never forwarded upstream."""
+        import runner
+
+        cases = [
+            (
+                "bare_lf_pipelined_smuggle",
+                b"HEAD /api/hello HTTP/1.1\r\n"
+                b"Host: localhost\n"
+                b"Connection: keep-alive\n\n"
+                b"GET /v1/models HTTP/1.1\n"
+                b"Host: localhost\r\n\r\n",
+            ),
+            (
+                "bare_lf_transfer_encoding",
+                b"HEAD /api/hello HTTP/1.1\r\nHost: localhost\nTransfer-Encoding: chunked\r\n\r\n",
+            ),
+            (
+                "bare_cr_in_header",
+                b"HEAD /api/hello HTTP/1.1\r\nHost: localhost\rX-Smuggle: 1\r\n\r\n",
+            ),
+            (
+                "nul_byte_in_header",
+                b"HEAD /api/hello HTTP/1.1\r\nHost: local\x00host\r\n\r\n",
+            ),
+            (
+                "whitespace_before_colon_te",
+                b"HEAD /api/hello HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding : chunked\r\n\r\n",
+            ),
+            (
+                "whitespace_before_colon_host",
+                b"HEAD /api/hello HTTP/1.1\r\nHost : localhost\r\n\r\n",
+            ),
+            (
+                "obs_fold_continuation",
+                b"HEAD /api/hello HTTP/1.1\r\nHost: localhost\r\n continued\r\n\r\n",
+            ),
+            (
+                "header_without_colon",
+                b"HEAD /api/hello HTTP/1.1\r\nHost: localhost\r\nNotAHeader\r\n\r\n",
+            ),
+            (
+                "duplicate_content_length_conflicting",
+                b"HEAD /api/hello HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\nContent-Length: 0\r\n\r\n",
+            ),
+            (
+                "duplicate_content_length_identical",
+                b"HEAD /api/hello HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nContent-Length: 0\r\n\r\n",
+            ),
+            (
+                "content_length_plus_sign",
+                b"POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nContent-Length: +5\r\n\r\nhello",
+            ),
+            (
+                "content_length_underscore",
+                b"POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1_0\r\n\r\n0123456789",
+            ),
+            (
+                "content_length_unicode_arabic_digit",
+                b"POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nContent-Length: "
+                + "\u0665".encode()
+                + b"\r\n\r\nhello",
+            ),
+            (
+                "content_length_unicode_superscript",
+                b"POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nContent-Length: "
+                + "\u00b2".encode()
+                + b"\r\n\r\nhi",
+            ),
+            (
+                "content_length_empty",
+                b"HEAD /api/hello HTTP/1.1\r\nHost: localhost\r\nContent-Length: \r\n\r\n",
+            ),
+            (
+                "nonzero_content_length_on_head",
+                b"HEAD /api/hello HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\n\r\nhello",
+            ),
+            (
+                "invalid_http_version_1_2",
+                b"HEAD /api/hello HTTP/1.2\r\nHost: localhost\r\n\r\n",
+            ),
+            (
+                "invalid_http_version_1_9",
+                b"HEAD /api/hello HTTP/1.9\r\nHost: localhost\r\n\r\n",
+            ),
+            (
+                "invalid_http_version_2_0",
+                b"HEAD /api/hello HTTP/2.0\r\nHost: localhost\r\n\r\n",
+            ),
+        ]
+        for name, raw in cases:
+            with self.subTest(case=name):
+                got = raw_http(self.proxy.port, raw)
+                self.assertTrue(got.startswith(b"HTTP/1.1 403 Forbidden\r\n"), f"{name}: {got!r}")
+        self.assertEqual(
+            self.model.requests, [], "a smuggled or malformed request reached the upstream server"
+        )
+        self.assertEqual(len(self.proxy.refused), len(cases))
+
+        # Empty header line inside head (direct unit check on check_request).
+        empty_line = runner.check_request(b"HEAD /api/hello HTTP/1.1\r\n\r\nHost: localhost", model="m")
+        self.assertIsInstance(empty_line, str)
+
+    def test_valid_http_1_0_and_canonical_header_rebuilding(self):
+        """HTTP/1.0 requests and valid OWS around header values are accepted
+        and forwarded with canonically rebuilt header lines."""
+        got = raw_http(
+            self.proxy.port,
+            b"HEAD /api/hello HTTP/1.0\r\nHost: \tlocalhost \t\r\nX-Custom:   ok  \r\n\r\n",
+        )
+        self.assertEqual(got, self.model.response)
+        self.assertEqual(len(self.model.requests), 1)
+        self.assertEqual(
+            self.model.requests[0],
+            b"HEAD /api/hello HTTP/1.0\r\nHost: localhost\r\nX-Custom: ok\r\nConnection: close\r\n\r\n",
+        )
+        self.assertEqual(self.proxy.refused, [])
+
     def _stalling(self):
         import runner
 
