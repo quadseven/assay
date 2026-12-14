@@ -12,6 +12,7 @@ with no paid model is not a recommendation at all.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 REQUIRED_SIZES = ("10k", "40k")
@@ -42,6 +43,14 @@ def _worst(rows: list[dict], field: str) -> float:
     return max(r[field] for r in rows)
 
 
+def _is_finite_number(value: object) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def _non_finite_sizes(sizes: dict[str, dict], field: str) -> list[str]:
+    return [s for s in REQUIRED_SIZES if not _is_finite_number(sizes[s].get(field))]
+
+
 def _faults(sizes: dict[str, dict]) -> list[str]:
     """Every limit the model breaks, worst size first; empty when eligible."""
     missing = [s for s in REQUIRED_SIZES if s not in sizes]
@@ -54,36 +63,48 @@ def _faults(sizes: dict[str, dict]) -> list[str]:
         ("timeout", "timeout", MAX_TIMEOUT),
         ("empty_on_bug", "empty on bug", MAX_EMPTY_ON_BUG),
     ):
-        if _worst(rows, field) > limit:
-            faults.append(f"{label} {_worst(rows, field):.0%} > {limit:.0%}")
-    catch = min(r["catch"] for r in rows)
-    if catch < MIN_CATCH:
-        faults.append(f"catch {catch:.0%} < {MIN_CATCH:.0%}")
+        bad = _non_finite_sizes(sizes, field)
+        if bad:
+            faults.append(f"non-finite {label} at {', '.join(bad)}")
+            continue
+        worst = _worst(rows, field)
+        if worst > limit:
+            faults.append(f"{label} {worst:.0%} > {limit:.0%}")
+    bad_catch = _non_finite_sizes(sizes, "catch")
+    if bad_catch:
+        faults.append(f"non-finite catch at {', '.join(bad_catch)}")
+    else:
+        catch = min(r["catch"] for r in rows)
+        if catch < MIN_CATCH:
+            faults.append(f"catch {catch:.0%} < {MIN_CATCH:.0%}")
+    bad_cost = _non_finite_sizes(sizes, "cost")
+    if bad_cost:
+        faults.append(f"non-finite cost at {', '.join(bad_cost)}")
     return faults
 
 
-def _rank_key(sizes: dict[str, dict]) -> tuple[float, float, float]:
+def _rank_key(name: str, sizes: dict[str, dict]) -> tuple[float, float, float, str]:
     rows = [sizes[s] for s in REQUIRED_SIZES]
-    return (-min(r["catch"] for r in rows), _worst(rows, "timeout"), sizes["40k"]["cost"])
+    return (-min(r["catch"] for r in rows), _worst(rows, "timeout"), sizes["40k"]["cost"], name)
 
 
 def recommend(summary: list[dict], free_models: set[str]) -> Recommendation:
     """The chain to run, primary first. Raises NoChain when no paid model qualifies."""
     measured = _by_model(summary)
-    rejected = {}
+    rejected: dict[str, str] = {}
     eligible = []
-    for name, sizes in measured.items():
-        faults = _faults(sizes)
+    for name in sorted(measured):
+        faults = _faults(measured[name])
         if faults:
             rejected[name] = "; ".join(faults)
         else:
             eligible.append(name)
-    chain = sorted(eligible, key=lambda n: _rank_key(measured[n]))
+    chain = sorted(eligible, key=lambda n: _rank_key(n, measured[n]))
     while chain and chain[-1] in free_models:
         rejected[chain.pop()] = "free tier with no paid fallback behind it"
     if not chain:
         raise NoChain("no paid model met the limits")
-    return Recommendation(tuple(chain), rejected)
+    return Recommendation(tuple(chain), dict(sorted(rejected.items())))
 
 
 def _cells(row: dict) -> str:

@@ -140,3 +140,53 @@ def test_chain_out_writes_the_derived_chain_from_stored_rows(tmp_path, monkeypat
     chain = json.loads(out.read_text())["chain"]
     assert [p["name"] for p in chain] == list(rq_recommend.recommend(PUBLISHED, FREE).chain)
     assert "primary: deepseek-v4.1-flash (think off)" in capsys.readouterr().out
+
+
+def test_tied_models_and_rejected_order_are_invariant_to_row_permutations():
+    import itertools
+
+    import rq_runner
+
+    models = ["model-c", "model-a", "model-b"]
+    rejected_models = ["bad-z", "bad-a"]
+    summary_groups = [both(m, catch=0.9, timeout=0.0, cost=0.005) for m in models] + [
+        both(m, catch=0.2, timeout=0.0, cost=0.005) for m in rejected_models
+    ]
+    baseline = rq_recommend.recommend([r for g in summary_groups for r in g], set())
+    assert baseline.chain == ("model-a", "model-b", "model-c")
+    assert list(baseline.rejected) == ["bad-a", "bad-z"]
+
+    for perm in itertools.permutations(models):
+        permuted = [r for m in perm for r in both(m, catch=0.9, timeout=0.0, cost=0.005)] + [
+            r for m in reversed(rejected_models) for r in both(m, catch=0.2, timeout=0.0, cost=0.005)
+        ]
+        rec = rq_recommend.recommend(permuted, set())
+        assert rec == baseline
+
+    raw_a = [
+        {
+            "model": m,
+            "kind": "off_by_one",
+            "size": size,
+            "status": "ok",
+            "caught": True,
+            "fp": 0,
+            "seconds": 2.0,
+            "cost": 0.002,
+        }
+        for m in ("deepseek-v4.1-flash (think off)", "glm-5.2")
+        for size in ("10k", "40k")
+    ]
+    raw_b = list(reversed(raw_a))
+    assert rq_runner.report(raw_a) == rq_runner.report(raw_b)
+
+
+@pytest.mark.parametrize("field", ["catch", "empty_on_bug", "timeout", "error", "cost"])
+@pytest.mark.parametrize("bad_value", [float("nan"), float("inf"), float("-inf")])
+def test_non_finite_metrics_are_rejected_with_explicit_reason(field, bad_value):
+    bad_rows = [row("broken", "10k"), row("broken", "40k")]
+    bad_rows[1][field] = bad_value
+    rec = rq_recommend.recommend(both("good") + bad_rows, set())
+    assert rec.chain == ("good",)
+    assert "broken" in rec.rejected
+    assert "non-finite" in rec.rejected["broken"]

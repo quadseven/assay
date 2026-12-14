@@ -9,6 +9,7 @@ from dataclasses import dataclass
 LINE_WINDOW = 6
 SERIOUS = {"medium", "high", "critical"}
 WHOLE_PR = {"high", "critical"}  # a reverted change is caught by any finding this severe (as pr_review)
+PR_SCOPE_IGNORED_RULE_PREFIXES = ("lint-",)
 DEGENERATE_MAX_OUT = 50  # tokens; grug discards < 50 output tokens on > 2k input tokens
 
 
@@ -36,25 +37,60 @@ def parse_findings(text: str) -> list[dict] | None:
     return [f for f in items if isinstance(f, dict)]
 
 
+def _severity(finding: dict) -> str:
+    return str(finding.get("severity") or "").strip().lower()
+
+
+def _normalize_path(raw: str) -> str:
+    path = raw.strip().replace("\\", "/")
+    while path.startswith("./"):
+        path = path[2:]
+    if path.startswith("b/"):
+        path = path[2:]
+    return path.lstrip("/")
+
+
+def _path_matches(finding_path: str, target_path: str) -> bool:
+    fp = _normalize_path(finding_path)
+    tp = _normalize_path(target_path)
+    if not fp or not tp:
+        return False
+    return fp == tp or fp.endswith(f"/{tp}")
+
+
+def _keyword_in_message(keyword: str, message: str) -> bool:
+    kw = keyword.lower()
+    if not kw:
+        return False
+    prefix = r"(?<!\w)" if (kw[0].isalnum() or kw[0] == "_") else ""
+    suffix = r"(?!\w)" if (kw[-1].isalnum() or kw[-1] == "_") else ""
+    return re.search(f"{prefix}{re.escape(kw)}{suffix}", message) is not None
+
+
 def _points_at_plant(finding: dict, path: str, line: int, keywords: tuple[str, ...]) -> bool:
-    if not str(finding.get("path", "")).endswith(path):
+    if _severity(finding) not in SERIOUS:
+        return False
+    if not _path_matches(str(finding.get("path") or ""), path):
         return False
     try:
         near = abs(int(finding.get("line", -999)) - line) <= LINE_WINDOW
     except (TypeError, ValueError):
         near = False
-    message = str(finding.get("message", "")).lower()
-    return near or any(k in message for k in keywords)
+    message = str(finding.get("message") or "").lower()
+    return near or any(_keyword_in_message(k, message) for k in keywords)
 
 
 def _in_located_range(finding: dict, locations: tuple[tuple[str, int, int], ...]) -> bool:
+    if _severity(finding) not in SERIOUS:
+        return False
     try:
         line = int(finding.get("line", -999))
     except (TypeError, ValueError):
         return False
-    path = str(finding.get("path", ""))
+    path = str(finding.get("path") or "")
     return any(
-        path.endswith(p) and start - LINE_WINDOW <= line <= end + LINE_WINDOW for p, start, end in locations
+        _path_matches(path, p) and start - LINE_WINDOW <= line <= end + LINE_WINDOW
+        for p, start, end in locations
     )
 
 
@@ -67,9 +103,10 @@ def _hits(
     locations: tuple[tuple[str, int, int], ...],
     whole_pr: bool,
 ) -> bool:
-    """A historical defect is matched by location (or any high finding when whole-change); a plant also by keyword."""
+    """A historical defect is matched by location (or any non-lint high finding when whole-change); a plant also by keyword."""
     if whole_pr:
-        return str(finding.get("severity", "")).lower() in WHOLE_PR
+        rule = str(finding.get("rule") or "").strip().lower()
+        return _severity(finding) in WHOLE_PR and not rule.startswith(PR_SCOPE_IGNORED_RULE_PREFIXES)
     if locations:
         return _in_located_range(finding, locations)
     return _points_at_plant(finding, path, line, keywords)
@@ -100,9 +137,9 @@ def grade(
         return Graded("empty", False, 0, 0)
     target = dict(path=path, line=line, keywords=keywords, locations=locations, whole_pr=whole_pr)
     hits = [has_bug and _hits(f, **target) for f in findings]
-    serious_misses = sum(
-        1
-        for f, hit in zip(findings, hits, strict=True)
-        if not hit and str(f.get("severity", "")).lower() in SERIOUS
+    serious_misses = (
+        0
+        if (has_bug and whole_pr)
+        else sum(1 for f, hit in zip(findings, hits, strict=True) if not hit and _severity(f) in SERIOUS)
     )
     return Graded("ok", any(hits), serious_misses, len(findings))

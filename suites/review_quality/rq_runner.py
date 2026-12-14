@@ -95,9 +95,29 @@ async def call(
     seconds = round(time.monotonic() - start, 1)
     if resp.status_code != 200:
         return {"failure": "error", "detail": f"HTTP {resp.status_code}", "seconds": seconds}
-    data = resp.json()
-    usage = data.get("usage") or {}
-    text = (data["choices"][0]["message"].get("content") or "") if data.get("choices") else ""
+    try:
+        data = resp.json()
+    except ValueError as exc:
+        return {"failure": "error", "detail": f"bad json response: {type(exc).__name__}", "seconds": seconds}
+    if not isinstance(data, dict):
+        return {"failure": "error", "detail": "invalid response payload", "seconds": seconds}
+    choices = data.get("choices")
+    if not isinstance(choices, list) or not choices:
+        return {"failure": "error", "detail": "missing choices", "seconds": seconds}
+    first = choices[0]
+    message = first.get("message") if isinstance(first, dict) else None
+    if not isinstance(message, dict):
+        return {"failure": "error", "detail": "missing message", "seconds": seconds}
+    content = message.get("content")
+    if content is None:
+        text = ""
+    elif isinstance(content, str):
+        text = content
+    else:
+        return {"failure": "error", "detail": "invalid message content", "seconds": seconds}
+    usage = data.get("usage")
+    if not isinstance(usage, dict):
+        usage = {}
     return {
         "text": text,
         "seconds": seconds,
@@ -115,9 +135,8 @@ async def run(
     system: str = SYSTEM,
 ) -> list[dict]:
     sem = asyncio.Semaphore(concurrency)
-    rows: list[dict] = []
 
-    async def one(name: str, case: rq_corpus.Case, rep: int) -> None:
+    async def one(name: str, case: rq_corpus.Case, rep: int) -> dict:
         model, extra, p_in, p_out, _limit = MODELS[name]
         async with sem:
             out = await call(client, key, model, extra, case.diff, system)
@@ -132,28 +151,26 @@ async def run(
             whole_pr=case.whole_pr,
         )
         cost = ((out.get("in_tok") or 0) * p_in + (out.get("out_tok") or 0) * p_out) / 1e6
-        rows.append(
-            {
-                "model": name,
-                "case": case.case_id,
-                "kind": case.kind,
-                "size": case.size,
-                "rep": rep,
-                "status": g.status,
-                "caught": g.caught,
-                "fp": g.false_positives,
-                "findings": g.findings,
-                "seconds": out["seconds"],
-                "in_tok": out.get("in_tok"),
-                "out_tok": out.get("out_tok"),
-                "cost": cost,
-                "detail": out.get("detail"),
-            }
-        )
+        return {
+            "model": name,
+            "case": case.case_id,
+            "kind": case.kind,
+            "size": case.size,
+            "rep": rep,
+            "status": g.status,
+            "caught": g.caught,
+            "fp": g.false_positives,
+            "findings": g.findings,
+            "seconds": out["seconds"],
+            "in_tok": out.get("in_tok"),
+            "out_tok": out.get("out_tok"),
+            "cost": cost,
+            "detail": out.get("detail"),
+        }
 
     async with httpx.AsyncClient(timeout=TIMEOUT_S + 5) as client:
-        await asyncio.gather(*(one(m, c, r) for m in models for c in cases for r in range(reps)))
-    return rows
+        rows = await asyncio.gather(*(one(m, c, r) for m in models for c in cases for r in range(reps)))
+    return list(rows)
 
 
 BUCKETS = (*rq_corpus.SIZES, rq_history.SIZE)
@@ -173,7 +190,7 @@ def _summarize_one(name: str, size: str, sub: list[dict]) -> dict:
     clean = [r for r in sub if r["kind"] == "clean"]
     answered = [r for r in sub if r["status"] in ("ok", "empty")]
     cost = statistics.mean(r["cost"] for r in answered) if answered else float("nan")
-    limit = MODELS[name][4]
+    limit = MODELS.get(name, (name, {}, None, None, None))[4]
     seconds = [r["seconds"] for r in answered]
     return {
         "model": name,
@@ -193,7 +210,7 @@ def _summarize_one(name: str, size: str, sub: list[dict]) -> dict:
 
 def summarize(rows: list[dict]) -> list[dict]:
     out = []
-    for name in dict.fromkeys(r["model"] for r in rows):
+    for name in sorted({r["model"] for r in rows}):
         for size in BUCKETS:
             sub = [r for r in rows if r["model"] == name and r["size"] == size]
             if sub:
@@ -269,7 +286,12 @@ def chain_spec(rec: rq_recommend.Recommendation) -> list[dict]:
     `extra` merges into the request body; a null value removes that field (hy3
     answers HTTP 400 whenever `response_format` is sent).
     """
-    return [{"name": n, "model": MODELS[n][0], "extra": MODELS[n][1]} for n in rec.chain]
+    specs = []
+    for n in rec.chain:
+        spec = MODELS.get(n)
+        model, extra = (spec[0], spec[1]) if spec is not None else (n, {})
+        specs.append({"name": n, "model": model, "extra": extra})
+    return specs
 
 
 def report(rows: list[dict], chain_out: str = "") -> str:
