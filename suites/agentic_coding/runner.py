@@ -200,7 +200,7 @@ MAX_BODY = 64 * 1024 * 1024
 # port; the namespace is fresh, so the number cannot collide with anything.
 RELAY_PORT = 47111
 RELAY = """
-import socket, sys, threading
+import socket, sys, threading, traceback
 path, port = sys.argv[1], int(sys.argv[2])
 def pump(a, b, lock, alive):
     try:
@@ -230,8 +230,14 @@ while True:
     try:
         u.connect(path)
     except OSError:
-        u.close()
-        c.close()
+        traceback.print_exc(file=sys.stderr)
+        sys.stderr.flush()
+        for s in (u, c):
+            try:
+                s.close()
+            except OSError:
+                traceback.print_exc(file=sys.stderr)
+                sys.stderr.flush()
         continue
     lock = threading.Lock()
     alive = [2]

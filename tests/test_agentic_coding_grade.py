@@ -3046,6 +3046,9 @@ class TrackedSocket:
     def close(self):
         with events_lock:
             events.append(("close", self._label))
+        if mode == "connect_and_close_error" and self._label == "u":
+            self._sock.close()
+            raise OSError("simulated u.close failure")
         return self._sock.close()
 
     def __getattr__(self, name):
@@ -3148,7 +3151,7 @@ print(json.dumps({
 }))
 """
         with tempfile.TemporaryDirectory() as tmp:
-            # Case 1: connect error on nonexistent Unix socket closes both c and u.
+            # Case 1: connect error on nonexistent Unix socket logs traceback and closes both c and u.
             missing = str(Path(tmp) / "missing.sock")
             proc = subprocess.run(
                 [sys.executable, "-c", harness, runner.RELAY, "connect_error", missing],
@@ -3160,8 +3163,26 @@ print(json.dumps({
             res = json.loads(proc.stdout)
             self.assertEqual(res["received"], "")
             self.assertEqual(sorted(res["filenos"]), [["c", -1], ["u", -1]])
+            self.assertIn("Traceback (most recent call last):", proc.stderr)
+            self.assertIn("FileNotFoundError", proc.stderr)
 
-            # Case 2: normal EOF closes both c and u only after both threads finish shutdown().
+            # Case 2: u.close() raising OSError in connect-error path logs both tracebacks and still closes c.
+            proc = subprocess.run(
+                [sys.executable, "-c", harness, runner.RELAY, "connect_and_close_error", missing],
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=True,
+            )
+            res = json.loads(proc.stdout)
+            self.assertEqual(res["received"], "")
+            self.assertEqual(sorted(res["filenos"]), [["c", -1], ["u", -1]])
+            self.assertEqual(res["events"], [["close", "u"], ["close", "c"]])
+            self.assertGreaterEqual(proc.stderr.count("Traceback (most recent call last):"), 2)
+            self.assertIn("FileNotFoundError", proc.stderr)
+            self.assertIn("OSError: simulated u.close failure", proc.stderr)
+
+            # Case 3: normal EOF closes both c and u only after both threads finish shutdown().
             live = str(Path(tmp) / "live.sock")
             proc = subprocess.run(
                 [sys.executable, "-c", harness, runner.RELAY, "eof", live],
