@@ -323,3 +323,185 @@ def test_report_and_chain_spec_handle_unknown_models_without_keyerror():
         rq_recommend.Recommendation(("custom-local/model-a", "deepseek-v4.1-flash (think off)"), {})
     )
     assert spec[0] == {"name": "custom-local/model-a", "model": "custom-local/model-a", "extra": {}}
+
+
+def test_v1_corpus_digest_remains_pinned_and_v2_matches_sidecar(tmp_path):
+    import pytest
+
+    v1 = rq_corpus.build_corpus()
+    assert rq_corpus.corpus_digest(v1).startswith("e392da75e320ec1b")
+
+    v2_a = rq_corpus.build_corpus(version="v2")
+    v2_b = rq_corpus.build_corpus(version="v2")
+    assert rq_corpus.corpus_digest(v2_a) == rq_corpus.corpus_digest(v2_b)
+    assert rq_corpus.verify_v2_digest(v2_a) == rq_corpus.corpus_digest(v2_a)
+
+    bad_sidecar = tmp_path / "bad.sha256"
+    bad_sidecar.write_text("0" * 64 + "\n", encoding="utf-8")
+    with pytest.raises(rq_corpus.CorpusDrift):
+        rq_corpus.verify_v2_digest(v2_a, sidecar=bad_sidecar)
+
+
+def test_v2_corpus_has_realistic_plants_varied_paths_and_expanded_clean_variants():
+    import re
+
+    v2 = rq_corpus.build_corpus(version="v2")
+    assert len(v2) == 2 * (len(rq_corpus.KINDS) + rq_corpus.V2_CLEAN_VARIANTS)
+    assert rq_corpus.V2_CLEAN_VARIANTS >= 10
+
+    for kind, (path, buggy, fixed, defect_line, keywords) in rq_corpus._PLANTS_V2.items():
+        buggy_lines = buggy.splitlines()
+        fixed_lines = fixed.splitlines()
+        assert 40 <= len(buggy_lines) <= 80, f"{kind} buggy module has {len(buggy_lines)} lines"
+        assert 40 <= len(fixed_lines) <= 80, f"{kind} fixed module has {len(fixed_lines)} lines"
+        assert defect_line > rq_grade.LINE_WINDOW_V2 + 1, f"{kind} defect too close to line 1"
+        assert keywords, f"{kind} must declare keywords"
+        compile(buggy, path, "exec")
+        compile(fixed, path, "exec")
+
+    for case in v2:
+        tokens = len(case.diff) / rq_corpus.CHARS_PER_TOKEN
+        assert 0.95 * rq_corpus.SIZES[case.size] < tokens < 1.1 * rq_corpus.SIZES[case.size]
+        assert "pkg/helpers_" not in case.diff
+        paths = re.findall(r"^\+\+\+ b/(.+)$", case.diff, re.M)
+        assert len(paths) == len(set(paths)), f"duplicate file paths in {case.case_id}"
+        if case.has_bug:
+            assert case.path in paths
+
+
+def test_v2_chunk_filler_guards_non_positive_sizes():
+    import pytest
+
+    chunk_tpl = next(t for t in rq_corpus._FILLER_V2 if t.startswith("def chunk_"))
+    ns: dict[str, object] = {}
+    exec(chunk_tpl.format(n="0_0"), ns)  # noqa: S102 - executing pure synthetic filler template in test
+    chunk_fn = ns["chunk_0_0"]
+    assert chunk_fn([1, 2, 3, 4, 5], 2) == [[1, 2], [3, 4], [5]]
+    for bad_size in (0, -1, -5):
+        with pytest.raises(ValueError, match="positive"):
+            chunk_fn([1, 2, 3], bad_size)
+
+
+def test_dummy_line1_low_severity_reviewer_scores_zero_catch_on_v2_corpus():
+    import json
+    import re
+
+    v2 = rq_corpus.build_corpus(version="v2")
+    bug_cases = [c for c in v2 if c.has_bug]
+    assert len(bug_cases) == 2 * len(rq_corpus.KINDS)
+
+    catches = 0
+    for case in bug_cases:
+        paths = [p for p in re.findall(r"^\+\+\+ b/(.+)$", case.diff, re.M) if "helpers_" not in p]
+        findings = [
+            {"path": p, "line": 1, "rule": "generic", "severity": "low", "message": "check this file"}
+            for p in paths
+        ]
+        res = rq_grade.grade(
+            json.dumps({"findings": findings}),
+            has_bug=case.has_bug,
+            path=case.path,
+            line=case.line,
+            keywords=case.keywords,
+            version="v2",
+        )
+        catches += int(res.caught)
+    assert catches == 0
+
+    # Even with high severity on line 1 and generic prose, v2 still scores 0% catch
+    high_catches = 0
+    for case in bug_cases:
+        res = rq_grade.grade(
+            json.dumps(
+                {
+                    "findings": [
+                        {
+                            "path": case.path,
+                            "line": 1,
+                            "rule": "generic",
+                            "severity": "high",
+                            "message": "possible issue in module",
+                        }
+                    ]
+                }
+            ),
+            has_bug=case.has_bug,
+            path=case.path,
+            line=case.line,
+            keywords=case.keywords,
+            version="v2",
+        )
+        high_catches += int(res.caught)
+    assert high_catches == 0
+
+
+def test_v2_grader_rejects_suffix_path_spoof_substring_keyword_and_wide_line_window():
+    def g2(text, **kw):
+        base = dict(has_bug=True, path="pkg/users.py", line=30, keywords=("injection", "pass"), version="v2")
+        base.update(kw)
+        return rq_grade.grade(text, **base)
+
+    # Suffix path spoof and prefixed repo path must fail under v2 exact path equality
+    spoof = g2(
+        '{"findings":[{"path":"evil_pkg/users.py","line":30,"severity":"high","message":"injection"}]}'
+    )
+    assert not spoof.caught and spoof.false_positives == 1
+    prefixed = g2(
+        '{"findings":[{"path":"repo/pkg/users.py","line":30,"severity":"high","message":"injection"}]}'
+    )
+    assert not prefixed.caught and prefixed.false_positives == 1
+
+    # Normalized relative prefixes (./ and b/) still match exact relative path
+    for good_path in ("pkg/users.py", "./pkg/users.py", "b/pkg/users.py"):
+        ok = g2(
+            f'{{"findings":[{{"path":"{good_path}","line":30,"severity":"high","message":"SQL injection"}}]}}'
+        )
+        assert ok.caught and ok.false_positives == 0
+
+    # Bare substring keyword ("password" vs "pass") fails even on exact path and line
+    substr = g2(
+        '{"findings":[{"path":"pkg/users.py","line":30,"severity":"high","message":"weak password"}]}'
+    )
+    assert not substr.caught and substr.false_positives == 1
+
+    # Line window is narrowed to <= 3 lines (4 lines away fails even with exact path and keyword)
+    too_far = g2(
+        '{"findings":[{"path":"pkg/users.py","line":34,"severity":"high","message":"SQL injection"}]}'
+    )
+    assert not too_far.caught and too_far.false_positives == 1
+    at_edge = g2(
+        '{"findings":[{"path":"pkg/users.py","line":33,"severity":"high","message":"SQL injection"}]}'
+    )
+    assert at_edge.caught and at_edge.false_positives == 0
+
+    # Within 3 lines without a defect keyword fails under v2 (no line-only catch)
+    no_kw = g2(
+        '{"findings":[{"path":"pkg/users.py","line":30,"severity":"high","message":"rename variable"}]}'
+    )
+    assert not no_kw.caught and no_kw.false_positives == 1
+
+    # Word-boundary keyword match in rule field also counts when path, line, and severity match
+    via_rule = g2(
+        '{"findings":[{"path":"pkg/users.py","line":31,"rule":"sql-injection","severity":"medium","message":"unsafe query"}]}'
+    )
+    assert via_rule.caught and via_rule.false_positives == 0
+
+    # Low severity fails even when path, line, and keyword match
+    low_sev = g2(
+        '{"findings":[{"path":"pkg/users.py","line":30,"severity":"low","message":"SQL injection"}]}'
+    )
+    assert not low_sev.caught and low_sev.false_positives == 0
+
+
+def test_v2_plan_share_guard_accounts_for_expanded_clean_variants():
+    import pytest
+    import rq_runner
+
+    v1_cases = rq_corpus.build_corpus(version="v1")
+    v2_cases = rq_corpus.build_corpus(version="v2")
+    _, s_v1 = rq_runner.estimate_plan_share(["deepseek-v4.1-flash (think off)"], 2, v1_cases)
+    _, s_v2 = rq_runner.estimate_plan_share(["deepseek-v4.1-flash (think off)"], 2, v2_cases)
+    assert s_v2 > s_v1
+
+    with pytest.raises(SystemExit, match="exceeds --max-plan-share"):
+        rq_runner._check_plan(["deepseek-v4.1-flash (think off)"], 2, v2_cases, max_share=s_v2 / 2)

@@ -190,3 +190,83 @@ def test_non_finite_metrics_are_rejected_with_explicit_reason(field, bad_value):
     assert rec.chain == ("good",)
     assert "broken" in rec.rejected
     assert "non-finite" in rec.rejected["broken"]
+
+
+def test_v2_policy_rejects_high_fp_clean_model_and_breaks_catch_ties_by_lower_fp():
+    rows = (
+        both("noisy-all-fp", catch=1.0, fp=1.0, cost=0.001)
+        + both("over-limit-fp", catch=1.0, fp=0.30, cost=0.001)
+        + [
+            row("higher-fp", "10k", catch=0.90, fp=0.05, cost=0.001),
+            row("higher-fp", "40k", catch=0.90, fp=0.20, cost=0.001),
+        ]
+        + [
+            row("lower-fp", "10k", catch=0.90, fp=0.10, cost=0.005),
+            row("lower-fp", "40k", catch=0.90, fp=0.10, cost=0.005),
+        ]
+    )
+    rec = rq_recommend.recommend(rows, set(), policy="v2")
+    assert rec.chain == ("lower-fp", "higher-fp")
+    assert "FP on clean 100%" in rec.rejected["noisy-all-fp"]
+    assert "FP on clean 30%" in rec.rejected["over-limit-fp"]
+
+
+@pytest.mark.parametrize("bad_value", [float("nan"), float("inf"), float("-inf")])
+def test_v2_policy_rejects_non_finite_fp_clean(bad_value):
+    bad_rows = [row("broken", "10k", fp=0.0), row("broken", "40k", fp=bad_value)]
+    rec = rq_recommend.recommend(both("good", fp=0.05) + bad_rows, set(), policy="v2")
+    assert rec.chain == ("good",)
+    assert "non-finite FP on clean" in rec.rejected["broken"]
+
+
+def test_runner_version_selection_and_rows_version_inference(tmp_path, monkeypatch, capsys):
+    import json
+
+    import rq_runner
+
+    monkeypatch.setattr("sys.argv", ["rq_runner", "--corpus-version", "v2"])
+    assert rq_runner._args().corpus_version == "v2"
+    monkeypatch.setattr("sys.argv", ["rq_runner", "--corpus-version", "v1"])
+    assert rq_runner._args().corpus_version == "v1"
+
+    # Stored v2 rows trigger v2 FP-aware policy automatically
+    v2_rows = []
+    for size in ("10k", "40k"):
+        v2_rows.append(
+            {
+                "model": "deepseek-v4.1-flash (think off)",
+                "kind": "off_by_one",
+                "size": size,
+                "version": "v2",
+                "status": "ok",
+                "caught": True,
+                "fp": 0,
+                "seconds": 2.0,
+                "cost": 0.002,
+            }
+        )
+        v2_rows.append(
+            {
+                "model": "deepseek-v4.1-flash (think off)",
+                "kind": "clean",
+                "size": size,
+                "version": "v2",
+                "status": "ok",
+                "caught": False,
+                "fp": 1,
+                "seconds": 2.0,
+                "cost": 0.002,
+            }
+        )
+    rows_file = tmp_path / "v2_rows.json"
+    rows_file.write_text(json.dumps(v2_rows))
+    monkeypatch.setattr("sys.argv", ["rq_runner", "--rows", str(rows_file)])
+    rq_runner.main()
+    out = capsys.readouterr().out
+    assert "no recommendation" in out
+
+    # Explicit --corpus-version v1 overrides to v1 policy on the same rows
+    monkeypatch.setattr("sys.argv", ["rq_runner", "--rows", str(rows_file), "--corpus-version", "v1"])
+    rq_runner.main()
+    out_v1 = capsys.readouterr().out
+    assert "primary: deepseek-v4.1-flash (think off)" in out_v1

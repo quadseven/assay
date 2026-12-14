@@ -133,6 +133,8 @@ async def run(
     key: str,
     cases: list[rq_corpus.Case],
     system: str = SYSTEM,
+    *,
+    version: str = "v1",
 ) -> list[dict]:
     sem = asyncio.Semaphore(concurrency)
 
@@ -149,6 +151,7 @@ async def run(
             failure=out.get("failure"),
             locations=case.locations,
             whole_pr=case.whole_pr,
+            version=version,
         )
         cost = ((out.get("in_tok") or 0) * p_in + (out.get("out_tok") or 0) * p_out) / 1e6
         return {
@@ -157,6 +160,7 @@ async def run(
             "kind": case.kind,
             "size": case.size,
             "rep": rep,
+            "version": version,
             "status": g.status,
             "caught": g.caught,
             "fp": g.false_positives,
@@ -251,9 +255,9 @@ def estimate_plan_share(
     return dollars, share
 
 
-async def _warm(names: list[str], key: str, system: str) -> None:
+async def _warm(names: list[str], key: str, system: str, *, version: str = "v1") -> None:
     """One unscored call per model so a cold load is not scored as latency."""
-    probe = rq_corpus.build_case("off_by_one", "10k").diff
+    probe = rq_corpus.build_case("off_by_one", "10k", version=version).diff
     async with httpx.AsyncClient(timeout=TIMEOUT_S + 5) as client:
         for name in names:
             model, extra, *_ = MODELS[name]
@@ -294,15 +298,22 @@ def chain_spec(rec: rq_recommend.Recommendation) -> list[dict]:
     return specs
 
 
-def report(rows: list[dict], chain_out: str = "") -> str:
+def _infer_rows_version(rows: list[dict]) -> str:
+    """Infer the policy version from stored rows; historical rows without a version default to v1."""
+    versions = {r.get("version") for r in rows if r.get("version") in rq_recommend.POLICIES}
+    return "v2" if versions == {"v2"} else "v1"
+
+
+def report(rows: list[dict], chain_out: str = "", *, version: str | None = None) -> str:
     """The per-model table, then the recommended chain derived from it.
 
     With `chain_out`, the chain is also written there as JSON for a reviewer's
     configuration; no file is written when no chain qualifies.
     """
+    policy = _infer_rows_version(rows) if version is None else version
     summary = summarize(rows)
     try:
-        rec = rq_recommend.recommend(summary, free_models([s["model"] for s in summary]))
+        rec = rq_recommend.recommend(summary, free_models([s["model"] for s in summary]), policy=policy)
     except rq_recommend.NoChain as exc:
         return render(summary) + "\n" + f"no recommendation: {exc}\n"
     if chain_out:
@@ -331,6 +342,12 @@ def _args() -> argparse.Namespace:
     ap.add_argument("--timeout", type=float, default=TIMEOUT_S, help="hard per-call deadline in seconds")
     ap.add_argument(
         "--sizes", default=",".join(rq_corpus.SIZES), help="comma list of corpus sizes to run (10k,40k)"
+    )
+    ap.add_argument(
+        "--corpus-version",
+        choices=rq_corpus.CORPUS_VERSIONS,
+        default=None,
+        help="corpus, grading, and recommendation version (default: v2 for new runs, inferred/v1 for --rows)",
     )
     ap.add_argument(
         "--historical",
@@ -392,9 +409,10 @@ def main() -> None:
     global URL, TIMEOUT_S
     args = _args()
     if args.rows:
-        print(report(json.loads(Path(args.rows).read_text()), args.chain_out))
+        print(report(json.loads(Path(args.rows).read_text()), args.chain_out, version=args.corpus_version))
         return
     TIMEOUT_S = args.timeout
+    version = args.corpus_version or "v2"
     names = [m.strip() for m in args.models.split(",") if m.strip()]
     if args.base_url:
         URL = args.base_url
@@ -403,15 +421,18 @@ def main() -> None:
     apply_prices(args.price)
     key = os.environ.get("OPENCODE_GO_API_KEY", "") if args.base_url else os.environ["OPENCODE_GO_API_KEY"]
     sizes = args.sizes.split(",")
-    cases = [c for c in rq_corpus.build_corpus() if c.size in sizes]
+    full_corpus = rq_corpus.build_corpus(version=version)
+    if version == "v2":
+        rq_corpus.verify_v2_digest(full_corpus)
+    cases = [c for c in full_corpus if c.size in sizes]
     if args.historical:
         cases += rq_history.load_cases(gh_workers=args.gh_workers, no_cache=args.no_cache)
     _check_plan(names, args.reps, cases, args.max_plan_share)
     system = Path(args.system_file).read_text() if args.system_file else SYSTEM
     if args.warmup:
-        asyncio.run(_warm(names, key, system))
-    rows = asyncio.run(run(names, args.reps, args.concurrency, key, cases, system))
-    text = report(rows, args.chain_out)
+        asyncio.run(_warm(names, key, system, version=version))
+    rows = asyncio.run(run(names, args.reps, args.concurrency, key, cases, system, version=version))
+    text = report(rows, args.chain_out, version=version)
     print(text)
     if args.out:
         Path(args.out).mkdir(parents=True, exist_ok=True)

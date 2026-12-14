@@ -12,6 +12,21 @@ or, for clean cases, only the corrected form. `rq_grade.py` is the pure grader.
 `rq_runner.py` sends each diff to OpenCode Go chat-completions models with a
 JSON-only system prompt, `max_tokens` 8192 and a 45 s hard deadline.
 
+Two synthetic versions are supported via `--corpus-version {v1,v2}`:
+
+- `v2` (default for new runs, frozen in `corpus_v2.sha256`): embeds each planted
+  defect in a realistic 40–80 line multi-function module, replaces predictable
+  `pkg/helpers_NNN.py` fillers with varied domain-matched module paths, guards
+  `size <= 0` in `chunk_{n}`, expands clean coverage to 10 variants per size
+  (20 clean calls per size at `--reps 2`), enforces strict grading (serious
+  severity, exact normalized relative path, <=3-line window, word-boundary
+  keyword in message or rule), and enforces `fp_clean <= 25%` plus lower-FP
+  tie-breaking in `rq_recommend.py`.
+- `v1` (selectable for historical runs and default when re-summarizing stored
+  v1 `rows.json` files): preserves the original corpus, grader, and
+  recommendation policy so published v1 results in `results/index.md` and
+  `results/chain.json` remain unchanged and reproducible.
+
 `--historical` adds real pull requests: every case of the frozen
 `suites/pr_review/cases.json` (30 merged pull requests later reverted or
 hotfixed, 20 clean controls), its diff read with `gh` at run time.
