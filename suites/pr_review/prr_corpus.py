@@ -82,6 +82,31 @@ def commit_diff(repo: str, sha: str) -> str:
     return gh("api", f"repos/{repo}/commits/{sha}", "-H", "Accept: application/vnd.github.diff")
 
 
+def compare_diff(repo: str, base: str, head: str) -> str:
+    return gh("api", f"repos/{repo}/compare/{base}...{head}", "-H", "Accept: application/vnd.github.diff")
+
+
+def normalize_pr_text(title: str | None, body: str | None) -> dict[str, str]:
+    return {
+        "title": (title or "").replace("\r\n", "\n").strip(),
+        "body": (body or "").replace("\r\n", "\n").strip(),
+    }
+
+
+def diff_digest(diff: str) -> str:
+    return hashlib.sha256(diff.encode("utf-8")).hexdigest()
+
+
+def pr_text_digest(title: str | None, body: str | None) -> str:
+    canonical = json.dumps(
+        normalize_pr_text(title, body),
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
 def pr_meta(repo: str, number: int) -> dict:
     pr = gh_json("api", f"repos/{repo}/pulls/{number}")
     if not pr.get("merged_at"):
@@ -92,6 +117,7 @@ def pr_meta(repo: str, number: int) -> dict:
         "merged_at": pr["merged_at"],
         "merge_sha": pr.get("merge_commit_sha"),
         "title": pr["title"],
+        "body": pr.get("body") or "",
         "additions": pr["additions"],
         "deletions": pr["deletions"],
         "changed_files": pr["changed_files"],
@@ -202,7 +228,7 @@ def _evidence_url(repo: str, fix: dict) -> str:
     return f"https://github.com/{repo}/commit/{fix['sha']}"
 
 
-def build_case(seed: dict) -> dict:
+def build_case(seed: dict, *, private: bool = False) -> dict:
     repo, number = seed["repo"], int(seed["pr"])
     meta = pr_meta(repo, number)
     case = {
@@ -220,6 +246,11 @@ def build_case(seed: dict) -> dict:
         },
         "defects": [],
     }
+    if not private:
+        case["replay_digests"] = {
+            "diff_sha256": diff_digest(compare_diff(repo, meta["base_sha"], meta["head_sha"])),
+            "pr_text_sha256": pr_text_digest(meta.get("title", ""), meta.get("body", "")),
+        }
     if not seed.get("defects"):
         case["note"] = seed.get("note", "")
         return case
@@ -284,7 +315,7 @@ def build(private: bool, keep_going: bool = False) -> int:
             failures.append(f"{repo}: belongs in {where}")
             continue
         try:
-            cases.append(build_case(seed))
+            cases.append(build_case(seed, private=private))
         except (GitHubError, KeyError, ValueError) as exc:
             failures.append(f"{repo} {seed.get('pr')}: {exc}")
     for line in failures:

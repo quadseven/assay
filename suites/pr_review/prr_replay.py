@@ -156,6 +156,33 @@ def finding_row(f) -> dict:
     }
 
 
+def _verify_replay_digests(
+    case: dict,
+    diff: str,
+    text: dict,
+    digests: dict[str, dict[str, str]] | None,
+) -> str | None:
+    expected = case.get("replay_digests")
+    if expected is None and digests is not None:
+        expected = digests.get(case["id"])
+    if not expected:
+        return None
+    mismatches: list[str] = []
+    expected_diff = expected.get("diff_sha256")
+    if expected_diff:
+        actual_diff = corpus.diff_digest(diff)
+        if actual_diff != expected_diff:
+            mismatches.append(f"diff_sha256 expected {expected_diff[:12]}, got {actual_diff[:12]}")
+    expected_text = expected.get("pr_text_sha256")
+    if expected_text:
+        actual_text = corpus.pr_text_digest(text.get("title"), text.get("body"))
+        if actual_text != expected_text:
+            mismatches.append(f"pr_text_sha256 expected {expected_text[:12]}, got {actual_text[:12]}")
+    if mismatches:
+        return f"input drift: {'; '.join(mismatches)}"
+    return None
+
+
 def replay(
     cases: list[dict],
     review: Callable[[list[dict]], list],
@@ -163,18 +190,24 @@ def replay(
     fetch_text: Callable[[str, int], dict] = pr_text,
     *,
     gh_workers: int = gh_client.DEFAULT_WORKERS,
+    digests: dict[str, dict[str, str]] | None = None,
 ) -> dict[str, dict]:
     """Findings-file rows for every case.
 
     `review` takes the fixtures and returns one `lr_pipeline.Review` per
-    fixture, in order. A case that cannot be fetched never reaches it."""
+    fixture, in order. A case that cannot be fetched or whose inputs drifted
+    from pinned SHA-256 digests never reaches it."""
 
     def _fetch_one(case: dict) -> tuple[str, dict | None, dict | None]:
         try:
             diff = fetch_diff(case["repo"], case["base_sha"], case["head_sha"])
             if not diff.strip():
                 raise corpus.GitHubError("empty diff")
-            fixture = fixture_of(case, diff, fetch_text(case["repo"], case["pr"]))
+            text = fetch_text(case["repo"], case["pr"])
+            drift = _verify_replay_digests(case, diff, text, digests)
+            if drift is not None:
+                return case["id"], None, {"status": "error", "error": drift, "findings": []}
+            fixture = fixture_of(case, diff, text)
             return case["id"], fixture, None
         except corpus.GitHubError as exc:
             return case["id"], None, {"status": "error", "error": f"unreadable: {exc}", "findings": []}

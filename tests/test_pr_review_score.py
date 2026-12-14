@@ -140,6 +140,39 @@ def test_duplicate_findings_count_once():
     assert score.score_case(CLEAN, dup).false_positives == 1
 
 
+def test_dedupe_is_order_independent_and_keeps_highest_severity():
+    case = _bug(("a.py", 10, 12))
+    low = score.Finding(path="a.py", line=11, severity="low", text="Null dereference here", rule="r-low")
+    high = score.Finding(
+        path="a.py", line=11, severity="high", text="  null   dereference here  ", rule="r-high"
+    )
+    forward = score.score_case(case, [low, high])
+    reverse = score.score_case(case, [high, low])
+    assert forward == reverse
+    assert forward.caught == ("d1",)
+    assert forward.below_threshold == 0
+    assert forward.findings == 1
+
+
+def test_dedupe_prefers_non_lint_rule_over_lint_rule_on_severity_tie():
+    case = _bug(("a.py", 1, 200), scope="pr")
+    lint = score.Finding(path="a.py", line=11, severity="high", text="bad pattern", rule="lint-security")
+    model = score.Finding(path="a.py", line=11, severity="high", text="bad pattern", rule="z-logic")
+    forward = score.score_case(case, [lint, model])
+    reverse = score.score_case(case, [model, lint])
+    assert forward == reverse
+    assert forward.caught == ("d1",)
+    assert score._dedupe([lint, model]) == score._dedupe([model, lint]) == [model]
+
+
+def test_dedupe_breaks_remaining_ties_deterministically_by_rule_name():
+    f_b = score.Finding(path="a.py", line=10, severity="medium", text="dup", rule="rule-b")
+    f_a = score.Finding(path="a.py", line=10, severity="medium", text="dup", rule="rule-a")
+    f_none = score.Finding(path="a.py", line=None, severity="medium", text="file-level", rule="rule-c")
+    assert score._dedupe([f_b, f_none, f_a]) == score._dedupe([f_a, f_b, f_none])
+    assert score._dedupe([f_b, f_a]) == [f_a]
+
+
 def test_two_findings_on_one_defect_catch_it_once_and_add_no_noise():
     result = score.score_case(_bug(("a.py", 10, 12)), [_f(line=10, text="a"), _f(line=12, text="b")])
     assert result.caught == ("d1",)

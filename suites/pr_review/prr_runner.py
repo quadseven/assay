@@ -109,6 +109,15 @@ def observe_history(
     verdict = got["verdict"]
     if verdict is None and not got["findings"]:
         return {"status": "unreviewed", "findings": [], "verdict": None, "pushed_at": got["pushed_at"]}
+    if verdict and verdict.get("degraded"):
+        title = verdict.get("title") or "degraded review"
+        return {
+            "status": "error",
+            "error": f"degraded: {title}",
+            "findings": [],
+            "verdict": verdict,
+            "pushed_at": got["pushed_at"],
+        }
     seconds = score.time_to_verdict(got["pushed_at"], verdict["completed_at"]) if verdict else None
     return {
         "status": "scored",
@@ -162,6 +171,7 @@ def run(
     params: dict,
     *,
     workers: int = 1,
+    allow_partial: bool = False,
 ) -> tuple[list[dict], list[score.CaseResult], list[str]]:
     def _one(raw: dict) -> tuple[dict, score.CaseResult, str | None]:
         err: str | None = None
@@ -171,9 +181,12 @@ def run(
             err = f"{raw['id']}: {exc}"
             observed = {"status": "error", "findings": []}
         else:
-            if observed.get("status") == "error":
-                # A replay that could not review the case: reported, never a miss.
+            status = observed.get("status")
+            if status == "error":
+                # A replay or historical run that could not review the case: reported, never a miss.
                 err = f"{raw['id']}: {observed.get('error', 'review failed')}"
+            elif status == "not-replayed" and not allow_partial:
+                err = f"{raw['id']}: not replayed (pass --allow-partial to allow partial findings)"
         result = grade(raw, observed, params)
         return case_record(raw, observed, result), result, err
 
@@ -235,6 +248,11 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="bypass GitHub disk cache reads and refresh cached entries",
     )
+    ap.add_argument(
+        "--allow-partial",
+        action="store_true",
+        help="allow missing cases in --findings mode without failing the run",
+    )
     args = ap.parse_args(argv)
     if args.rescore:
         return rescore(args.rescore)
@@ -264,7 +282,13 @@ def main(argv: list[str] | None = None) -> int:
         workers = 1
 
     public_cases = corpus.load()
-    records, results, errors = run(public_cases, observe, params, workers=workers)
+    records, results, errors = run(
+        public_cases,
+        observe,
+        params,
+        workers=workers,
+        allow_partial=args.allow_partial,
+    )
     out = {
         "suite": "pr_review",
         "mode": "historical" if args.historical else "replay",
@@ -277,7 +301,11 @@ def main(argv: list[str] | None = None) -> int:
     }
     if args.private and corpus.PRIVATE_CASES.exists():
         p_records, p_results, p_errors = run(
-            corpus.load(corpus.PRIVATE_CASES), observe, params, workers=workers
+            corpus.load(corpus.PRIVATE_CASES),
+            observe,
+            params,
+            workers=workers,
+            allow_partial=args.allow_partial,
         )
         errors += [f"private case {i + 1}: read failed" for i, _ in enumerate(p_errors)]
         out["summary"]["private_overlay"] = summary_block(p_results)

@@ -107,15 +107,28 @@ def _validate(case: Case) -> None:
             raise ValueError(f"{case.id}/{d.id}: a defect needs a location")
 
 
+def _dedupe_rank(f: Finding) -> tuple[int, bool, str, str, str]:
+    return (
+        -severity_rank(f.severity),
+        f.rule.startswith(PR_SCOPE_IGNORED_RULE_PREFIXES),
+        f.rule,
+        f.severity,
+        f.text,
+    )
+
+
 def _dedupe(findings: list[Finding]) -> list[Finding]:
-    seen: set[tuple] = set()
-    out = []
+    groups: dict[tuple[str, int | None, str], list[Finding]] = {}
     for f in findings:
         key = (f.path, f.line, re.sub(r"\s+", " ", f.text).strip().lower()[:120])
-        if key not in seen:
-            seen.add(key)
-            out.append(f)
-    return out
+        groups.setdefault(key, []).append(f)
+    return [
+        min(group, key=_dedupe_rank)
+        for _, group in sorted(
+            groups.items(),
+            key=lambda item: (item[0][0], item[0][1] is None, item[0][1] or 0, item[0][2]),
+        )
+    ]
 
 
 def _hits(f: Finding, loc: Location, slack: int) -> bool:

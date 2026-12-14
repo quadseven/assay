@@ -123,3 +123,47 @@ def test_stored_result_names_no_private_case(path):
     stored = json.loads(path.read_text(encoding="utf-8"))
     public = {c["id"] for c in CASES}
     assert {c["id"] for c in stored["cases"]} <= public
+
+
+def test_build_case_computes_replay_digests_without_storing_raw_inputs(monkeypatch):
+    raw_diff = "diff --git a/x.py b/x.py\n--- a/x.py\n+++ b/x.py\n@@ -1 +1 @@\n-a\n+b\n"
+    raw_body = "Detailed body referencing #" + "123 and notes\r\n"
+    compare_calls: list[tuple[str, str, str]] = []
+
+    monkeypatch.setattr(
+        corpus,
+        "pr_meta",
+        lambda repo, number: {
+            "base_sha": "b" * 40,
+            "head_sha": "h" * 40,
+            "merged_at": "2026-09-01T00:00:00Z",
+            "merge_sha": "m" * 40,
+            "title": "Fix bug ",
+            "body": raw_body,
+            "additions": 1,
+            "deletions": 1,
+            "changed_files": 1,
+        },
+    )
+
+    def fake_compare(repo: str, base: str, head: str) -> str:
+        compare_calls.append((repo, base, head))
+        return raw_diff
+
+    monkeypatch.setattr(corpus, "compare_diff", fake_compare)
+
+    seed = {"repo": "quadseven/x", "pr": 42, "note": "clean control"}
+    public_case = corpus.build_case(seed)
+    assert compare_calls == [("quadseven/x", "b" * 40, "h" * 40)]
+    digests = public_case["replay_digests"]
+    assert digests["diff_sha256"] == corpus.diff_digest(raw_diff)
+    assert digests["pr_text_sha256"] == corpus.pr_text_digest("Fix bug", raw_body)
+    assert len(digests["diff_sha256"]) == 64 and len(digests["pr_text_sha256"]) == 64
+    serialized = json.dumps(public_case)
+    assert "#" not in serialized
+    assert raw_diff not in serialized
+    assert raw_body not in serialized
+
+    private_case = corpus.build_case(seed, private=True)
+    assert "replay_digests" not in private_case
+    assert len(compare_calls) == 1
