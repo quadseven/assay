@@ -1176,7 +1176,13 @@ def verify_v2_digest(cases: list[Case] | None = None, sidecar: Path = V2_SIDECAR
     """Verify the frozen v2 corpus matches its sha256 sidecar; raise CorpusDrift on mismatch."""
     resolved = build_corpus(version="v2") if cases is None else cases
     actual = corpus_digest(resolved)
-    recorded = sidecar.read_text(encoding="utf-8").split()[0]
+    try:
+        tokens = sidecar.read_text(encoding="utf-8").split()
+    except OSError as exc:
+        raise CorpusDrift(f"v2 corpus sidecar {sidecar} could not be read: {exc}") from exc
+    if not tokens:
+        raise CorpusDrift(f"v2 corpus sidecar {sidecar} is empty")
+    recorded = tokens[0]
     if actual != recorded:
         raise CorpusDrift(f"v2 corpus digest {actual} does not match {sidecar} ({recorded})")
     return actual

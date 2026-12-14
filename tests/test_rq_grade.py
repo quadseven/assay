@@ -342,6 +342,20 @@ def test_v1_corpus_digest_remains_pinned_and_v2_matches_sidecar(tmp_path):
         rq_corpus.verify_v2_digest(v2_a, sidecar=bad_sidecar)
 
 
+def test_verify_v2_digest_raises_corpus_drift_on_missing_or_empty_sidecar(tmp_path):
+    import pytest
+
+    v2 = rq_corpus.build_corpus(version="v2")
+    missing_sidecar = tmp_path / "missing.sha256"
+    with pytest.raises(rq_corpus.CorpusDrift, match="missing.sha256"):
+        rq_corpus.verify_v2_digest(v2, sidecar=missing_sidecar)
+
+    empty_sidecar = tmp_path / "empty.sha256"
+    empty_sidecar.write_text("   \n", encoding="utf-8")
+    with pytest.raises(rq_corpus.CorpusDrift, match="empty"):
+        rq_corpus.verify_v2_digest(v2, sidecar=empty_sidecar)
+
+
 def test_v2_corpus_has_realistic_plants_varied_paths_and_expanded_clean_variants():
     import re
 
