@@ -36,6 +36,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import select
 import shlex
 import shutil
@@ -538,38 +539,53 @@ def _relay(upstream: socket.socket, client: socket.socket) -> None:
         client.sendall(data)
 
 
+_HEADER_NAME_RE = re.compile(rb"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
+
+
 def check_request(head: bytes, *, model: str) -> tuple[bytes, bytes, int] | str:
     """(request line, headers to forward, body length), or the reason this
     request does not go upstream. Hop-by-hop headers are dropped and the
     connection is closed after one request, so nothing can be smuggled
     behind an allowed one."""
     lines = head.split(b"\r\n")
+    for line in lines:
+        if b"\r" in line or b"\n" in line or b"\x00" in line:
+            return f"invalid control byte in request head: {line[:80]!r}"
     parts = lines[0].split(b" ")
-    if len(parts) != 3 or not parts[2].startswith(b"HTTP/1."):
+    if len(parts) != 3 or parts[2] not in (b"HTTP/1.1", b"HTTP/1.0"):
         return f"not an HTTP/1 request line: {lines[0][:80]!r}"
     method, target = parts[0].decode(errors="replace"), parts[1].decode(errors="replace")
     path = target.partition("?")[0]
     if (method, path) not in ALLOWED_REQUESTS:
         return f"{method} {path} is not an inference request"
-    keep: list[bytes] = []
+    keep: list[tuple[bytes, bytes]] = []
     length = 0
+    seen_content_length = False
     for line in lines[1:]:
-        name, _, value = line.partition(b":")
-        name = name.strip().lower()
+        if not line or line[:1] in (b" ", b"\t") or b":" not in line:
+            return f"malformed header line: {line[:80]!r}"
+        raw_name, _, raw_value = line.partition(b":")
+        if not _HEADER_NAME_RE.fullmatch(raw_name):
+            return f"invalid header name: {raw_name[:80]!r}"
+        value = raw_value.strip(b" \t")
+        name = raw_name.lower()
         if name in (b"transfer-encoding", b"upgrade"):
             return f"{name.decode()} is not allowed on an inference request"
         if name in (b"connection", b"keep-alive", b"proxy-connection", b"te", b"trailer"):
             continue
         if name == b"content-length":
-            try:
-                length = int(value.strip())
-            except ValueError:
-                return f"unreadable Content-Length {value.strip()[:40]!r}"
-            if length < 0:
-                return f"negative Content-Length {length}"
-        keep.append(line)
-    keep.append(b"Connection: close")
-    return lines[0], b"\r\n".join(keep), length
+            if seen_content_length:
+                return "duplicate Content-Length header"
+            seen_content_length = True
+            if not (value.isascii() and value.isdigit()):
+                return f"unreadable Content-Length {value[:40]!r}"
+            length = int(value)
+            if method == "HEAD" and length > 0:
+                return f"non-zero Content-Length {length} is not allowed on HEAD"
+        keep.append((raw_name, value))
+    keep.append((b"Connection", b"close"))
+    headers = b"\r\n".join(name + b": " + value for name, value in keep)
+    return lines[0], headers, length
 
 
 def check_model(body: bytes, *, model: str) -> str | None:
