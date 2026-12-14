@@ -593,3 +593,268 @@ def test_reply_cache_stress_serializes_concurrent_put_and_close(tmp_path):
     assert {(row["body"]["wid"], row["body"]["idx"]) for row in rows} == {
         (wid, idx) for wid in range(writer_threads) for idx in range(per_writer)
     }
+
+
+def _run_concurrent_cold_reserve(path, messages, threads):
+    barrier = threading.Barrier(threads, timeout=5)
+    with lr_pipeline.ReplyCache(path) as cache:
+        digest = cache.digest("cave:/v1", messages)
+
+        def cold_worker(tid):
+            barrier.wait()
+            key, row = cache.reserve(digest, scope="fx-1")
+            assert row is None
+            cache.put(key, {"body": {"tid": tid}, "model": "m1"})
+            return key
+
+        with ThreadPoolExecutor(max_workers=threads) as pool:
+            return digest, list(pool.map(cold_worker, range(threads)))
+
+
+def _run_concurrent_warm_reserve(path, messages, threads):
+    barrier = threading.Barrier(threads, timeout=5)
+    with lr_pipeline.ReplyCache(path) as reloaded:
+        digest = reloaded.digest("cave:/v1", messages)
+
+        def warm_worker(_):
+            barrier.wait()
+            key, row = reloaded.reserve(digest, scope="fx-1")
+            assert row is not None
+            return key, row["body"]["tid"]
+
+        with ThreadPoolExecutor(max_workers=threads) as pool:
+            warm_results = list(pool.map(warm_worker, range(threads)))
+        return warm_results, (reloaded.hits, reloaded.misses)
+
+
+def test_reply_cache_concurrent_cold_and_warm_reserve_has_no_duplicate_keys(tmp_path):
+    path = tmp_path / "replies.jsonl"
+    threads = 8
+    messages = [{"role": "user", "content": "same prompt"}]
+
+    digest, cold_keys = _run_concurrent_cold_reserve(path, messages, threads)
+    assert len(set(cold_keys)) == threads
+    assert set(cold_keys) == {f"fx-1:{digest}:{i}" for i in range(threads)}
+
+    disk_rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+    assert len(disk_rows) == threads
+    assert len({r["key"] for r in disk_rows}) == threads
+    assert {r["body"]["tid"] for r in disk_rows} == set(range(threads))
+
+    warm_results, counts = _run_concurrent_warm_reserve(path, messages, threads)
+    assert counts == (threads, 0)
+    assert len({k for k, _ in warm_results}) == threads
+    assert {tid for _, tid in warm_results} == set(range(threads))
+
+
+def test_replay_workers_1_and_2_produce_identical_cache_keys_replies_and_verdicts(grug, tmp_path):
+    corpus = [_fixture("fx-a"), _fixture("fx-b", "GOOD")]
+    v1, c1 = lr_pipeline.replay_pipeline(
+        grug, corpus, gateway_url="https://gw.invalid", cache_dir=tmp_path / "w1", workers=1, seed=0
+    )
+    v2, c2 = lr_pipeline.replay_pipeline(
+        grug, corpus, gateway_url="https://gw.invalid", cache_dir=tmp_path / "w2", workers=2, seed=0
+    )
+    rows1 = {
+        r["key"]: r for r in map(json.loads, (tmp_path / "w1" / "replies.jsonl").read_text().splitlines())
+    }
+    rows2 = {
+        r["key"]: r for r in map(json.loads, (tmp_path / "w2" / "replies.jsonl").read_text().splitlines())
+    }
+
+    assert set(rows1) == set(rows2)
+    assert any(k.startswith("fx-a:") and k.endswith(":0") for k in rows1)
+    assert any(k.startswith("fx-b:") and k.endswith(":0") for k in rows1)
+    assert (c1.hits, c1.misses) == (0, 4)
+    assert (c2.hits, c2.misses) == (0, 4)
+    assert [(v.fixture_id, v.findings, v.error) for v in v1] == [
+        (v.fixture_id, v.findings, v.error) for v in v2
+    ]
+
+
+def test_reply_cache_digest_is_sensitive_to_model_and_sampling_config(grug, tmp_path):
+    messages = [{"role": "user", "content": "check diff"}]
+    base = types.SimpleNamespace(backend=types.SimpleNamespace(value="cave"), url="https://gw/v1", model="m1")
+    other_model = types.SimpleNamespace(
+        backend=types.SimpleNamespace(value="cave"), url="https://gw/v1", model="m2"
+    )
+    with_temp_0 = types.SimpleNamespace(
+        backend=types.SimpleNamespace(value="cave"), url="https://gw/v1", model="m1", temperature=0.0
+    )
+    with_temp_2 = types.SimpleNamespace(
+        backend=types.SimpleNamespace(value="cave"), url="https://gw/v1", model="m1", temperature=0.2
+    )
+    with_headers = types.SimpleNamespace(
+        backend=types.SimpleNamespace(value="cave"),
+        url="https://gw/v1",
+        model="m1",
+        extra_headers={"X-Spark-Priority": "batch"},
+    )
+    with_extra_body = types.SimpleNamespace(
+        backend=types.SimpleNamespace(value="cave"),
+        url="https://gw/v1",
+        model="m1",
+        extra_body={"top_p": 0.9},
+    )
+
+    d_base = lr_pipeline.ReplyCache.digest("cave:/v1", messages, base)
+    assert d_base == lr_pipeline.ReplyCache.digest("cave:/v1", messages, with_headers)
+    assert d_base != lr_pipeline.ReplyCache.digest("cave:/v1", messages, other_model)
+    assert d_base != lr_pipeline.ReplyCache.digest("cave:/v1", messages, with_temp_0)
+    assert lr_pipeline.ReplyCache.digest("cave:/v1", messages, with_temp_0) != lr_pipeline.ReplyCache.digest(
+        "cave:/v1", messages, with_temp_2
+    )
+    assert d_base != lr_pipeline.ReplyCache.digest("cave:/v1", messages, with_extra_body)
+
+    # End-to-end cache miss when config.model changes on a warm cache.
+    cache_dir = tmp_path / "cache"
+    corpus = [_fixture("a")]
+    _, first = lr_pipeline.replay_pipeline(
+        grug, corpus, gateway_url="https://gw.invalid", cache_dir=cache_dir, workers=1
+    )
+    assert (first.hits, first.misses) == (0, 2)
+
+    from personas.code_reviewer import dispatch as cr
+
+    orig_dispatch = cr.dispatch_code_review
+
+    def dispatch_new_model(payload, *, blocking):
+        import llm_client
+
+        messages = [{"role": "user", "content": payload["pull_request"]["title"]}]
+        cfg = llm_client.BackendConfig(llm_client.Backend("cave"), "https://gw.invalid/v1", "m-upgraded")
+        llm_client._call_backend(cfg, messages)
+        cr.plan_publish(types.SimpleNamespace(findings=[], degraded_reason=None))
+        return {"result": "ok"}
+
+    cr.dispatch_code_review = dispatch_new_model
+    try:
+        _, second = lr_pipeline.replay_pipeline(
+            grug, corpus, gateway_url="https://gw.invalid", cache_dir=cache_dir, workers=1
+        )
+        assert (second.hits, second.misses) == (0, 1)
+    finally:
+        cr.dispatch_code_review = orig_dispatch
+
+
+def test_seeded_deep_sampling_is_deterministic_across_worker_counts(grug, tmp_path):
+    lr_pipeline._prepare(grug, "https://gw.invalid")
+    from personas.code_reviewer import dispatch as cr
+
+    orig_dispatch = cr.dispatch_code_review
+
+    def sampling_dispatch(payload, *, blocking):
+        import random
+
+        rate = float(os.environ.get("GRUG_DEEP_SAMPLE_RATE", "0"))
+        # Yield to encourage thread interleaving under workers > 1.
+        time.sleep(0.001)
+        escalated = random.random() < rate
+        findings = [types.SimpleNamespace(rule_name="deep-escalated", severity="high")] if escalated else []
+        cr.plan_publish(types.SimpleNamespace(findings=findings, degraded_reason=None))
+        return {"result": "ok"}
+
+    corpus = [_fixture(f"fx-{i}") for i in range(12)]
+    cr.dispatch_code_review = sampling_dispatch
+    try:
+        v_w1, _ = lr_pipeline.replay_pipeline(
+            grug, corpus, gateway_url="https://gw.invalid", cache_dir=tmp_path / "c1", workers=1, seed=7
+        )
+        v_w2, _ = lr_pipeline.replay_pipeline(
+            grug, corpus, gateway_url="https://gw.invalid", cache_dir=tmp_path / "c2", workers=4, seed=7
+        )
+        v_other_seed, _ = lr_pipeline.replay_pipeline(
+            grug, corpus, gateway_url="https://gw.invalid", cache_dir=tmp_path / "c3", workers=2, seed=99
+        )
+    finally:
+        cr.dispatch_code_review = orig_dispatch
+
+    decisions_w1 = [(v.fixture_id, v.blocked) for v in v_w1]
+    decisions_w2 = [(v.fixture_id, v.blocked) for v in v_w2]
+    decisions_other = [(v.fixture_id, v.blocked) for v in v_other_seed]
+    assert decisions_w1 == decisions_w2
+    assert decisions_w1 != decisions_other
+
+
+def test_review_normalizes_uppercase_and_enum_severities(grug, tmp_path):
+    import enum
+
+    class Sev(enum.Enum):
+        HIGH = "HIGH"
+        CRITICAL = "CRITICAL"
+
+    lr_pipeline._prepare(grug, "https://gw.invalid")
+    from personas.code_reviewer import dispatch as cr
+
+    orig_dispatch = cr.dispatch_code_review
+
+    def enum_dispatch(payload, *, blocking):
+        findings = [
+            types.SimpleNamespace(rule_name="r-upper", severity="HIGH"),
+            types.SimpleNamespace(rule_name="r-enum", severity=Sev.CRITICAL),
+        ]
+        cr.plan_publish(types.SimpleNamespace(findings=findings, degraded_reason=None))
+        return {"result": "ok"}
+
+    cr.dispatch_code_review = enum_dispatch
+    try:
+        verdicts, _ = lr_pipeline.replay_pipeline(
+            grug, [_fixture("a")], gateway_url="https://gw.invalid", cache_dir=tmp_path / "c", workers=1
+        )
+    finally:
+        cr.dispatch_code_review = orig_dispatch
+
+    (verdict,) = verdicts
+    assert verdict.findings == (("r-upper", "high"), ("r-enum", "critical"))
+    assert verdict.blocked
+
+
+def test_index_renders_errors_column_and_backfills_legacy_rows(tmp_path):
+    import lr_index
+    import lr_score
+
+    legacy_row = "| 2026-01-01-legacy.json | legacy run | 1/2 | 1/1 | 2/2 | 0/2 | 0/2 |"
+    modern_kept_row = "| 2026-01-15-modern.json | modern kept | 2/2 | 1/1 | 2/2 | 0/2 | 0/2 | 4 |"
+    (tmp_path / "index.md").write_text(f"# lane_review results\n\n{legacy_row}\n{modern_kept_row}\n")
+
+    score_clean = lr_score.score(
+        [lr_score.Verdict("a", "DAMAGING", ("semantic",), (("r", "high"),))]
+    ).as_dict()
+    score_err = lr_score.score(
+        [
+            lr_score.Verdict("a", "DAMAGING", ("semantic",), (("r", "high"),)),
+            lr_score.Verdict("b", "DAMAGING", ("semantic",), error="degraded: timeout"),
+            lr_score.Verdict("c", "GOOD", (), error="nothing published"),
+        ]
+    ).as_dict()
+    (tmp_path / "2026-02-01-clean.json").write_text(json.dumps({"source": "clean run", "score": score_clean}))
+    (tmp_path / "2026-02-02-err.json").write_text(json.dumps({"source": "err run", "score": score_err}))
+
+    page = lr_index.render(tmp_path)
+    assert "| GOOD flagged | errors |" in page
+    assert "|---|---|---|---|---|---|---|---|" in page
+    assert "| 2026-01-01-legacy.json | legacy run | 1/2 | 1/1 | 2/2 | 0/2 | 0/2 | - |" in page
+    assert modern_kept_row in page
+    assert "| 2026-02-01-clean.json | clean run | 1/1 | - | 1/1 | - | - | 0 |" in page
+    assert "| 2026-02-02-err.json | err run | 1/1 | - | 1/1 | - | - | 2 |" in page
+
+
+def test_lr_runner_seed_flag_defaults_to_zero_and_threads_to_pipeline(tmp_path, monkeypatch):
+    import lr_runner
+
+    default_args = lr_runner._parser().parse_args(["--grug", str(tmp_path), "--pipeline"])
+    assert default_args.seed == 0
+
+    seeded_args = lr_runner._parser().parse_args(["--grug", str(tmp_path), "--pipeline", "--seed", "42"])
+    assert seeded_args.seed == 42
+
+    captured = {}
+
+    def fake_replay_pipeline(grug, corpus, *, gateway_url, cache_dir, workers=2, seed=0):
+        captured["seed"] = seed
+        return [], types.SimpleNamespace(hits=0, misses=0, models=lr_pipeline.Counter())
+
+    monkeypatch.setenv("LR_GATEWAY_URL", "https://gw.invalid")
+    monkeypatch.setattr(lr_pipeline, "replay_pipeline", fake_replay_pipeline)
+    lr_runner._replay_pipeline(seeded_args, [])
+    assert captured["seed"] == 42

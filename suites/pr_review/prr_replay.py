@@ -217,6 +217,7 @@ def _pipeline_review(args: argparse.Namespace) -> Callable[[list[dict]], list]:
             gateway_url=os.environ["LR_GATEWAY_URL"],
             cache_dir=args.cache,
             workers=args.workers,
+            seed=args.seed,
         )
         print(f"model replies: {cache.hits} cached, {cache.misses} new", file=sys.stderr)
         return reviews
@@ -231,6 +232,7 @@ def _parser() -> argparse.ArgumentParser:
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--only", help="comma-separated case ids")
     ap.add_argument("--workers", type=int, default=2, help="cases reviewed at once")
+    ap.add_argument("--seed", type=int, default=0, help="deterministic replay seed")
     ap.add_argument("--cache", type=Path, default=DEFAULT_CACHE, help="model reply cache dir")
     ap.add_argument(
         "--gh-workers",

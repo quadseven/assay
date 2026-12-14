@@ -149,7 +149,7 @@ def replay(fixture: dict) -> lr_score.Verdict:
         fixture["id"],
         fixture["label"],
         classes,
-        tuple((f.rule_name, f.severity) for f in found),
+        tuple((f.rule_name, lr_score.normalize_severity(f.severity)) for f in found),
     )
 
 
@@ -193,6 +193,7 @@ def _replay_pipeline(args, corpus: list[dict]) -> tuple[list[lr_score.Verdict], 
         gateway_url=os.environ["LR_GATEWAY_URL"],
         cache_dir=args.cache or lr_pipeline.DEFAULT_CACHE,
         workers=args.workers,
+        seed=args.seed,
     )
     sha = subprocess.run(
         ["git", "-C", str(args.grug), "rev-parse", "--short=8", "HEAD"],
@@ -237,6 +238,7 @@ def _parser() -> argparse.ArgumentParser:
         "--cache", type=Path, default=None, help="model reply cache dir (default .cache/lane_review)"
     )
     ap.add_argument("--workers", type=int, default=2, help="--pipeline: fixtures reviewed at once")
+    ap.add_argument("--seed", type=int, default=0, help="--pipeline: deterministic replay seed")
     ap.add_argument("--only", help="comma-separated fixture ids to replay")
     ap.add_argument("--sample", type=int, help="replay a fixed sample of N fixtures of each label")
     return ap

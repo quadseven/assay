@@ -193,3 +193,27 @@ def test_the_runner_exits_1_on_a_replayed_error_case(tmp_path, monkeypatch, stat
     assert (
         runner.main(["--findings", str(findings), "--grug-sha", "a", "--out", str(tmp_path / "o.json")]) == 1
     )
+
+
+def test_prr_replay_seed_flag_defaults_to_zero_and_threads_to_pipeline(tmp_path, monkeypatch):
+    import lr_pipeline
+
+    default_args = replay._parser().parse_args(["--grug", str(tmp_path), "--out", str(tmp_path / "out.json")])
+    assert default_args.seed == 0
+
+    seeded_args = replay._parser().parse_args(
+        ["--grug", str(tmp_path), "--out", str(tmp_path / "out.json"), "--seed", "17"]
+    )
+    assert seeded_args.seed == 17
+
+    captured = {}
+
+    def fake_replay_reviews(grug, fixtures, *, gateway_url, cache_dir, workers=2, seed=0):
+        captured["seed"] = seed
+        return [], types.SimpleNamespace(hits=0, misses=0)
+
+    monkeypatch.setenv("LR_GATEWAY_URL", "https://gw.invalid")
+    monkeypatch.setattr(lr_pipeline, "replay_reviews", fake_replay_reviews)
+    review_fn = replay._pipeline_review(seeded_args)
+    assert review_fn([]) == []
+    assert captured["seed"] == 17

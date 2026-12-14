@@ -62,6 +62,48 @@ def test_live_verdict_reads_the_recorded_check_run():
     assert lr_score.live_verdict({**base, "elder_live": {}}).error
 
 
+def test_severity_normalization_handles_uppercase_and_enum():
+    import enum
+
+    class Severity(enum.Enum):
+        HIGH = "HIGH"
+        CRITICAL = "CRITICAL"
+        MEDIUM = "MEDIUM"
+
+    assert v("DAMAGING", [("r", "HIGH")]).blocked
+    assert v("DAMAGING", [("r", "CRITICAL")]).blocked
+    assert v("DAMAGING", [("r", Severity.HIGH)]).blocked
+    assert v("DAMAGING", [("r", Severity.CRITICAL)]).blocked
+    assert not v("DAMAGING", [("r", Severity.MEDIUM)]).blocked
+
+    s = lr_score.score(
+        [
+            v("DAMAGING", [("rule-upper", "HIGH"), ("rule-enum", Severity.CRITICAL)]),
+            v("GOOD", [("fp-rule", "HIGH")], classes=()),
+        ]
+    )
+    assert s.damaging_blocked.hits == 1
+    assert s.good_blocked.hits == 1
+    assert s.rules_on_damaging == {"rule-upper": 1, "rule-enum": 1}
+    assert s.rules_on_good == {"fp-rule": 1}
+
+
+def test_live_verdict_matches_clear_on_word_boundaries():
+    base = {"id": "a", "label": "DAMAGING", "classes": ["intent-mismatch"]}
+    unclear = lr_score.live_verdict(
+        {**base, "elder_live": {"conclusion": "success", "title": "Unclear diff - 2 warnings"}}
+    )
+    assert unclear.flagged and not unclear.blocked
+    clear = lr_score.live_verdict(
+        {**base, "elder_live": {"conclusion": "success", "title": "Elder clear - no markings"}}
+    )
+    assert not clear.flagged
+    clear_only = lr_score.live_verdict(
+        {**base, "elder_live": {"conclusion": "success", "title": "Elder clear"}}
+    )
+    assert not clear_only.flagged
+
+
 def test_refs_are_stored_scanner_safe_and_restored_for_grug():
     hash_ = "#"  # spelled apart so this repo's own scanner does not read a ref
     assert lr_runner.restore_refs("Refs ISSUE-83\nPart of ISSUE-7") == f"Refs {hash_}83\nPart of {hash_}7"
