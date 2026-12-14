@@ -280,7 +280,11 @@ def test_fetch_helpers_use_distinct_cache_keys_and_no_cache_refresh(tmp_path, mo
     assert len(json_calls) == 4
 
 
-def test_build_concurrent_execution_and_warm_cache_reuse(tmp_path, monkeypatch):
+def _non_vis_calls(calls: list[tuple[str, tuple[str, ...]]]) -> list[tuple[str, tuple[str, ...]]]:
+    return [c for c in calls if c[1][:2] != ("repo", "view")]
+
+
+def _setup_concurrent_build(tmp_path, monkeypatch):
     seeds_path = tmp_path / "seeds.json"
     cases_path = tmp_path / "cases.json"
     sidecar_path = tmp_path / "corpus.sha256"
@@ -335,13 +339,17 @@ def test_build_concurrent_execution_and_warm_cache_reuse(tmp_path, monkeypatch):
 
     monkeypatch.setattr(corpus, "gh", fake_gh)
     monkeypatch.setattr(corpus, "gh_json", fake_gh_json)
+    return cases_path, sidecar_path, cache, state, calls
+
+
+def test_build_runs_concurrently_and_writes_sorted_cases(tmp_path, monkeypatch):
+    cases_path, sidecar_path, cache, state, calls = _setup_concurrent_build(tmp_path, monkeypatch)
 
     assert corpus.build(False, gh_workers=4, cache=cache) == 0
     assert 1 < state["max_in_flight"] <= 4
     vis_calls = [c for c in calls if c[1][:2] == ("repo", "view")]
     assert len(vis_calls) == 2
-    cold_cases = cases_path.read_text(encoding="utf-8")
-    loaded = json.loads(cold_cases)["cases"]
+    loaded = json.loads(cases_path.read_text(encoding="utf-8"))["cases"]
     assert [(c["kind"], c["repo"], c["pr"]) for c in loaded] == [
         ("bug", "quadseven/a", 10),
         ("bug", "quadseven/a", 11),
@@ -351,17 +359,22 @@ def test_build_concurrent_execution_and_warm_cache_reuse(tmp_path, monkeypatch):
     ]
     assert sidecar_path.read_text(encoding="utf-8").split()[0] == corpus.fingerprint(cases_path)
 
+
+def test_build_reuses_warm_cache_and_refreshes_with_no_cache(tmp_path, monkeypatch):
+    cases_path, _sidecar_path, cache, _state, calls = _setup_concurrent_build(tmp_path, monkeypatch)
+
+    assert corpus.build(False, gh_workers=4, cache=cache) == 0
+    cold_cases = cases_path.read_text(encoding="utf-8")
+
     calls.clear()
     assert corpus.build(False, gh_workers=4, cache=cache) == 0
     assert cases_path.read_text(encoding="utf-8") == cold_cases
-    per_pr_calls = [c for c in calls if c[1][:2] != ("repo", "view")]
-    assert per_pr_calls == []
+    assert _non_vis_calls(calls) == []
     assert len(calls) == 2
 
     calls.clear()
     assert corpus.build(False, gh_workers=4, cache=cache, no_cache=True) == 0
-    per_pr_calls = [c for c in calls if c[1][:2] != ("repo", "view")]
-    assert len(per_pr_calls) > 0
+    assert len(_non_vis_calls(calls)) > 0
 
 
 def test_build_preserves_deterministic_output_and_keep_going_failure_order(tmp_path, monkeypatch, capsys):
@@ -536,7 +549,7 @@ def test_suggest_controls_concurrent_batches_order_early_stop_and_cache(tmp_path
     assert verdict_shas == []
 
 
-def test_cli_and_api_reject_invalid_gh_workers_and_pass_flags(tmp_path, monkeypatch):
+def test_cli_and_api_reject_invalid_gh_workers(tmp_path):
     with pytest.raises(SystemExit) as exc_build:
         corpus.main(["build", "--gh-workers", "0"])
     assert exc_build.value.code == 2
@@ -564,6 +577,8 @@ def test_cli_and_api_reject_invalid_gh_workers_and_pass_flags(tmp_path, monkeypa
     with pytest.raises(ValueError, match="gh_workers"):
         corpus.suggest_controls("quadseven/x", "2026-08-01", "2026-10-01", 2, gh_workers=0)
 
+
+def test_build_cli_passes_workers_and_cache_flags(monkeypatch):
     seen_build: dict = {}
 
     def fake_build(private, keep_going=False, *, gh_workers=0, cache=None, no_cache=False):
@@ -584,6 +599,8 @@ def test_cli_and_api_reject_invalid_gh_workers_and_pass_flags(tmp_path, monkeypa
     assert seen_build["no_cache"] is True
     assert isinstance(seen_build["cache"], gh_client.DiskCache)
 
+
+def test_controls_cli_passes_workers_and_shared_cache_flags(tmp_path, monkeypatch):
     seen_controls: list[dict] = []
 
     def fake_controls(repo, after, before, n, *, gh_workers=0, cache=None, no_cache=False):
