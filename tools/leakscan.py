@@ -328,11 +328,10 @@ def _build_line_index(text: str) -> tuple[list[str], list[int]]:
 
 
 class _FileScanState:
-    __slots__ = ("text", "text_len", "path", "lines", "line_starts", "file_hits", "seen")
+    __slots__ = ("text", "path", "lines", "line_starts", "file_hits", "seen")
 
     def __init__(self, text: str, path: Path) -> None:
         self.text = text
-        self.text_len = len(text)
         self.path = path
         self.lines: list[str] | None = None
         self.line_starts: list[int] | None = None
@@ -376,7 +375,7 @@ def _scan_local_ascii(state: _FileScanState, entry: _ScanEntry, search_text: str
         file_lines, starts = state.ensure_lines()
         line_idx = bisect.bisect_right(starts, pos) - 1
         state.record_hit(entry, line_idx + 1, file_lines[line_idx])
-        start = starts[line_idx + 1] if line_idx + 1 < len(starts) else state.text_len
+        start = pos + 1
 
 
 def _scan_filter(state: _FileScanState, entry: _ScanEntry, search_text: str) -> None:
@@ -386,19 +385,16 @@ def _scan_filter(state: _FileScanState, entry: _ScanEntry, search_text: str) -> 
     _scan_lines_with_regex(state, entry, entry.rx)
 
 
-def _confirm_anchored_hit(state: _FileScanState, entry: _ScanEntry, rx: re.Pattern[str], pos: int) -> int:
+def _confirm_anchored_hit(state: _FileScanState, entry: _ScanEntry, rx: re.Pattern[str], pos: int) -> None:
     file_lines, starts = state.ensure_lines()
     line_idx = bisect.bisect_right(starts, pos) - 1
     lineno = line_idx + 1
-    next_line = starts[line_idx + 1] if line_idx + 1 < len(starts) else state.text_len
     if (entry.name, lineno) in state.seen:
-        return next_line
+        return
     line = file_lines[line_idx]
     # Confirm on the single line to reject cross-newline \s matches.
     if rx.search(line):
         state.record_hit(entry, lineno, line)
-        return next_line
-    return pos + 1
 
 
 def _scan_anchored_entry(state: _FileScanState, entry: _ScanEntry, search_text: str) -> None:
@@ -410,10 +406,9 @@ def _scan_anchored_entry(state: _FileScanState, entry: _ScanEntry, search_text: 
         start = 0
         while (pos := search_text.find(anchor, start)) != -1:
             match_pos = pos - offset
-            if match_pos < 0 or rx.match(text, match_pos) is None:
-                start = pos + 1
-            else:
-                start = _confirm_anchored_hit(state, entry, rx, pos)
+            if match_pos >= 0 and rx.match(text, match_pos) is not None:
+                _confirm_anchored_hit(state, entry, rx, pos)
+            start = pos + 1
 
 
 def _scan_entry(
