@@ -92,10 +92,11 @@ neither, so it publishes the JSON result and the fleet's daily score job
 journals it.
 
 The two owning repositories call this suite through
-`.github/workflows/check.fleet-steering.yml`, a reusable workflow: it checks out
-the calling repository and this one, then runs the static gate on the paths the
-caller names. The nightly schedule is the same workflow with `live: true` and
-the engine inputs.
+`.github/workflows/check.fleet-steering.yml`, a reusable workflow maintained in
+an external repository (not in this repository's `.github/workflows/`
+directory): it checks out the calling repository and this one, then runs the
+static gate on the paths the caller names. The nightly schedule is the same
+workflow with `live: true` and the engine inputs.
 
 ## Results
 
