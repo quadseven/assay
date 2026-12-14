@@ -63,8 +63,8 @@ it?".
 
 ```bash
 cd suites/persona_chat
-python probe.py --url http://<node>:<port> --model <served-id>
-python probe.py --url ... --model ... --max-tokens 2000   # a slower thinker
+uv run python probe.py --url http://<node>:<port> --model <served-id>
+uv run python probe.py --url ... --model ... --max-tokens 2000   # a slower thinker
 ```
 
 ## Note on module names

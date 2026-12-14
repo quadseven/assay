@@ -65,22 +65,22 @@ because it is deterministic and free.
 
 ```sh
 # the merge gate: a fleet steering checkout, plus a claude-stuff checkout for hooks
-python3 suites/fleet_steering/fs_runner.py --check \
+uv run python suites/fleet_steering/fs_runner.py --check \
   --root path/to/fleet-checkout \
   --root path/to/claude-stuff
 
 # write a reviewable result
-python3 suites/fleet_steering/fs_runner.py --check \
+uv run python suites/fleet_steering/fs_runner.py --check \
   --root <fleet> --root <claude-stuff> \
   --out suites/fleet_steering/results/latest.json \
   --md suites/fleet_steering/results/latest.md
 
 # accept an intentional steering change, in the same pull request as the case
-python3 suites/fleet_steering/fs_runner.py --root <fleet> --root <claude-stuff> \
+uv run python suites/fleet_steering/fs_runner.py --root <fleet> --root <claude-stuff> \
   --update-baseline
 
 # the optional nightly arm
-python3 suites/fleet_steering/fs_runner.py --root <fleet> --root <claude-stuff> \
+uv run python suites/fleet_steering/fs_runner.py --root <fleet> --root <claude-stuff> \
   --engine-url "$ENGINE_URL/chat/completions" --engine-model "$ENGINE_MODEL" \
   --engine-key-env ENGINE_KEY --journal
 ```
@@ -176,7 +176,7 @@ It ships `advisory`: the verdict prints and the exit code is 0. `enforce`
 exits 1. A degraded run exits 2 in both modes.
 
 ```sh
-python3 suites/fleet_steering/fs_behave.py gate \
+uv run python suites/fleet_steering/fs_behave.py gate \
   --base-root fleet=<main fleet dir> --base-root plugin=<main plugin checkout> \
   --head-root fleet=<pr fleet dir> --head-root plugin=<pr plugin checkout> \
   --head-sha <pr head> --out-dir /tmp/steering-evals
@@ -213,9 +213,9 @@ a sentence pattern can take a neighbouring sentence with it, so read the
 removal count before trusting a knockout.
 
 ```sh
-python3 suites/fleet_steering/fs_behave.py knockout at-handle \
+uv run python suites/fleet_steering/fs_behave.py knockout at-handle \
   --root fleet=<main fleet dir> --root plugin=<main plugin checkout> --out-dir <new dir>
-python3 suites/fleet_steering/fs_behave.py run --root fleet=<new dir>/fleet --root plugin=<new dir>/plugin \
+uv run python suites/fleet_steering/fs_behave.py run --root fleet=<new dir>/fleet --root plugin=<new dir>/plugin \
   --only rule-at-handle
 ```
 

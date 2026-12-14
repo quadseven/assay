@@ -87,12 +87,12 @@ named.
 
 ```bash
 cd suites/loom_lanes
-python3 lanes_collect.py --repo <owner>/<repo-a> --repo <owner>/<repo-b> --days 7 \
+uv run python lanes_collect.py --repo <owner>/<repo-a> --repo <owner>/<repo-b> --days 7 \
   --trusted-author <station-login>
-python3 ../../tools/scoreboard.py --write     # regenerate the README table
+uv run python ../../tools/scoreboard.py --write     # regenerate the README table
 
 # re-score a saved collection without asking GitHub again
-python3 lanes_collect.py --rescore results/collected-<date>.json --trusted-author <station-login>
+uv run python lanes_collect.py --rescore results/collected-<date>.json --trusted-author <station-login>
 ```
 
 `--trusted-author` is the login the station posts as. On a public repo anyone
