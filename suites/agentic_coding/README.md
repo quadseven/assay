@@ -69,7 +69,8 @@ numbers meaningful, and it runs in CI.
 # real server, which the box denies: the agent exits 1 with nothing modified,
 # which is not a measurement. The runner now expects the two placeholders in
 # some --env value and refuses to start without them.
-python3 runner.py --agent 'claude-or <target> qwen3-coder-next:q8_0' \
+cd suites/agentic_coding
+uv run python runner.py --agent 'claude-or <target> qwen3-coder-next:q8_0' \
     --label qwen3-coder-next --endpoint-model qwen3-coder-next:q8_0 \
     --out results/qwen3-coder-next.json \
     --endpoint <model-host>:11434 \
@@ -79,21 +80,21 @@ python3 runner.py --agent 'claude-or <target> qwen3-coder-next:q8_0' \
 # opencode binary outside $HOME (the box denies reading $HOME), point its
 # Anthropic provider at the proxy, and double the JSON braces, since the
 # runner expands --env values with str.format.
-python3 runner.py --agent '/path/outside/home/opencode run -m spark/qwen3-coder-next:q4_K_M' \
+uv run python runner.py --agent '/path/outside/home/opencode run -m spark/qwen3-coder-next:q4_K_M' \
     --label 'qwen3-coder-next:q4_K_M (opencode harness)' \
     --endpoint-model qwen3-coder-next:q4_K_M --endpoint <model-host>:11434 \
     --env 'OPENCODE_CONFIG_CONTENT={{"model": "spark/qwen3-coder-next:q4_K_M", "autoupdate": false, "provider": {{"spark": {{"npm": "@ai-sdk/anthropic", "options": {{"baseURL": "http://{endpoint_host}:{endpoint_port}/v1", "apiKey": "unused"}}, "models": {{"qwen3-coder-next:q4_K_M": {{}}}}}}}}}}' \
     --env 'OPENCODE_DISABLE_AUTOUPDATE=1'
 
 # OpenCode with an OpenAI-compatible provider, for a vLLM endpoint:
-python3 runner.py --agent '/path/outside/home/opencode run -m spark/qwen3-coder-next:q4_K_M' \
+uv run python runner.py --agent '/path/outside/home/opencode run -m spark/qwen3-coder-next:q4_K_M' \
     --label 'qwen3-coder-next:q4_K_M (opencode harness)' \
     --endpoint-model qwen3-coder-next:q4_K_M --endpoint <model-host>:8000 \
     --env 'OPENCODE_CONFIG_CONTENT={{"model": "spark/qwen3-coder-next:q4_K_M", "autoupdate": false, "provider": {{"spark": {{"npm": "@ai-sdk/openai-compatible", "options": {{"baseURL": "http://{endpoint_host}:{endpoint_port}/v1", "apiKey": "unused", "name": "spark"}}, "models": {{"qwen3-coder-next:q4_K_M": {{}}}}}}}}}}' \
     --env 'OPENCODE_DISABLE_AUTOUPDATE=1'
 
 # Through a gateway (e.g. to reach a vLLM target over an Anthropic bridge):
-python3 runner.py --agent 'claude-or <target> spark:warm-any' \
+uv run python runner.py --agent 'claude-or <target> spark:warm-any' \
     --label 'Qwen3.6-35B-A3B' --out results/qwen3.6.json \
     --endpoint 127.0.0.1:8899 \
     --env '<HOST_VAR>={endpoint_host}' --env '<PORT_VAR>={endpoint_port}'

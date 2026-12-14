@@ -23,8 +23,8 @@ change 16 to 5,303 lines (median 301), so they report as their own size, `hist`,
 beside the 10k and 40k synthetic sizes.
 
 ```
-OPENCODE_GO_API_KEY=... python suites/review_quality/rq_runner.py --reps 2 --out /tmp/run
-python suites/review_quality/rq_runner.py --rows /tmp/run/rows.json   # re-summarize, no model calls
+OPENCODE_GO_API_KEY=... uv run python suites/review_quality/rq_runner.py --reps 2 --out /tmp/run
+uv run python suites/review_quality/rq_runner.py --rows /tmp/run/rows.json   # re-summarize, no model calls
 ```
 
 A model whose list price is not recorded in `MODELS` (today `qwen3.8-flash`)

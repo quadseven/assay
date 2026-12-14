@@ -38,10 +38,11 @@ are named by no later fix or revert (`prr_corpus.py controls`).
 Rebuild or extend it:
 
 ```
-python3 prr_corpus.py discover --repo quadseven/<name> --out /tmp/candidates.json
-python3 prr_corpus.py controls --repo quadseven/<name> --after 2026-08-20 --before 2026-10-01 --out /tmp/controls.json
+cd suites/pr_review
+uv run python prr_corpus.py discover --repo quadseven/<name> --out /tmp/candidates.json
+uv run python prr_corpus.py controls --repo quadseven/<name> --after 2026-08-20 --before 2026-10-01 --out /tmp/controls.json
 $EDITOR seeds.json                 # curate: keep real defects, write the one-line description
-python3 prr_corpus.py build        # cases.json + corpus.sha256
+uv run python prr_corpus.py build        # cases.json + corpus.sha256
 ```
 
 ### Private repositories
@@ -78,9 +79,10 @@ as a second, noisier sample.
 ## Running it
 
 ```
-python3 prr_runner.py --historical --grug-sha <sha> --out results/<date>-<sha7>.json [--private]
-python3 prr_runner.py --findings replay.json --grug-sha <sha> --out results/<date>-<sha7>.json
-python3 prr_runner.py --rescore results/<date>-<sha7>.json
+cd suites/pr_review
+uv run python prr_runner.py --historical --grug-sha <sha> --out results/<date>-<sha7>.json [--private]
+uv run python prr_runner.py --findings replay.json --grug-sha <sha> --out results/<date>-<sha7>.json
+uv run python prr_runner.py --rescore results/<date>-<sha7>.json
 ```
 
 `--historical` reads the bot's inline findings posted before merge and its
@@ -99,8 +101,9 @@ with the pull request's title and body, and runs the reviewer's own
 review logic lives here and no diff is committed.
 
 ```
-LR_GATEWAY_URL=<gateway base url> python3 prr_replay.py --grug ../grug --live --out replay.json
-python3 prr_runner.py --findings replay.json --grug-sha <grug sha> --out results/<date>-<sha7>.json
+cd suites/pr_review
+LR_GATEWAY_URL=<gateway base url> uv run python prr_replay.py --grug ../../../grug --live --out replay.json
+uv run python prr_runner.py --findings replay.json --grug-sha <grug sha> --out results/<date>-<sha7>.json
 ```
 
 - Off unless asked: without `--live` the command exits 2 and does nothing. A

@@ -55,9 +55,9 @@ regression case for the fix it prompted, not a sample: replay it with
 ## Running it
 
 ```
-python suites/lane_review/lr_runner.py --live                   # the bot's verdicts at merge
-python suites/lane_review/lr_runner.py --grug ../grug           # replay a grug checkout
-python suites/lane_review/lr_runner.py --grug ../grug --show missed --out results/x.json
+uv run python suites/lane_review/lr_runner.py --live                   # the bot's verdicts at merge
+uv run python suites/lane_review/lr_runner.py --grug ../grug           # replay a grug checkout
+uv run python suites/lane_review/lr_runner.py --grug ../grug --show missed --out suites/lane_review/results/x.json
 ```
 
 `--grug` imports `personas.code_reviewer.lane_work.lane_work_findings` from
@@ -69,7 +69,7 @@ the shipped code. A checkout from before that module replays its
 
 ```
 LR_GATEWAY_URL=<gateway base URL> \
-  python suites/lane_review/lr_runner.py --grug ../grug --pipeline --out results/x.json
+  uv run python suites/lane_review/lr_runner.py --grug ../grug --pipeline --out suites/lane_review/results/x.json
 ```
 
 `--pipeline` (`lr_pipeline.py`) drives the checkout's own

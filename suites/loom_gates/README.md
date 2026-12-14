@@ -68,7 +68,7 @@ not a wrong refusal, counted on its own line.
 ## Run it
 
 ```bash
-python3 suites/loom_gates/lg_replay.py \
+uv run python suites/loom_gates/lg_replay.py \
   --grug <review-bot checkout> --loom <factory checkout> \
   --infra <deployment repo checkout> \
   --leak-scanner <public leak scanner script file> \
