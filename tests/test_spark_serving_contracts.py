@@ -4,11 +4,14 @@ success and are not."""
 
 from __future__ import annotations
 
+import json
 import urllib.error
 
 import pytest
 from contracts import (
+    CONTRACT_VERSION,
     Verdict,
+    holds_context,
     holds_json_object,
     holds_tool_calling,
     holds_vision,
@@ -55,10 +58,35 @@ def test_empty_json_object_fails_without_findings_list():
     assert "findings" in v.detail
 
 
-@pytest.mark.parametrize("payload", ['{"findings": "none"}', '{"findings": null}', '{"findings": {}}'])
+@pytest.mark.parametrize(
+    "payload",
+    ['{"findings": "not-a-list"}', '{"findings": "none"}', '{"findings": null}', '{"findings": {}}'],
+)
 def test_json_object_requires_findings_to_be_a_list(payload):
     v = holds_json_object(_chat(payload))
     assert not v.held
+
+
+def test_json_object_holds_on_populated_findings_list():
+    v = holds_json_object(_chat('{"findings": [{"severity": "high", "message": "bug"}]}'))
+    assert v.held
+
+
+@pytest.mark.parametrize(
+    "payload",
+    ['{"error": "cannot comply"}', '{"error": "cannot comply", "findings": []}'],
+)
+def test_json_object_rejects_error_objects(payload):
+    v = holds_json_object(_chat(payload))
+    assert not v.held
+    assert "error" in v.detail
+
+
+def test_json_object_supports_custom_required_keys_and_types():
+    assert holds_json_object(_chat('{"status": "ok", "count": 2}'), {"status": str, "count": int}).held
+    assert not holds_json_object(_chat('{"status": "ok", "count": true}'), {"status": str, "count": int}).held
+    assert not holds_json_object(_chat('{"status": "ok"}'), {"status": str, "count": int}).held
+    assert not holds_json_object(_chat("{}"), {}).held
 
 
 # --- tool calling ----------------------------------------------------------
@@ -86,6 +114,7 @@ def test_tool_calling_checks_expected_name_and_required_args():
     [
         {"function": {"name": "read_file"}},
         {"function": {"name": "read_file", "arguments": "not json"}},
+        {"function": {"name": "read_file", "arguments": '{"path": "/etc/'}},
         {"function": {"name": "read_file", "arguments": ""}},
         {"function": {"name": "read_file", "arguments": "[]"}},
         {"function": {"name": "read_file", "arguments": "123"}},
@@ -95,6 +124,27 @@ def test_tool_calling_checks_expected_name_and_required_args():
 def test_tool_calling_rejects_missing_or_invalid_arguments(tool_call):
     v = holds_tool_calling(_chat(None, tool_calls=[tool_call]))
     assert not v.held
+
+
+@pytest.mark.parametrize("args", ["{}", '{"path": ""}', '{"path": "   "}', '{"path": null}'])
+def test_tool_calling_rejects_empty_or_null_required_arguments(args):
+    body = _chat(None, tool_calls=[{"function": {"name": "read_file", "arguments": args}}])
+    v = holds_tool_calling(body, expected_name="read_file", required_args=("path",))
+    assert not v.held
+    assert "path" in v.detail
+
+
+def test_tool_calling_rejects_wrong_tool_and_non_list_tool_calls():
+    wrong = holds_tool_calling(
+        _chat(None, tool_calls=[{"function": {"name": "wrong_tool", "arguments": '{"path": "/a"}'}}]),
+        expected_name="read_file",
+        required_args=("path",),
+    )
+    assert not wrong.held
+    assert "expected tool" in wrong.detail
+    non_list = holds_tool_calling(_chat(None, tool_calls="read_file"))
+    assert not non_list.held
+    assert "malformed" in non_list.detail
 
 
 def test_prose_describing_a_tool_call_is_not_a_tool_call():
@@ -119,8 +169,45 @@ def test_vision_fails_when_the_model_cannot_see():
 
 
 def test_vision_requires_word_boundaries():
+    assert not holds_vision(_chat("An error occurred."), "red").held
     assert not holds_vision(_chat("The image was rendered cleanly."), "red").held
+    assert not holds_vision(_chat("The prompt was ignored."), "red").held
     assert not holds_vision(_chat("It looks shredded."), "red").held
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "<think>The image looks red.</think>\nRed",
+        "<thinking>Checking the color...</thinking> Red",
+        "The user wants a one-word answer about the image's color. The image is red.",
+        "Okay, so I see a solid square.\nRed",
+        "Line one.\nLet me think, it is red.",
+    ],
+)
+def test_vision_rejects_reasoning_leaks(reply):
+    v = holds_vision(_chat(reply), "red")
+    assert not v.held
+    assert "reasoning leak" in v.detail
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "I cannot see images, even if you ask whether it is red.",
+        "An error occurred while loading the red image.",
+        "Failed to load image (red).",
+        "As a text-only model, I cannot tell if it is red.",
+    ],
+)
+def test_vision_rejects_refusals_and_errors(reply):
+    v = holds_vision(_chat(reply), "red")
+    assert not v.held
+    assert "refusal/error" in v.detail
+
+
+def test_vision_accepts_single_word_color_reply():
+    assert holds_vision(_chat("Red"), "red").held
 
 
 @pytest.mark.parametrize(
@@ -139,6 +226,63 @@ def test_vision_rejects_negated_mentions(reply):
 
 def test_vision_accepts_positive_mention_after_unrelated_negation():
     assert holds_vision(_chat("It is not blue, it is red."), "red").held
+
+
+# --- context ---------------------------------------------------------------
+
+
+def test_context_holds_when_sentinel_is_returned():
+    assert holds_context(_chat("SPARK-CTX-7F3A9C2E"), "SPARK-CTX-7F3A9C2E").held
+    assert holds_context(_chat("The sentinel token is SPARK-CTX-7F3A9C2E."), "SPARK-CTX-7F3A9C2E").held
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "",
+        "   ",
+        "SPARK-CTX-7F3A",
+        "SPARK-CTX-7F3A9C2E99",
+        "SPARK-CTX-00000000",
+        "spark-ctx-7f3a9c2e",
+    ],
+)
+def test_context_rejects_empty_truncated_or_wrong_tokens(reply):
+    v = holds_context(_chat(reply), "SPARK-CTX-7F3A9C2E")
+    assert not v.held
+
+
+def test_context_reports_finish_reason_on_null_or_truncated_reply():
+    null_v = holds_context(_chat(None, finish_reason="length"), "SPARK-CTX-7F3A9C2E")
+    assert not null_v.held
+    assert "finish_reason='length'" in null_v.detail
+
+    trunc_v = holds_context(_chat("SPARK-CTX-", finish_reason="length"), "SPARK-CTX-7F3A9C2E")
+    assert not trunc_v.held
+    assert "finish_reason='length'" in trunc_v.detail
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "<think>Found the token.</think>\nSPARK-CTX-7F3A9C2E",
+        "The user wants the sentinel token: SPARK-CTX-7F3A9C2E",
+    ],
+)
+def test_context_rejects_reasoning_leaks(reply):
+    v = holds_context(_chat(reply), "SPARK-CTX-7F3A9C2E")
+    assert not v.held
+    assert "reasoning leak" in v.detail
+
+
+def test_context_rejects_refusals_and_empty_expected_sentinel():
+    refusal = holds_context(
+        _chat("I cannot process this prompt containing SPARK-CTX-7F3A9C2E."),
+        "SPARK-CTX-7F3A9C2E",
+    )
+    assert not refusal.held
+    assert "refusal/error" in refusal.detail
+    assert not holds_context(_chat("SPARK-CTX-7F3A9C2E"), "").held
 
 
 # --- qualification ---------------------------------------------------------
@@ -300,3 +444,140 @@ def test_probe_validates_read_file_tool_name_and_path_arg(monkeypatch):
     assert by_name["tool_calling"]["held"] is False
     assert "path" in by_name["tool_calling"]["detail"]
     assert result["qualifies"] is False
+
+
+def test_probe_runs_all_four_contracts_across_multiple_trials_and_emits_version(monkeypatch):
+    import probe
+
+    calls = []
+
+    def fake_post(url, body, timeout=180.0):
+        calls.append(body)
+        if "response_format" in body:
+            return _chat('{"findings": []}')
+        if "tools" in body:
+            return _chat(
+                None,
+                finish_reason="tool_calls",
+                tool_calls=[{"function": {"name": "read_file", "arguments": '{"path": "/etc/hostname"}'}}],
+            )
+        if isinstance(body["messages"][0]["content"], list):
+            return _chat("Red")
+        content = body["messages"][0]["content"]
+        if probe._CONTEXT_SENTINEL in content:
+            return _chat(probe._CONTEXT_SENTINEL)
+        return {"choices": [{"message": {"content": "def rev(x): pass"}}], "usage": {"completion_tokens": 12}}
+
+    monkeypatch.setattr(probe, "_post", fake_post)
+    monkeypatch.setattr(probe, "_red_png_data_uri", lambda: "data:image/png;base64,AAAA")
+
+    result = probe.probe("http://example.invalid", "m", trials=3, context_tokens=200)
+    assert result["contract_version"] == CONTRACT_VERSION
+    assert result["trials"] == 3
+    assert result["context_tokens"] == 200
+    assert result["qualifies"] is True
+    assert len(calls) == 3 * 4 + 1
+    by_name = {c["name"]: c for c in result["contracts"]}
+    assert set(by_name) == {"json_object", "tool_calling", "vision", "context"}
+    for name, verdict in by_name.items():
+        assert verdict["held"] is True, name
+        assert "3/3 trials passed" in verdict["detail"]
+    assert "context_s" in result["timings"]
+
+
+def test_probe_disqualifies_when_any_single_trial_fails(monkeypatch):
+    import probe
+
+    context_calls = 0
+
+    def fake_post(url, body, timeout=180.0):
+        nonlocal context_calls
+        if "response_format" in body:
+            return _chat('{"findings": []}')
+        if "tools" in body:
+            return _chat(
+                None,
+                finish_reason="tool_calls",
+                tool_calls=[{"function": {"name": "read_file", "arguments": '{"path": "/etc/hostname"}'}}],
+            )
+        if isinstance(body["messages"][0]["content"], list):
+            return _chat("Red")
+        if probe._CONTEXT_SENTINEL in body["messages"][0]["content"]:
+            context_calls += 1
+            if context_calls == 2:
+                return _chat("SPARK-CTX-WRONG")
+            return _chat(probe._CONTEXT_SENTINEL)
+        return {"choices": [{"message": {"content": "ok"}}], "usage": {"completion_tokens": 5}}
+
+    monkeypatch.setattr(probe, "_post", fake_post)
+    monkeypatch.setattr(probe, "_red_png_data_uri", lambda: "data:image/png;base64,AAAA")
+
+    result = probe.probe("http://example.invalid", "m", trials=3, context_tokens=200)
+    by_name = {c["name"]: c for c in result["contracts"]}
+    assert by_name["json_object"]["held"] is True
+    assert by_name["tool_calling"]["held"] is True
+    assert by_name["vision"]["held"] is True
+    assert by_name["context"]["held"] is False
+    assert "2/3 trials passed" in by_name["context"]["detail"]
+    assert "trial 2:" in by_name["context"]["detail"]
+    assert result["qualifies"] is False
+
+
+def test_probe_records_4xx_context_limit_error_as_held_false(monkeypatch):
+    import probe
+
+    def fake_post(url, body, timeout=180.0):
+        if "response_format" in body:
+            return _chat('{"findings": []}')
+        if "tools" in body:
+            return _chat(
+                None,
+                finish_reason="tool_calls",
+                tool_calls=[{"function": {"name": "read_file", "arguments": '{"path": "/etc/hostname"}'}}],
+            )
+        if isinstance(body["messages"][0]["content"], list):
+            return _chat("Red")
+        if probe._CONTEXT_SENTINEL in body["messages"][0]["content"]:
+            raise _http_error(400, "context length exceeded")
+        return {"choices": [{"message": {"content": "ok"}}], "usage": {"completion_tokens": 5}}
+
+    monkeypatch.setattr(probe, "_post", fake_post)
+    monkeypatch.setattr(probe, "_red_png_data_uri", lambda: "data:image/png;base64,AAAA")
+
+    result = probe.probe("http://example.invalid", "m", trials=2, context_tokens=200)
+    by_name = {c["name"]: c for c in result["contracts"]}
+    assert by_name["context"]["held"] is False
+    assert "0/2 trials passed" in by_name["context"]["detail"]
+    assert "HTTPError" in by_name["context"]["detail"]
+    assert result["qualifies"] is False
+
+
+def test_probe_preserves_http_scheme_validation_and_cli_options(monkeypatch, capsys):
+    import probe
+
+    with pytest.raises(ValueError, match="non-http"):
+        probe._post("file:///etc/passwd", {})
+
+    with pytest.raises(ValueError, match="trials"):
+        probe.probe("http://example.invalid", "m", trials=0)
+
+    with pytest.raises(ValueError, match="context_tokens"):
+        probe.probe("http://example.invalid", "m", context_tokens=0)
+
+    captured = {}
+
+    def fake_probe(url, model, *, trials, context_tokens):
+        captured.update(url=url, model=model, trials=trials, context_tokens=context_tokens)
+        return {"contract_version": CONTRACT_VERSION, "qualifies": True}
+
+    monkeypatch.setattr(probe, "probe", fake_probe)
+    rc = probe.main(
+        ["--url", "http://example.invalid", "--model", "m", "--trials", "4", "--context-tokens", "4096"]
+    )
+    assert rc == 0
+    assert captured == {"url": "http://example.invalid", "model": "m", "trials": 4, "context_tokens": 4096}
+    out = json.loads(capsys.readouterr().out)
+    assert out["contract_version"] == CONTRACT_VERSION
+
+    with pytest.raises(SystemExit):
+        probe.main(["--url", "http://example.invalid", "--model", "m", "--trials", "0"])

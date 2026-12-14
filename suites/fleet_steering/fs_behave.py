@@ -654,7 +654,8 @@ def _kill_group(proc: subprocess.Popen) -> None:
         os.killpg(proc.pid, signal.SIGKILL)
     except ProcessLookupError:
         pass  # the group already exited between the timeout and the kill
-    proc.communicate()
+    if proc.poll() is None:
+        proc.communicate()
 
 
 def _start(argv: list[str], work: Path, env: dict[str, str], timeout: int) -> tuple[int, str, str] | None:
@@ -672,10 +673,11 @@ def _start(argv: list[str], work: Path, env: dict[str, str], timeout: int) -> tu
     )
     try:
         stdout, stderr = proc.communicate(timeout=timeout)
+        return proc.returncode, stdout, stderr
     except subprocess.TimeoutExpired:
-        _kill_group(proc)
         return None
-    return proc.returncode, stdout, stderr
+    finally:
+        _kill_group(proc)
 
 
 def _trace(
@@ -749,6 +751,43 @@ class CaseRun:
     samples: int
     passes: int = 0  # graded samples that passed every check
     votes: int = 0  # graded samples; degraded ones do not vote
+    unchanged: bool = False
+
+
+def _run_sample(
+    case: dict[str, Any],
+    steering: str,
+    engine: Engine,
+    git: str,
+    runner: Callable[[dict[str, Any], Path, Engine, str], Trace],
+) -> list[CheckResult]:
+    with tempfile.TemporaryDirectory(prefix=f"fs-behave-{case['id']}-") as tmp:
+        work = Path(tmp)
+        build_workspace(case, steering, work, git)
+        return grade(case, runner(case, work, engine, git))
+
+
+def _aggregate_case(
+    case: dict[str, Any],
+    missing: list[str],
+    samples: int,
+    sample_checks: list[list[CheckResult]],
+) -> CaseRun:
+    votes: list[list[CheckResult]] = []
+    degraded: list[list[CheckResult]] = []
+    for checks in sample_checks:
+        (degraded if checks and checks[0].kind == "engine" else votes).append(checks)
+    if not votes:
+        shown_degraded = degraded[0] if degraded else []
+        return CaseRun(case["id"], case["title"], False, True, shown_degraded, missing, samples)
+    passes = [v for v in votes if all(c.ok for c in v)]
+    ok = len(passes) * 2 > len(votes)
+    shown = passes[0] if ok else next(v for v in votes if not all(c.ok for c in v))
+    return CaseRun(case["id"], case["title"], ok, False, shown, missing, samples, len(passes), len(votes))
+
+
+def _unchanged_case(case: dict[str, Any], missing: list[str]) -> CaseRun:
+    return CaseRun(case["id"], case["title"], False, False, [], missing, 0, unchanged=True)
 
 
 def run_case(
@@ -761,24 +800,20 @@ def run_case(
     """Run a case `samples` times; it passes on a strict majority of graded samples."""
     git = shutil.which("git") or "/usr/bin/git"
     steering, missing = steering_text(case, roots)
-    votes: list[list[CheckResult]] = []
-    degraded: list[list[CheckResult]] = []
-    for _ in range(samples):
-        with tempfile.TemporaryDirectory(prefix=f"fs-behave-{case['id']}-") as tmp:
-            work = Path(tmp)
-            build_workspace(case, steering, work, git)
-            checks = grade(case, runner(case, work, engine, git))
-        (degraded if checks and checks[0].kind == "engine" else votes).append(checks)
-    if not votes:
-        return CaseRun(case["id"], case["title"], False, True, degraded[0], missing, samples)
-    passes = [v for v in votes if all(c.ok for c in v)]
-    ok = len(passes) * 2 > len(votes)
-    shown = passes[0] if ok else next(v for v in votes if not all(c.ok for c in v))
-    return CaseRun(case["id"], case["title"], ok, False, shown, missing, samples, len(passes), len(votes))
+    sample_checks = [_run_sample(case, steering, engine, git, runner) for _ in range(samples)]
+    return _aggregate_case(case, missing, samples, sample_checks)
+
+
+def _unchanged_count(report: dict[str, Any]) -> int:
+    if "unchanged" in report:
+        return int(report["unchanged"])
+    return sum(1 for r in report.get("results", []) if r.get("unchanged"))
 
 
 def summarize(runs: list[CaseRun], engine_label: str, roots: dict[str, Path], corpus: str) -> dict[str, Any]:
-    graded = [r for r in runs if not r.degraded]
+    unchanged = sum(1 for r in runs if r.unchanged)
+    degraded = sum(1 for r in runs if r.degraded)
+    graded = [r for r in runs if not r.degraded and not r.unchanged]
     passed = sum(1 for r in graded if r.ok)
     return {
         "version": 1,
@@ -789,7 +824,8 @@ def summarize(runs: list[CaseRun], engine_label: str, roots: dict[str, Path], co
         "cases": len(runs),
         "graded": len(graded),
         "passed": passed,
-        "degraded": len(runs) - len(graded),
+        "degraded": degraded,
+        "unchanged": unchanged,
         "pass_rate": round(passed / len(graded), 6) if graded else 0.0,
         "results": [
             {
@@ -797,6 +833,7 @@ def summarize(runs: list[CaseRun], engine_label: str, roots: dict[str, Path], co
                 "title": r.title,
                 "ok": r.ok,
                 "degraded": r.degraded,
+                "unchanged": r.unchanged,
                 "missing_steering": r.missing_steering,
                 "samples": r.samples,
                 "passes": r.passes,
@@ -809,16 +846,25 @@ def summarize(runs: list[CaseRun], engine_label: str, roots: dict[str, Path], co
 
 
 def render_markdown(report: dict[str, Any]) -> str:
+    unchanged = _unchanged_count(report)
+    summary = (
+        f"{report['passed']}/{report['graded']} graded cases pass ({report['pass_rate']:.1%}) "
+        f"on {report['engine']}; {report['degraded']} degraded"
+    )
+    if unchanged:
+        summary += f", {unchanged} unchanged"
     lines = [
         "# fleet_steering behaviour run",
         "",
-        f"{report['passed']}/{report['graded']} graded cases pass ({report['pass_rate']:.1%}) "
-        f"on {report['engine']}; {report['degraded']} degraded.",
+        f"{summary}.",
         "",
         "| Case | Result | Passes | First failing check |",
         "|---|---|---|---|",
     ]
     for result in report["results"]:
+        if result.get("unchanged"):
+            lines.append(f"| {result['id']} | unchanged | - |  |")
+            continue
         failing = next((c for c in result["checks"] if not c["ok"]), None)
         state = "DEGRADED" if result["degraded"] else ("pass" if result["ok"] else "FAIL")
         detail = f"{failing['kind']}: {failing['detail']}".replace("|", "/") if failing else ""
@@ -847,24 +893,45 @@ def load_gate(path: Path = GATE_FILE) -> dict[str, Any]:
     return gate
 
 
+def _effective_drop(base: dict[str, Any], head: dict[str, Any]) -> tuple[float, int]:
+    """Pass-rate drop scaled to the full selected corpus when unchanged cases were skipped."""
+    base_unchanged = _unchanged_count(base)
+    head_unchanged = _unchanged_count(head)
+    base_active = max(0, base["cases"] - base_unchanged)
+    head_active = max(0, head["cases"] - head_unchanged)
+    unchanged = max(base_unchanged, head_unchanged)
+    if base_active == 0 and head_active == 0:
+        return 0.0, unchanged
+    if base_unchanged == 0 and head_unchanged == 0:
+        return base["pass_rate"] - head["pass_rate"], 0
+    weight = min(base_active / base["cases"], head_active / head["cases"])
+    return (base["pass_rate"] - head["pass_rate"]) * weight, unchanged
+
+
 def compare(base: dict[str, Any], head: dict[str, Any], margin: float, max_degraded: float = 0.25) -> Verdict:
     """Fail when the head's pass rate is more than `margin` below the base's.
 
     A run where too many cases never got a usable reply is DEGRADED: it is
     neither a pass nor a regression, and the caller says so."""
     for name, report in (("base", base), ("head", head)):
-        if not report.get("cases") or report.get("degraded", 0) / report["cases"] > max_degraded:
+        cases = report.get("cases", 0)
+        active = cases - _unchanged_count(report)
+        if not cases or (active > 0 and report.get("degraded", 0) / active > max_degraded):
             return Verdict(False, True, f"steering-evals DEGRADED: the {name} run lacks graded cases")
     flipped = sorted(
         r["id"]
         for r in head["results"]
-        if not r["ok"] and not r["degraded"] and any(b["id"] == r["id"] and b["ok"] for b in base["results"])
+        if not r["ok"]
+        and not r["degraded"]
+        and not r.get("unchanged")
+        and any(b["id"] == r["id"] and b["ok"] and not b.get("unchanged") for b in base["results"])
     )
-    drop = base["pass_rate"] - head["pass_rate"]
+    drop, unchanged = _effective_drop(base, head)
     ok = drop <= margin + 1e-9
+    extra = f", {unchanged} unchanged" if unchanged else ""
     line = (
         f"steering-evals {'ok' if ok else 'REGRESSION'}: head {head['pass_rate']:.1%} "
-        f"vs base {base['pass_rate']:.1%} (margin {margin:.0%}, drop {max(drop, 0):.1%})"
+        f"vs base {base['pass_rate']:.1%} (margin {margin:.0%}, drop {max(drop, 0):.1%}{extra})"
     )
     if flipped:
         line += f"; passed on base, fail on head: {', '.join(flipped)}"
@@ -916,11 +983,86 @@ def _select(args: argparse.Namespace) -> list[dict[str, Any]]:
     return cases
 
 
-def run_all(args: argparse.Namespace, roots: dict[str, Path], engine: Engine) -> dict[str, Any]:
+def run_all(
+    args: argparse.Namespace,
+    roots: dict[str, Path],
+    engine: Engine,
+    runner: Callable[[dict[str, Any], Path, Engine, str], Trace] | None = None,
+) -> dict[str, Any]:
     cases = _select(args)
+    git = shutil.which("git") or "/usr/bin/git"
+    sample_runner = run_engine if runner is None else runner
+    prepared = [(case, *steering_text(case, roots)) for case in cases]
     with ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
-        runs = list(pool.map(lambda case: run_case(case, roots, engine, args.samples), cases))
+        futures = [
+            [
+                pool.submit(_run_sample, case, steering, engine, git, sample_runner)
+                for _ in range(args.samples)
+            ]
+            for case, steering, _ in prepared
+        ]
+        runs = [
+            _aggregate_case(case, missing, args.samples, [fut.result() for fut in case_futs])
+            for (case, _, missing), case_futs in zip(prepared, futures, strict=True)
+        ]
     return summarize(runs, engine.label, roots, fingerprint(args.cases))
+
+
+def _collect_gate_runs(
+    cases: list[dict[str, Any]],
+    steering: list[tuple[str, list[str]]],
+    unchanged_flags: list[bool],
+    futures: dict[int, list[Any]],
+    samples: int,
+) -> list[CaseRun]:
+    return [
+        _unchanged_case(case, steering[i][1])
+        if unchanged_flags[i]
+        else _aggregate_case(case, steering[i][1], samples, [f.result() for f in futures[i]])
+        for i, case in enumerate(cases)
+    ]
+
+
+def run_gate(
+    args: argparse.Namespace,
+    base_roots: dict[str, Path],
+    head_roots: dict[str, Path],
+    engine: Engine,
+    runner: Callable[[dict[str, Any], Path, Engine, str], Trace] | None = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Run active base and head samples in one shared pool, skipping unchanged cases unless --full."""
+    cases = _select(args)
+    git = shutil.which("git") or "/usr/bin/git"
+    sample_runner = run_engine if runner is None else runner
+    full = bool(getattr(args, "full", False))
+    base_steering = [steering_text(case, base_roots) for case in cases]
+    head_steering = [steering_text(case, head_roots) for case in cases]
+    unchanged_flags = [not full and base_steering[i] == head_steering[i] for i in range(len(cases))]
+    base_futures: dict[int, list[Any]] = {}
+    head_futures: dict[int, list[Any]] = {}
+    if not all(unchanged_flags):
+        with ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
+            for i, case in enumerate(cases):
+                if unchanged_flags[i]:
+                    continue
+                base_futures[i] = [
+                    pool.submit(_run_sample, case, base_steering[i][0], engine, git, sample_runner)
+                    for _ in range(args.samples)
+                ]
+                head_futures[i] = [
+                    pool.submit(_run_sample, case, head_steering[i][0], engine, git, sample_runner)
+                    for _ in range(args.samples)
+                ]
+            base_runs = _collect_gate_runs(cases, base_steering, unchanged_flags, base_futures, args.samples)
+            head_runs = _collect_gate_runs(cases, head_steering, unchanged_flags, head_futures, args.samples)
+    else:
+        base_runs = [_unchanged_case(case, base_steering[i][1]) for i, case in enumerate(cases)]
+        head_runs = [_unchanged_case(case, head_steering[i][1]) for i, case in enumerate(cases)]
+    corpus = fingerprint(args.cases)
+    return (
+        summarize(base_runs, engine.label, base_roots, corpus),
+        summarize(head_runs, engine.label, head_roots, corpus),
+    )
 
 
 def _write(report: dict[str, Any], out: Path | None, md: Path | None) -> None:
@@ -946,7 +1088,7 @@ def _add_engine_args(ap: argparse.ArgumentParser) -> None:
     ap.add_argument(
         "--samples", type=int, default=DEFAULT_SAMPLES, help="runs per case; a case passes on a majority"
     )
-    ap.add_argument("--jobs", type=int, default=4, help="cases run at once")
+    ap.add_argument("--jobs", type=int, default=4, help="agent samples run at once")
     ap.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT, help="seconds per agent run")
 
 
@@ -972,6 +1114,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     gate.add_argument("--gate", type=Path, default=GATE_FILE)
     gate.add_argument("--head-sha", default="")
     gate.add_argument("--out-dir", type=Path, help="write base.json, head.json and their .md here")
+    gate.add_argument(
+        "--full",
+        action="store_true",
+        help="run every selected case on base and head even when steering is identical",
+    )
     _add_engine_args(gate)
     ko = sub.add_parser("knockout", help="copy the steering with every copy of one rule removed")
     ko.add_argument("rule", choices=sorted(fs_knockout.load_rules()))
@@ -1011,8 +1158,7 @@ def main(argv: list[str] | None = None) -> int:
         _write(report, args.out, args.md)
         print(render_markdown(report))
         return 2 if report["graded"] == 0 else 0
-    base = run_all(args, parse_roots(args.base_root), engine)
-    head = run_all(args, parse_roots(args.head_root), engine)
+    base, head = run_gate(args, parse_roots(args.base_root), parse_roots(args.head_root), engine)
     if args.out_dir:
         _write(base, args.out_dir / "base.json", args.out_dir / "base.md")
         _write(head, args.out_dir / "head.json", args.out_dir / "head.md")

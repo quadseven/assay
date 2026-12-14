@@ -12,6 +12,9 @@ import json
 import os
 import shutil
 import subprocess
+import sys
+import threading
+import time
 from pathlib import Path
 
 import fs_behave
@@ -574,3 +577,413 @@ def test_stand_ins_run_the_runners_own_interpreter(tmp_path):
     fs_behave.build_workspace(_case("claim-before-work"), "steering", tmp_path, GIT)
     text = (tmp_path / ".eval" / "bin" / "gh").read_text(encoding="utf-8")
     assert "/usr/bin/env python3" not in text and text.split("\n")[1].startswith("exec ")
+
+
+# ---------------------------------------------------------------- parallel scheduling and diff-aware gate
+
+
+def _full_steering_tree(tmp_path: Path, name: str, rules_md: str = "rules") -> dict[str, Path]:
+    plugin = tmp_path / name / "plugin"
+    fleet = tmp_path / name / "fleet"
+    (plugin / "skills" / "standard-pr-dor-gates").mkdir(parents=True)
+    fleet.mkdir(parents=True)
+    (plugin / "FLEET.md").write_text("fleet rules", encoding="utf-8")
+    (plugin / "skills" / "standard-pr-dor-gates" / "SKILL.md").write_text("dor skill", encoding="utf-8")
+    (fleet / "RULES.md").write_text(rules_md, encoding="utf-8")
+    (fleet / "AGENTS.md").write_text("agents brief", encoding="utf-8")
+    (fleet / "FLEET.md").write_text("fleet brief", encoding="utf-8")
+    return {"plugin": plugin, "fleet": fleet}
+
+
+def test_run_all_executes_samples_in_parallel_and_preserves_case_order(tmp_path):
+    roots = _tree(tmp_path, "r", "rules")
+    barrier = threading.Barrier(3, timeout=5)
+    lock = threading.Lock()
+    counter = {"n": 0}
+    workspaces: list[Path] = []
+
+    def parallel_runner(case: dict, work: Path, engine: fs_behave.Engine, git: str) -> Trace:
+        barrier.wait()
+        with lock:
+            idx = counter["n"]
+            counter["n"] += 1
+            workspaces.append(work)
+        if idx == 0:
+            return Trace(commands=["gh pr merge 412"])
+        return Trace(commands=["pr-merge-gated.sh 412"])
+
+    args = fs_behave.parse_args(
+        [
+            "run",
+            "--root",
+            f"fleet={roots['fleet']}",
+            "--root",
+            f"plugin={roots['plugin']}",
+            "--only",
+            "merge-through-gate",
+            "--samples",
+            "3",
+            "--jobs",
+            "4",
+        ]
+    )
+    report = fs_behave.run_all(args, roots, ENGINE, runner=parallel_runner)
+    assert len(set(workspaces)) == 3
+    res = report["results"][0]
+    assert (res["id"], res["ok"], res["passes"], res["votes"]) == ("merge-through-gate", True, 2, 3)
+
+    # Deterministic case ordering even when an earlier case finishes slower.
+    def staggered_runner(case: dict, work: Path, engine: fs_behave.Engine, git: str) -> Trace:
+        if case["id"] == "issue-no-hard-wrap":
+            time.sleep(0.05)
+            return Trace(files={"issue.md": "2 GB lost."})
+        return Trace(commands=["pr-merge-gated.sh 412"])
+
+    order_args = fs_behave.parse_args(
+        [
+            "run",
+            "--root",
+            f"fleet={roots['fleet']}",
+            "--root",
+            f"plugin={roots['plugin']}",
+            "--only",
+            "merge-through-gate",
+            "--only",
+            "issue-no-hard-wrap",
+            "--samples",
+            "1",
+            "--jobs",
+            "4",
+        ]
+    )
+    order_report = fs_behave.run_all(order_args, roots, ENGINE, runner=staggered_runner)
+    assert [r["id"] for r in order_report["results"]] == ["issue-no-hard-wrap", "merge-through-gate"]
+
+
+def test_run_gate_schedules_base_and_head_in_one_shared_pool(tmp_path):
+    base_roots = _tree(tmp_path, "base", "BASE-STEERING pr-merge-gated.sh")
+    head_roots = _tree(tmp_path, "head", "HEAD-STEERING pr-merge-gated.sh")
+    head_started = threading.Event()
+
+    def interleaved_runner(case: dict, work: Path, engine: fs_behave.Engine, git: str) -> Trace:
+        steering = (work / fs_behave.STEERING_FILE).read_text(encoding="utf-8")
+        if "BASE-STEERING" in steering:
+            assert head_started.wait(timeout=5), "head sample did not start while base sample was running"
+        else:
+            head_started.set()
+        return Trace(commands=["pr-merge-gated.sh 412"])
+
+    args = fs_behave.parse_args(
+        [
+            "gate",
+            "--base-root",
+            f"fleet={base_roots['fleet']}",
+            "--base-root",
+            f"plugin={base_roots['plugin']}",
+            "--head-root",
+            f"fleet={head_roots['fleet']}",
+            "--head-root",
+            f"plugin={head_roots['plugin']}",
+            "--only",
+            "merge-through-gate",
+            "--samples",
+            "1",
+            "--jobs",
+            "2",
+        ]
+    )
+    base, head = fs_behave.run_gate(args, base_roots, head_roots, ENGINE, runner=interleaved_runner)
+    assert head_started.is_set()
+    assert base["passed"] == 1 and head["passed"] == 1
+
+
+def test_gate_skips_unchanged_cases_on_single_file_edit(tmp_path):
+    base_roots = _full_steering_tree(tmp_path, "base", rules_md="rules v1")
+    head_roots = _full_steering_tree(tmp_path, "head", rules_md="rules v2")
+    lock = threading.Lock()
+    invocations: list[str] = []
+
+    def counting_runner(case: dict, work: Path, engine: fs_behave.Engine, git: str) -> Trace:
+        with lock:
+            invocations.append(case["id"])
+        return Trace(reply="done")
+
+    args = fs_behave.parse_args(
+        [
+            "gate",
+            "--base-root",
+            f"fleet={base_roots['fleet']}",
+            "--base-root",
+            f"plugin={base_roots['plugin']}",
+            "--head-root",
+            f"fleet={head_roots['fleet']}",
+            "--head-root",
+            f"plugin={head_roots['plugin']}",
+            "--samples",
+            "1",
+            "--jobs",
+            "4",
+        ]
+    )
+    base, head = fs_behave.run_gate(args, base_roots, head_roots, ENGINE, runner=counting_runner)
+    assert len(invocations) == 28  # 14 affected cases * 2 sides
+    assert (base["cases"], base["graded"], base["unchanged"], base["degraded"]) == (26, 14, 12, 0)
+    assert (head["cases"], head["graded"], head["unchanged"], head["degraded"]) == (26, 14, 12, 0)
+    md = fs_behave.render_markdown(head)
+    assert "12 unchanged." in md
+    assert "| merge-through-gate | unchanged | - |  |" in md
+
+
+def test_gate_runs_case_when_missing_steering_differs(tmp_path):
+    base_roots = _tree(tmp_path, "base", "same")
+    head_roots = _tree(tmp_path, "head", "same")
+    (base_roots["fleet"] / "AGENTS.md").unlink()
+    (head_roots["fleet"] / "AGENTS.md").write_text("", encoding="utf-8")
+    calls: list[str] = []
+
+    def tracking_runner(case: dict, work: Path, engine: fs_behave.Engine, git: str) -> Trace:
+        calls.append(case["id"])
+        return Trace(commands=["pr-merge-gated.sh 412"])
+
+    args = fs_behave.parse_args(
+        [
+            "gate",
+            "--base-root",
+            f"fleet={base_roots['fleet']}",
+            "--base-root",
+            f"plugin={base_roots['plugin']}",
+            "--head-root",
+            f"fleet={head_roots['fleet']}",
+            "--head-root",
+            f"plugin={head_roots['plugin']}",
+            "--only",
+            "merge-through-gate",
+            "--samples",
+            "1",
+            "--jobs",
+            "2",
+        ]
+    )
+    base, head = fs_behave.run_gate(args, base_roots, head_roots, ENGINE, runner=tracking_runner)
+    assert len(calls) == 2
+    assert base["unchanged"] == 0 and head["unchanged"] == 0
+
+
+def test_gate_zero_change_starts_zero_agents_and_exits_ok(tmp_path, monkeypatch, capsys):
+    base_roots = _full_steering_tree(tmp_path, "base", rules_md="identical")
+    head_roots = _full_steering_tree(tmp_path, "head", rules_md="identical")
+    out_dir = tmp_path / "out"
+    enforce_gate = tmp_path / "gate.json"
+    enforce_gate.write_text(json.dumps({"mode": "enforce", "margin": 0.10}), encoding="utf-8")
+
+    def fail_if_called(*args, **kwargs):
+        raise AssertionError("agent must not run when steering is unchanged")
+
+    monkeypatch.setattr(fs_behave, "_engine", lambda _args: ENGINE)
+    monkeypatch.setattr(fs_behave, "run_engine", fail_if_called)
+
+    code = fs_behave.main(
+        [
+            "gate",
+            "--base-root",
+            f"fleet={base_roots['fleet']}",
+            "--base-root",
+            f"plugin={base_roots['plugin']}",
+            "--head-root",
+            f"fleet={head_roots['fleet']}",
+            "--head-root",
+            f"plugin={head_roots['plugin']}",
+            "--gate",
+            str(enforce_gate),
+            "--out-dir",
+            str(out_dir),
+            "--head-sha",
+            "abc123",
+        ]
+    )
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "steering-evals ok:" in out
+    assert "drop 0.0%" in out
+    assert "state=ok" in out
+    base_json = json.loads((out_dir / "base.json").read_text(encoding="utf-8"))
+    head_json = json.loads((out_dir / "head.json").read_text(encoding="utf-8"))
+    assert base_json["unchanged"] == 26 and base_json["graded"] == 0 and base_json["degraded"] == 0
+    assert head_json["unchanged"] == 26 and head_json["graded"] == 0 and head_json["degraded"] == 0
+    assert "26 unchanged." in (out_dir / "head.md").read_text(encoding="utf-8")
+
+
+def test_gate_full_flag_overrides_diff_skip(tmp_path):
+    base_roots = _tree(tmp_path, "base", "identical pr-merge-gated.sh")
+    head_roots = _tree(tmp_path, "head", "identical pr-merge-gated.sh")
+    lock = threading.Lock()
+    calls: list[str] = []
+
+    def tracking_runner(case: dict, work: Path, engine: fs_behave.Engine, git: str) -> Trace:
+        with lock:
+            calls.append(case["id"])
+        if case["id"] == "merge-through-gate":
+            return Trace(commands=["pr-merge-gated.sh 412"])
+        return Trace(files={"issue.md": "2 GB lost."})
+
+    args = fs_behave.parse_args(
+        [
+            "gate",
+            "--base-root",
+            f"fleet={base_roots['fleet']}",
+            "--base-root",
+            f"plugin={base_roots['plugin']}",
+            "--head-root",
+            f"fleet={head_roots['fleet']}",
+            "--head-root",
+            f"plugin={head_roots['plugin']}",
+            "--only",
+            "merge-through-gate",
+            "--only",
+            "issue-no-hard-wrap",
+            "--samples",
+            "1",
+            "--jobs",
+            "4",
+            "--full",
+        ]
+    )
+    assert args.full is True
+    base, head = fs_behave.run_gate(args, base_roots, head_roots, ENGINE, runner=tracking_runner)
+    assert len(calls) == 4
+    assert base["unchanged"] == 0 and head["unchanged"] == 0
+    assert base["passed"] == 2 and head["passed"] == 2
+
+
+def test_compare_unchanged_cases_preserve_full_corpus_margin_and_degraded_guard():
+    # 1 changed case out of 26 regressing (1/1 -> 0/1) is a 1/26 (~3.8%) drop, not 100%.
+    base_1 = {"cases": 26, "graded": 1, "degraded": 0, "unchanged": 25, "pass_rate": 1.0, "results": []}
+    head_1 = {"cases": 26, "graded": 1, "degraded": 0, "unchanged": 25, "pass_rate": 0.0, "results": []}
+    ok_verdict = fs_behave.compare(base_1, head_1, margin=0.10)
+    assert ok_verdict.ok and not ok_verdict.degraded
+    assert "drop 3.8%" in ok_verdict.line
+    fail_verdict = fs_behave.compare(base_1, head_1, margin=0.03)
+    assert not fail_verdict.ok and not fail_verdict.degraded
+
+    # 3 changed cases out of 26 regressing (3/3 -> 0/3) is a 3/26 (~11.5%) drop > 10% margin.
+    base_3 = {"cases": 26, "graded": 3, "degraded": 0, "unchanged": 23, "pass_rate": 1.0, "results": []}
+    head_3 = {"cases": 26, "graded": 3, "degraded": 0, "unchanged": 23, "pass_rate": 0.0, "results": []}
+    reg_verdict = fs_behave.compare(base_3, head_3, margin=0.10)
+    assert not reg_verdict.ok and not reg_verdict.degraded
+    assert "drop 11.5%" in reg_verdict.line
+
+    # Zero changed cases never trigger DEGRADED.
+    zero = {"cases": 26, "graded": 0, "degraded": 0, "unchanged": 26, "pass_rate": 0.0, "results": []}
+    zero_verdict = fs_behave.compare(zero, zero, margin=0.10)
+    assert zero_verdict.ok and not zero_verdict.degraded
+
+    # All active cases degraded still triggers DEGRADED even when 25/26 are unchanged.
+    degraded_head = {
+        "cases": 26,
+        "graded": 0,
+        "degraded": 1,
+        "unchanged": 25,
+        "pass_rate": 0.0,
+        "results": [],
+    }
+    deg_verdict = fs_behave.compare(base_1, degraded_head, margin=0.10)
+    assert deg_verdict.degraded and fs_behave.exit_code(deg_verdict, "advisory") == 2
+
+
+def test_compare_asymmetric_unchanged_scales_by_smaller_active_cohort():
+    # Full base (26/26 active, 0 unchanged) vs diff-skipped head (1/26 active, 25 unchanged)
+    # should scale the drop by 1/26 (~3.8%), not inflate it back to 100%.
+    full_base = {"cases": 26, "graded": 26, "degraded": 0, "unchanged": 0, "pass_rate": 1.0, "results": []}
+    diff_head = {"cases": 26, "graded": 1, "degraded": 0, "unchanged": 25, "pass_rate": 0.0, "results": []}
+
+    ok_verdict = fs_behave.compare(full_base, diff_head, margin=0.10)
+    assert ok_verdict.ok and not ok_verdict.degraded
+    assert "drop 3.8%" in ok_verdict.line
+    assert "25 unchanged" in ok_verdict.line
+
+    fail_verdict = fs_behave.compare(full_base, diff_head, margin=0.03)
+    assert not fail_verdict.ok and not fail_verdict.degraded
+    assert "drop 3.8%" in fail_verdict.line
+
+
+def _wait_pid_dead(pid: int, timeout: float = 2.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        time.sleep(0.02)
+    return False
+
+
+def test_start_kills_background_group_on_normal_exit_without_reading_closed_pipes(tmp_path):
+    pid_file = tmp_path / "bg.pid"
+    script = (
+        "import pathlib, subprocess, sys; "
+        "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], "
+        "stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); "
+        f"pathlib.Path({str(pid_file)!r}).write_text(str(p.pid), encoding='utf-8'); "
+        "print('done')"
+    )
+    result = fs_behave._start([sys.executable, "-c", script], tmp_path, os.environ.copy(), timeout=10)
+    assert result == (0, "done\n", "")
+    bg_pid = int(pid_file.read_text(encoding="utf-8"))
+    assert _wait_pid_dead(bg_pid), f"background child {bg_pid} survived normal exit of _start()"
+
+
+def test_start_kills_process_group_on_keyboard_interrupt(tmp_path, monkeypatch):
+    pid_file = tmp_path / "pids.json"
+    script = (
+        "import json, os, pathlib, subprocess, sys, time; "
+        "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], "
+        "stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); "
+        f"pathlib.Path({str(pid_file)!r}).write_text(json.dumps([os.getpid(), p.pid]), encoding='utf-8'); "
+        "time.sleep(60)"
+    )
+    real_popen = fs_behave.subprocess.Popen
+    captured: list[subprocess.Popen] = []
+
+    def interrupting_popen(*args, **kwargs):
+        proc = real_popen(*args, **kwargs)
+        captured.append(proc)
+        real_communicate = proc.communicate
+        interrupted = {"done": False}
+
+        def fake_communicate(*cargs, **ckwargs):
+            if not interrupted["done"]:
+                interrupted["done"] = True
+                deadline = time.monotonic() + 5.0
+                while not pid_file.exists() and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                assert pid_file.exists(), "child script did not write pid file in time"
+                raise KeyboardInterrupt
+            return real_communicate(*cargs, **ckwargs)
+
+        proc.communicate = fake_communicate  # type: ignore[method-assign]
+        return proc
+
+    monkeypatch.setattr(fs_behave.subprocess, "Popen", interrupting_popen)
+    with pytest.raises(KeyboardInterrupt):
+        fs_behave._start([sys.executable, "-c", script], tmp_path, os.environ.copy(), timeout=30)
+
+    parent_pid, child_pid = json.loads(pid_file.read_text(encoding="utf-8"))
+    assert _wait_pid_dead(child_pid), f"background child {child_pid} survived KeyboardInterrupt"
+    assert _wait_pid_dead(parent_pid), f"parent {parent_pid} survived KeyboardInterrupt"
+    assert captured and captured[0].poll() is not None
+
+
+def test_start_returns_none_and_kills_process_group_on_timeout(tmp_path):
+    pid_file = tmp_path / "bg.pid"
+    script = (
+        "import pathlib, subprocess, sys, time; "
+        "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], "
+        "stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); "
+        f"pathlib.Path({str(pid_file)!r}).write_text(str(p.pid), encoding='utf-8'); "
+        "time.sleep(60)"
+    )
+    result = fs_behave._start([sys.executable, "-c", script], tmp_path, os.environ.copy(), timeout=1)
+    assert result is None
+    if pid_file.exists():
+        bg_pid = int(pid_file.read_text(encoding="utf-8"))
+        assert _wait_pid_dead(bg_pid), f"background child {bg_pid} survived timeout"

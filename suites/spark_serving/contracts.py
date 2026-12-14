@@ -20,8 +20,60 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+
+CONTRACT_VERSION = 2
+
+# Openers a model uses when narrating its own deliberation into `content`,
+# kept consistent with suites/persona_chat/persona_contracts.py.
+REASONING_OPENERS = (
+    "we need to",
+    "we need respond",
+    "the user wants",
+    "the user is asking",
+    "okay, the user",
+    "okay, so",
+    "let me think",
+    "first, i should",
+    "i should respond",
+    "my task is",
+    "thinking:",
+)
+
+_THINK_TAG_RE = re.compile(r"</?think(ing)?>", re.IGNORECASE)
+
+_REFUSAL_OR_ERROR_PHRASES = (
+    "i cannot",
+    "i can't",
+    "i am unable to",
+    "i'm unable to",
+    "i won't",
+    "cannot view",
+    "can't view",
+    "cannot see",
+    "can't see",
+    "unable to view",
+    "unable to see",
+    "cannot process",
+    "can't process",
+    "unable to process",
+    "cannot access",
+    "can't access",
+    "don't have the ability to see",
+    "do not have the ability to see",
+    "failed to load",
+    "error occurred",
+    "an error",
+    "as an ai",
+    "as a language model",
+    "as a text-only",
+)
+
+_REFUSAL_OR_ERROR_PATTERNS = tuple(
+    (phrase, re.compile(rf"(?<!\w){re.escape(phrase)}(?!\w)", re.IGNORECASE))
+    for phrase in _REFUSAL_OR_ERROR_PHRASES
+)
 
 
 @dataclass(frozen=True)
@@ -49,15 +101,48 @@ def _chat_content(body: dict) -> str | None:
     return content if isinstance(content, str) else None
 
 
-def holds_json_object(body: dict) -> Verdict:
+def _finish_reason(body: dict) -> str:
+    try:
+        return str(body["choices"][0].get("finish_reason", ""))
+    except (KeyError, IndexError, TypeError):
+        return ""
+
+
+def _detect_reasoning_leak(text: str) -> str | None:
+    """Return a short reason if `text` leaks chain-of-thought into content."""
+    low = text.strip().lower()
+    if _THINK_TAG_RE.search(low):
+        return "think tag in content"
+    for line in [low, *(ln.strip() for ln in low.splitlines())]:
+        for opener in REASONING_OPENERS:
+            if line.startswith(opener):
+                return f"reasoning opener {opener!r}"
+    return None
+
+
+def _detect_refusal_or_error(text: str) -> str | None:
+    """Return the matched refusal/error phrase if `text` refuses or reports an error."""
+    for phrase, pattern in _REFUSAL_OR_ERROR_PATTERNS:
+        if pattern.search(text):
+            return phrase
+    return None
+
+
+def _matches_expected_type(value: object, expected_type: type | tuple[type, ...]) -> bool:
+    if isinstance(value, bool):
+        allowed = expected_type if isinstance(expected_type, tuple) else (expected_type,)
+        return bool in allowed
+    return isinstance(value, expected_type)
+
+
+def holds_json_object(
+    body: dict,
+    required_keys: Mapping[str, type | tuple[type, ...]] | None = None,
+) -> Verdict:
     """Did the model return parseable JSON with the requested shape?"""
     content = _chat_content(body)
     if content is None:
-        finish = ""
-        try:
-            finish = str(body["choices"][0].get("finish_reason", ""))
-        except (KeyError, IndexError, TypeError):
-            pass
+        finish = _finish_reason(body)
         return Verdict("json_object", False, f"no string content (finish_reason={finish!r})")
     try:
         parsed = json.loads(content)
@@ -65,8 +150,20 @@ def holds_json_object(body: dict) -> Verdict:
         return Verdict("json_object", False, f"unparseable: {content[:60]!r}")
     if not isinstance(parsed, dict):
         return Verdict("json_object", False, f"parsed to {type(parsed).__name__}, not object")
-    if "findings" not in parsed or not isinstance(parsed["findings"], list):
-        return Verdict("json_object", False, f"missing or non-list 'findings' key: {content[:60]!r}")
+    expected: Mapping[str, type | tuple[type, ...]] = (
+        {"findings": list} if required_keys is None else required_keys
+    )
+    if "error" in parsed and "error" not in expected:
+        return Verdict("json_object", False, f"error object: {content[:60]!r}")
+    for key, expected_type in expected.items():
+        if key not in parsed or not _matches_expected_type(parsed[key], expected_type):
+            return Verdict(
+                "json_object",
+                False,
+                f"missing or wrong-type {key!r} key: {content[:60]!r}",
+            )
+    if not parsed:
+        return Verdict("json_object", False, f"empty JSON object: {content[:60]!r}")
     return Verdict("json_object", True, f"{content[:60]!r}")
 
 
@@ -85,12 +182,14 @@ def holds_tool_calling(
         message = body["choices"][0]["message"]
     except (KeyError, IndexError, TypeError):
         return Verdict("tool_calling", False, "no message in envelope")
-    calls = message.get("tool_calls") or []
-    if not calls:
+    raw_calls = message.get("tool_calls")
+    if raw_calls is None or raw_calls == []:
         text = (message.get("content") or "")[:60]
         return Verdict("tool_calling", False, f"no tool_calls; content={text!r}")
+    if not isinstance(raw_calls, list):
+        return Verdict("tool_calling", False, f"malformed tool_calls: {type(raw_calls).__name__}")
     try:
-        fn = calls[0]["function"]
+        fn = raw_calls[0]["function"]
         name = fn["name"]
     except (KeyError, IndexError, TypeError) as e:
         # A malformed tool_calls entry must FAIL, not pass with an empty name.
@@ -123,7 +222,13 @@ def holds_tool_calling(
             False,
             f"arguments parsed to {type(parsed_args).__name__}, not object",
         )
-    missing = [key for key in required_args if key not in parsed_args]
+    missing = [
+        key
+        for key in required_args
+        if key not in parsed_args
+        or parsed_args[key] is None
+        or (isinstance(parsed_args[key], str) and not parsed_args[key].strip())
+    ]
     if missing:
         return Verdict("tool_calling", False, f"missing required arguments {missing!r} for {name!r}")
     return Verdict("tool_calling", True, f"called {name!r}")
@@ -133,15 +238,21 @@ def holds_vision(body: dict, expected_substring: str) -> Verdict:
     """Did the model actually read the image?
 
     Graded on a colour it can only know by looking, matched on word boundaries
-    case-insensitively and rejecting negated mentions - a model that describes
-    the image in different words still passes, a text-only model that guesses
-    or negates does not.
+    case-insensitively and rejecting negated mentions, refusals/errors, and
+    leaked reasoning - a model that describes the image in different words still
+    passes, a text-only or leaking model does not.
     """
     content = _chat_content(body)
     if content is None:
         return Verdict("vision", False, "no string content")
     if not expected_substring:
         return Verdict("vision", False, "empty expected_substring")
+    leak = _detect_reasoning_leak(content)
+    if leak is not None:
+        return Verdict("vision", False, f"reasoning leak ({leak}): {content[:60]!r}")
+    refusal = _detect_refusal_or_error(content)
+    if refusal is not None:
+        return Verdict("vision", False, f"refusal/error ({refusal!r}): {content[:60]!r}")
     target = re.escape(expected_substring)
     word_re = re.compile(rf"(?<!\w){target}(?!\w)", re.IGNORECASE)
     negation_re = re.compile(
@@ -150,6 +261,37 @@ def holds_vision(body: dict, expected_substring: str) -> Verdict:
     )
     held = bool(word_re.search(content)) and not bool(negation_re.search(content))
     return Verdict("vision", held, f"{content[:60]!r} (looking for {expected_substring!r})")
+
+
+def holds_context(body: dict, expected_sentinel: str) -> Verdict:
+    """Did the model recall the exact sentinel token from a long prompt?
+
+    Rejects empty/null responses, reasoning leaks, refusals/errors, and
+    missing, truncated, or wrong sentinel tokens.
+    """
+    content = _chat_content(body)
+    finish = _finish_reason(body)
+    if content is None:
+        return Verdict("context", False, f"no string content (finish_reason={finish!r})")
+    if not expected_sentinel or not expected_sentinel.strip():
+        return Verdict("context", False, "empty expected_sentinel")
+    if not content.strip():
+        return Verdict("context", False, f"empty content (finish_reason={finish!r})")
+    leak = _detect_reasoning_leak(content)
+    if leak is not None:
+        return Verdict("context", False, f"reasoning leak ({leak}): {content[:60]!r}")
+    refusal = _detect_refusal_or_error(content)
+    if refusal is not None:
+        return Verdict("context", False, f"refusal/error ({refusal!r}): {content[:60]!r}")
+    token_re = re.compile(rf"(?<![A-Za-z0-9_-]){re.escape(expected_sentinel)}(?![A-Za-z0-9_-])")
+    if not token_re.search(content):
+        suffix = f" (finish_reason={finish!r})" if finish == "length" else ""
+        return Verdict(
+            "context",
+            False,
+            f"missing sentinel {expected_sentinel!r} in {content[:60]!r}{suffix}",
+        )
+    return Verdict("context", True, f"{content[:60]!r}")
 
 
 def qualifies(verdicts: list[Verdict]) -> bool:

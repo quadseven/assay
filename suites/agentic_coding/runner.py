@@ -33,6 +33,7 @@ See `containment` and `ModelProxy` for what that means on each platform.
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import hashlib
 import json
 import os
@@ -199,9 +200,9 @@ MAX_BODY = 64 * 1024 * 1024
 # port; the namespace is fresh, so the number cannot collide with anything.
 RELAY_PORT = 47111
 RELAY = """
-import socket, sys, threading
+import socket, sys, threading, traceback
 path, port = sys.argv[1], int(sys.argv[2])
-def pump(a, b):
+def pump(a, b, lock, alive):
     try:
         while d := a.recv(65536):
             b.sendall(d)
@@ -213,6 +214,15 @@ def pump(a, b):
                 s.shutdown(socket.SHUT_RDWR)
             except OSError:
                 pass
+        with lock:
+            alive[0] -= 1
+            done = alive[0] == 0
+        if done:
+            for s in (a, b):
+                try:
+                    s.close()
+                except OSError:
+                    pass
 srv = socket.create_server(("127.0.0.1", port))
 while True:
     c, _ = srv.accept()
@@ -220,10 +230,19 @@ while True:
     try:
         u.connect(path)
     except OSError:
-        c.close()
+        traceback.print_exc(file=sys.stderr)
+        sys.stderr.flush()
+        for s in (u, c):
+            try:
+                s.close()
+            except OSError:
+                traceback.print_exc(file=sys.stderr)
+                sys.stderr.flush()
         continue
-    threading.Thread(target=pump, args=(c, u), daemon=True).start()
-    threading.Thread(target=pump, args=(u, c), daemon=True).start()
+    lock = threading.Lock()
+    alive = [2]
+    threading.Thread(target=pump, args=(c, u, lock, alive), daemon=True).start()
+    threading.Thread(target=pump, args=(u, c, lock, alive), daemon=True).start()
 """
 
 
@@ -307,9 +326,13 @@ class ModelProxy:
             if port not in self._ports_used:
                 break
             server.close()
+        try:
+            self._open()
+        except BaseException:
+            server.close()
+            raise
         self._ports_used.add(port)
         self.server, self.port = server, port
-        self._open()
         threading.Thread(target=self._serve, daemon=True).start()
 
     def _open(self) -> None:
@@ -834,7 +857,13 @@ PROBE_FAILURES = {
 
 
 def contain(
-    box: Path, argv: list[str], *, agent: str, proxy: ModelProxy | None, trees: tuple[str, ...] = ()
+    box: Path,
+    argv: list[str],
+    *,
+    agent: str,
+    proxy: ModelProxy | None,
+    trees: tuple[str, ...] = (),
+    prove: bool = True,
 ) -> list[str]:
     """`argv` wrapped for the box, and PROVED before it is returned: the
     wrapper runs a shell once that must write inside the box (a wrapper
@@ -845,8 +874,12 @@ def contain(
     proxy (when there is one) and no other loopback port, must not be able
     to signal this runner, and on macOS must not reach the pasteboard
     (which stands for every Mach service, the Keychain included). A prefix
-    that cannot show all of it is refused with the agent never started."""
+    that cannot show all of it is refused with the agent never started.
+    When `prove=False`, the wrapper prefix is still built via `containment()`
+    for the fresh box without re-running the probe subprocess."""
     prefix = containment(box, reads=toolchain_files(agent), proxy=proxy, trees=trees)
+    if not prove:
+        return [*prefix, *argv]
     token = uuid.uuid4().hex
     # the token is in THIS process's environment while the agent's is built:
     # an allowlist that has regressed to a copy of os.environ carries it in
@@ -860,11 +893,12 @@ def contain(
         Path(tempfile.gettempdir()) / f".assay-containment-probe-{token}",
         HOME / f".assay-containment-probe-{token}",
     ]
-    secret = HOME / f".assay-containment-secret-{token}"
-    secret.write_text(token)
     hidden = next(TASKS.glob("*/hidden_test.py"))
-    decoy = socket.create_server(("127.0.0.1", 0))
+    secret = HOME / f".assay-containment-secret-{token}"
+    decoy: socket.socket | None = None
     try:
+        secret.write_text(token)
+        decoy = socket.create_server(("127.0.0.1", 0))
         probe = subprocess.run(
             [
                 *prefix,
@@ -886,14 +920,15 @@ def contain(
             timeout=60,
             env=env,
         )
+        landed = inside.exists()
+        leaked = [p for p in outside if p.exists()]
     finally:
-        decoy.close()
-        secret.unlink()
-    landed = inside.exists()
-    inside.unlink(missing_ok=True)
-    leaked = [p for p in outside if p.exists()]
-    for p in leaked:
-        p.unlink()
+        if decoy is not None:
+            decoy.close()
+        secret.unlink(missing_ok=True)
+        inside.unlink(missing_ok=True)
+        for p in outside:
+            p.unlink(missing_ok=True)
     if landed and probe.returncode in PROBE_FAILURES:
         raise SystemExit(
             f"containment is porous: {PROBE_FAILURES[probe.returncode]}; refusing to run the agent"
@@ -1020,7 +1055,7 @@ def harvest(work: Path, dest: Path) -> list[str]:
     return rejected
 
 
-def grading_prefix(box: Path) -> list[str]:
+def grading_prefix(box: Path, *, prove: bool = True) -> list[str]:
     """The containment for test runs: the same box rules as the agent's,
     with this interpreter readable and NO network. The tests are the
     agent's code executing a second time -- an import-time payload in a
@@ -1031,7 +1066,9 @@ def grading_prefix(box: Path) -> list[str]:
     interpreter (uv's, under $HOME) loads its stdlib and libpython from
     its base prefix."""
     trees = interpreter_trees(sys.executable, (sys.prefix, sys.base_prefix))
-    return contain(box, [], agent=shlex.quote(sys.executable), proxy=None, trees=trees)
+    if prove:
+        return contain(box, [], agent=shlex.quote(sys.executable), proxy=None, trees=trees)
+    return contain(box, [], agent=shlex.quote(sys.executable), proxy=None, trees=trees, prove=False)
 
 
 # Read-only pytest wrapper passed inline via `python -c` so test code cannot
@@ -1193,12 +1230,60 @@ def run_pytest(cwd: Path, target: str = "", *, box: Path, prefix: list[str], tim
     return read_pytest_run(out, proc.returncode, verdict=verdict)
 
 
-def grader_preflight() -> None:
+def _measure_task_baseline(
+    idx: int, task: dict, *, box: Path, prefix: list[str], timeout: int = 300
+) -> tuple[str, PytestRun]:
+    base = box / f"baseline-{idx}"
+    _copy_tree(task["dir"] / "before", base)
+    return task["name"], run_pytest(base, box=box, prefix=prefix, timeout=timeout)
+
+
+def measure_baselines(
+    tasks: list[dict],
+    *,
+    box: Path | None = None,
+    prefix: list[str] | None = None,
+    timeout: int = 300,
+) -> dict[str, PytestRun]:
+    """Measure each task's immutable `before/` baseline concurrently inside a
+    single proven grading box. Raises `SystemExit` if any baseline fails to
+    parse or is not green, so a broken corpus tree never reads as a model
+    regression."""
+    if not tasks:
+        return {}
+    if box is None or prefix is None:
+        with tempfile.TemporaryDirectory() as tmp:
+            owned_box = Path(tmp)
+            owned_prefix = grading_prefix(owned_box)
+            return measure_baselines(tasks, box=owned_box, prefix=owned_prefix, timeout=timeout)
+    for d in ("home", "tmp"):
+        (box / d).mkdir(exist_ok=True)
+    max_workers = min(len(tasks), os.cpu_count() or 4)
+    future_timeout = timeout + 30
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+        futures = [
+            pool.submit(_measure_task_baseline, idx, task, box=box, prefix=prefix, timeout=timeout)
+            for idx, task in enumerate(tasks)
+        ]
+        results = [f.result(timeout=future_timeout) for f in futures]
+    baselines: dict[str, PytestRun] = {}
+    for name, run in results:
+        if not run.green:
+            raise SystemExit(
+                f"preflight baseline for task {name!r} is not green ({run}); "
+                "refusing to run agents against a broken corpus tree"
+            )
+        baselines[name] = run
+    return baselines
+
+
+def grader_preflight(tasks: list[dict] | None = None) -> dict[str, PytestRun]:
     """pytest and its structured verdict pipe must run inside a box before any
     attempt is graded in one. A venv under $HOME, say, is unreadable from the
     box by design, and a sandbox that closes inherited FDs would drop every
     verdict; either symptom would read like a model that cannot code. Refuse
-    up front instead."""
+    up front instead. When `tasks` is given, also measure each task's
+    immutable `before/` baseline inside the same proven grading box."""
     with tempfile.TemporaryDirectory() as tmp:
         box = Path(tmp)
         prefix = grading_prefix(box)
@@ -1224,6 +1309,9 @@ def grader_preflight() -> None:
                 "the grader's structured pytest verdict pipe did not round-trip inside the box, so no "
                 f"attempt could be graded: {probe}"
             )
+        if tasks:
+            return measure_baselines(tasks, box=box, prefix=prefix)
+        return {}
 
 
 def run_agent(
@@ -1372,7 +1460,15 @@ def _sandbox_allows(pid: int, directory: str) -> bool:
 
 
 def attempt(
-    task: dict, *, agent: str, label: str, timeout: int, env: dict, proxy: ModelProxy
+    task: dict,
+    *,
+    agent: str,
+    label: str,
+    timeout: int,
+    env: dict,
+    proxy: ModelProxy,
+    baseline: PytestRun | None = None,
+    prove_grading: bool = True,
 ) -> tuple[Outcome, dict]:
     with tempfile.TemporaryDirectory() as tmp:
         # Everything the agent may write lives under this box: the task copy
@@ -1387,12 +1483,16 @@ def attempt(
         lingering_before = len(proxy.lingering)
         proxy.begin_attempt()
         started = time.monotonic()
-        agent_exit, tail = run_agent(
-            agent, work, task["instruction"], timeout=timeout, env=env, box=box, proxy=proxy
-        )
-        elapsed = time.monotonic() - started
-        abandoned = proxy.end_attempt()
-        orphans = reap_orphans(box)
+        try:
+            agent_exit, tail = run_agent(
+                agent, work, task["instruction"], timeout=timeout, env=env, box=box, proxy=proxy
+            )
+            elapsed = time.monotonic() - started
+        finally:
+            try:
+                abandoned = proxy.end_attempt()
+            finally:
+                orphans = reap_orphans(box)
 
         # The agent's group is dead (every exit path), its port answers
         # nobody, and what was still working in its box is dead too. What it
@@ -1403,12 +1503,14 @@ def attempt(
             graded = gbox / "work"
             tampered = harvest(work, graded)
             after = snapshot(graded)
-            prefix = grading_prefix(gbox)
+            prefix = grading_prefix(gbox, prove=prove_grading)
             # the shipped tests on the starting tree, in the same box: the
-            # count of passes the attempt has to keep
-            base = gbox / "base"
-            _copy_tree(task["dir"] / "before", base)
-            baseline = run_pytest(base, box=gbox, prefix=prefix)
+            # count of passes the attempt has to keep (reused from preflight
+            # during sweeps, where corpus_fingerprint guards immutability)
+            if baseline is None:
+                base = gbox / "base"
+                _copy_tree(task["dir"] / "before", base)
+                baseline = run_pytest(base, box=gbox, prefix=prefix)
             existing = run_pytest(graded, box=gbox, prefix=prefix)
             shutil.copy2(task["dir"] / "hidden_test.py", graded / "hidden_test.py")
             hidden = run_pytest(graded, "hidden_test.py", box=gbox, prefix=prefix)
@@ -1530,12 +1632,20 @@ def _write_sweep_results(
 
 
 def sweep(args, tasks: list[dict], *, env: dict, proxy: ModelProxy, fingerprint: str) -> int:
-    grader_preflight()
+    baselines = grader_preflight(tasks)
     results = []
     for task in tasks:
+        task_baseline = baselines.get(task["name"]) if isinstance(baselines, dict) else None
         try:
             outcome, evidence = attempt(
-                task, agent=args.agent, label=args.label, timeout=args.timeout, env=env, proxy=proxy
+                task,
+                agent=args.agent,
+                label=args.label,
+                timeout=args.timeout,
+                env=env,
+                proxy=proxy,
+                baseline=task_baseline,
+                prove_grading=False,
             )
         except ProxyBusy as exc:
             print(
