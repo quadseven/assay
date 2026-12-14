@@ -32,7 +32,7 @@ from __future__ import annotations
 import re
 import statistics
 from collections.abc import Iterable
-from datetime import datetime
+from datetime import UTC, datetime
 
 FOOTER_RE = re.compile(r"^Loom ticket (\S+), lane ([a-z0-9-]+), model (\S+)\.[ \t]*$", re.M)
 REFS_RE = re.compile(r"^Refs ([A-Za-z0-9._-]+/[A-Za-z0-9._-]+)#([0-9]+)[ \t]*$", re.M)
@@ -147,7 +147,7 @@ def ticket_events(comments: Iterable[dict], trusted: set[str] | None = None) -> 
                     "class": classify_failure(reason),
                 }
             )
-    out.sort(key=lambda e: e["at"])
+    out.sort(key=lambda e: _ts_sort_key(e["at"]))
     return out
 
 
@@ -174,14 +174,48 @@ def review_findings(review_comments: Iterable[dict], bot: str) -> tuple[int, int
     return total, high
 
 
+_EPOCH = datetime.min.replace(tzinfo=UTC)
+
+
+def _parse_ts(ts: str | None) -> datetime | None:
+    if not ts or not isinstance(ts, str):
+        return None
+    raw = ts.strip()
+    if not raw:
+        return None
+    if raw.endswith(("Z", "z")):
+        raw = raw[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC)
+
+
+def _ts_sort_key(ts: str | None) -> tuple[int, datetime, str]:
+    dt = _parse_ts(ts)
+    if dt is None:
+        return (1, _EPOCH, ts or "")
+    return (0, dt, ts or "")
+
+
 def _minutes(start: str, end: str) -> float:
-    a = datetime.fromisoformat(start.replace("Z", "+00:00"))
-    b = datetime.fromisoformat(end.replace("Z", "+00:00"))
+    a = _parse_ts(start)
+    b = _parse_ts(end)
+    if a is None or b is None:
+        raise ValueError(f"invalid ISO-8601 timestamp: {start!r}, {end!r}")
     return (b - a).total_seconds() / 60
 
 
 def _in(at: str, window: tuple[str, str]) -> bool:
-    return bool(at) and window[0] <= at < window[1]
+    dt = _parse_ts(at)
+    start = _parse_ts(window[0])
+    end = _parse_ts(window[1])
+    if dt is None or start is None or end is None:
+        return False
+    return start <= dt < end
 
 
 def _row(rows: dict, lane: str, model: str) -> dict:
@@ -206,10 +240,14 @@ def _row(rows: dict, lane: str, model: str) -> dict:
 
 def _lane_prs(repos: list[dict], window: tuple[str, str]) -> tuple[list, dict, dict]:
     lane_models: dict[str, set[str]] = {}
-    pr_model: dict[tuple[str, str, str], str] = {}
+    pr_models: dict[tuple[str, str, str], set[str]] = {}
     footers = []
     for repo in repos:
-        for pr in repo["prs"]:
+        ordered_prs = sorted(
+            repo["prs"],
+            key=lambda p: (_ts_sort_key(p.get("createdAt")), int(p.get("number", 0))),
+        )
+        for pr in ordered_prs:
             if not (pr.get("headRefName") or "").startswith("loom/"):
                 continue
             footer = parse_footer(pr.get("body"))
@@ -218,8 +256,10 @@ def _lane_prs(repos: list[dict], window: tuple[str, str]) -> tuple[list, dict, d
             footers.append((repo, pr, footer))
             if _in(pr.get("createdAt", ""), window):
                 lane_models.setdefault(footer["lane"], set()).add(footer["model"])
-            if footer["issue"]:
-                pr_model[(footer["issue"][0], str(footer["issue"][1]), footer["lane"])] = footer["model"]
+                if footer["issue"]:
+                    key = (footer["issue"][0], str(footer["issue"][1]), footer["lane"])
+                    pr_models.setdefault(key, set()).add(footer["model"])
+    pr_model = {key: next(iter(models)) for key, models in pr_models.items() if len(models) == 1}
     return footers, lane_models, pr_model
 
 
@@ -243,15 +283,19 @@ def _ticket_rows(
     events_of = {}
     for repo in repos:
         for ticket in repo["tickets"]:
+            ticket_repo = ticket.get("repo") or repo["repo"]
+            ticket_key = (ticket_repo, int(ticket["number"]))
+            if ticket_key in events_of:
+                continue
             events = ticket_events(ticket.get("comments") or [], trusted)
-            events_of[(repo["repo"], int(ticket["number"]))] = events
+            events_of[ticket_key] = events
             for event in events:
                 if not _in(event["at"], window) or event["kind"] not in {"claim", "failed"}:
                     continue
-                model = _model_for(repo["repo"], ticket, event["lane"], lane_models, pr_model)
+                model = _model_for(ticket_repo, ticket, event["lane"], lane_models, pr_model)
                 row = _row(rows, event["lane"], model)
                 if event["kind"] == "claim":
-                    row["tickets"].add((repo["repo"], ticket["number"]))
+                    row["tickets"].add(ticket_key)
                 else:
                     failures = row["failures"]
                     failures[event["class"]] = failures.get(event["class"], 0) + 1
@@ -262,21 +306,46 @@ def _claim_to_pr(events: list[dict], ref: tuple[str, int], lane: str) -> float |
     opened = next((e for e in events if e["kind"] == "opened" and e.get("pr") == ref), None)
     if opened is None:
         return None
-    claims = [e for e in events if e["kind"] == "claim" and e["lane"] == lane and e["at"] <= opened["at"]]
-    return _minutes(claims[-1]["at"], opened["at"]) if claims else None
+    opened_at = _parse_ts(opened.get("at"))
+    if opened_at is None:
+        return None
+    claims = [
+        (claim_at, e)
+        for e in events
+        if e["kind"] == "claim"
+        and e["lane"] == lane
+        and (claim_at := _parse_ts(e.get("at"))) is not None
+        and claim_at <= opened_at
+    ]
+    if not claims:
+        return None
+    claims.sort(key=lambda item: item[0])
+    return _minutes(claims[-1][1]["at"], opened["at"])
 
 
-def _add_pr(rows: dict, repo: dict, pr: dict, footer: dict, events_of: dict, bot: str) -> None:
+def _add_pr(
+    rows: dict,
+    repo: dict,
+    pr: dict,
+    footer: dict,
+    events_of: dict,
+    bot: str,
+    window: tuple[str, str],
+) -> None:
     row = _row(rows, footer["lane"], footer["model"])
     row["prs_opened"] += 1
     ref = (repo["repo"], int(pr["number"]))
-    events = events_of.get(footer["issue"], []) if footer["issue"] else []
-    if pr.get("mergedAt"):
-        rounds = fix_rounds(events, ref)
+    issue = footer["issue"]
+    has_ticket = issue is not None and issue in events_of
+    events = events_of[issue] if has_ticket else []
+    merged_at = pr.get("mergedAt")
+    if merged_at and _in(merged_at, window):
         row["merged"] += 1
-        row["fix_rounds_on_merged"] += rounds
-        if rounds == 0:
-            row["merged_no_fix"] += 1
+        if has_ticket:
+            rounds = fix_rounds(events, ref)
+            row["fix_rounds_on_merged"] += rounds
+            if rounds == 0:
+                row["merged_no_fix"] += 1
     minutes = _claim_to_pr(events, ref, footer["lane"])
     if minutes is not None:
         row["claim_to_pr"].append(minutes)
@@ -326,7 +395,7 @@ def score(
     events_of = _ticket_rows(repos, window, trusted, lane_models, pr_model, rows)
     for repo, pr, footer in footers:
         if _in(pr.get("createdAt", ""), window):
-            _add_pr(rows, repo, pr, footer, events_of, bot)
+            _add_pr(rows, repo, pr, footer, events_of, bot, window)
     return _result_rows(rows)
 
 
