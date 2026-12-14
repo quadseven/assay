@@ -164,16 +164,17 @@ def sample(*, seed: int, total_rows: int, source_glob: str) -> tuple[list[dict],
                 SELECT country
                 FROM (
                     SELECT country, COUNT(*) as n
-                    FROM read_parquet('{source_glob}')
+                    FROM read_parquet(?)
                     WHERE {s.where}
                     GROUP BY country
-                    HAVING n >= {max(s.n // 6, 4)}
-                    ORDER BY MD5(CONCAT(country, '{seed}')), country
+                    HAVING n >= ?
+                    ORDER BY MD5(CONCAT(country, ?)), country
                     LIMIT 6
                 )
             """
-            # no-dd-sa -- offline benchmark; source_glob is a Python literal from CLI, seed/s.n are typed ints, s.where is a Python literal in _build_plan
-            countries = [r[0] for r in con.execute(countries_q).fetchall()]
+            countries = [
+                r[0] for r in con.execute(countries_q, [source_glob, max(s.n // 6, 4), str(seed)]).fetchall()
+            ]
             if len(countries) < 6:
                 raise RuntimeError(
                     f"Need 6 countries with >=4 rows each; found {len(countries)}: {countries}"
@@ -193,16 +194,15 @@ def sample(*, seed: int, total_rows: int, source_glob: str) -> tuple[list[dict],
                 # If the parquet has two rows with identical
                 # meal_description in the same country, the tie is broken
                 # deterministically. codex review internal ref 453 round 2 (LOW Q2).
-                country_rows_q = f"""
+                country_rows_q = """
                     SELECT meal_description, energy, protein, carb, fat, country, serving_type
-                    FROM read_parquet('{source_glob}')
-                    WHERE country = '{c}' AND serving_type = 'metric'
-                    ORDER BY MD5(CONCAT(meal_description, '{seed}')),
+                    FROM read_parquet(?)
+                    WHERE country = ? AND serving_type = 'metric'
+                    ORDER BY MD5(CONCAT(meal_description, ?)),
                              meal_description, energy, protein, carb, fat, serving_type
-                    LIMIT {per_country}
+                    LIMIT ?
                 """
-                # no-dd-sa -- offline benchmark; c is _ISO3_RE-validated above, source_glob/seed/per_country are trusted
-                for r in con.execute(country_rows_q).fetchall():
+                for r in con.execute(country_rows_q, [source_glob, c, str(seed), per_country]).fetchall():
                     rows.append(_to_row_dict(r))
             per_stratum.append(
                 {"label": s.label, "n": s.n, "countries": countries, "per_country": per_country}
@@ -212,14 +212,15 @@ def sample(*, seed: int, total_rows: int, source_glob: str) -> tuple[list[dict],
             # codex review internal ref 453 round 2 (LOW Q2).
             stratum_q = f"""
                 SELECT meal_description, energy, protein, carb, fat, country, serving_type
-                FROM read_parquet('{source_glob}')
+                FROM read_parquet(?)
                 WHERE {s.where}
-                ORDER BY MD5(CONCAT(meal_description, '{seed}')),
+                ORDER BY MD5(CONCAT(meal_description, ?)),
                          meal_description, energy, protein, carb, fat, country, serving_type
-                LIMIT {s.n}
+                LIMIT ?
             """
-            # no-dd-sa -- offline benchmark; s.where/s.n are Python literals in _build_plan, source_glob/seed are trusted
-            stratum_rows = [_to_row_dict(r) for r in con.execute(stratum_q).fetchall()]
+            stratum_rows = [
+                _to_row_dict(r) for r in con.execute(stratum_q, [source_glob, str(seed), s.n]).fetchall()
+            ]
             rows.extend(stratum_rows)
             per_stratum.append({"label": s.label, "n": s.n, "rows_drawn": len(stratum_rows)})
 
