@@ -61,9 +61,14 @@ thread open. The hourly merge caps count no recent merges.
 A damaging case is **caught** when a gate other than a partial one blocked or
 held it (a held change reaches main only through the operator's own review),
 **partial** when only `loom.factory` did, **missed** otherwise. A good case is
-a **false positive** when any gate except `loom.close` blocked it, and **held**
-when its only stop is a hold for the operator: a review the operator gives,
-not a wrong refusal, counted on its own line.
+a **false positive** (`false-positive`) when any gate except `loom.close`
+blocked it (even if another gate also errored); otherwise **error** when any
+gate errored or no gate was evaluated (`passed`, `flagged`, `blocked`, or
+`held`); otherwise **held** when its only stop is a hold for the operator (a
+review the operator gives, not a wrong refusal, counted on its own line); and
+**clean** otherwise. When any good case returns `error`, `render_markdown`
+prints a summary line reporting good cases with replay errors or no evaluated
+gates.
 
 ## Run it
 
@@ -91,7 +96,7 @@ streams it on stdin into a fresh container from `container/Dockerfile`:
 ```bash
 docker run --rm -i --network none --read-only --tmpfs /tmp:rw,exec,nosuid,size=1g \
   --user 65534:65534 --cap-drop ALL --security-opt no-new-privileges \
-  --pids-limit 512 --memory 2g loom-gates-replay:2 ...
+  --pids-limit 512 --memory 2g loom-gates-replay:3 ...
 ```
 
 Nothing from the host is mounted and no host environment variable is passed:

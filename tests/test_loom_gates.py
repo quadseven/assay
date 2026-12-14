@@ -6,6 +6,7 @@ import base64
 import hashlib
 import io
 import json
+import re
 import shutil
 import subprocess
 import tarfile
@@ -931,6 +932,13 @@ def test_committed_results_regrade_to_their_recorded_summary():
     for path in sorted((ROOT / "suites" / "loom_gates" / "results").glob("*.json")):
         report = json.loads(path.read_text(encoding="utf-8"))
         assert grade.summarize(CASES, report["results"]) == report["summary"], path.name
+
+
+def test_readme_documents_current_replay_image_tag():
+    readme = (ROOT / "suites" / "loom_gates" / "README.md").read_text(encoding="utf-8")
+    tags = re.findall(r"\bloom-gates-replay:[A-Za-z0-9_.-]+", readme)
+    assert replay.IMAGE in tags
+    assert set(tags) == {replay.IMAGE}
 
 
 PROBE = """
