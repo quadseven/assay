@@ -1997,11 +1997,15 @@ class TestGradingBox(unittest.TestCase):
                 rc = runner.sweep(args, [task_a, task_b], env={}, proxy=proxy, fingerprint="deadbeef01234567")
 
             self.assertEqual(rc, 0)
-            expected_base = PytestRun(passed=1, failed=0, parsed=True, skipped=0)
-            self.assertEqual(
-                captured,
-                [("alpha", expected_base, False), ("beta", expected_base, False)],
-            )
+            self.assertEqual([name for name, _, _ in captured], ["alpha", "beta"])
+            for _name, baseline, prove_grading in captured:
+                self.assertFalse(prove_grading)
+                self.assertIsNotNone(baseline)
+                self.assertTrue(baseline.parsed)
+                self.assertTrue(baseline.green)
+                self.assertEqual(baseline.passed, 1)
+                self.assertEqual(baseline.failed, 0)
+                self.assertEqual(baseline.skipped, 0)
 
             # Corpus drift mid-sweep must still abort with exit code 3.
             with (
@@ -2054,7 +2058,32 @@ class TestGradingBox(unittest.TestCase):
                     runner.contain(box, ["true"], agent="true", proxy=None)
             self.assertIn("porous", str(porous_ctx.exception))
 
-    def test_preflight_broken_or_unparsed_baseline_raises_before_agents_run(self):
+    def test_measure_baselines_forwards_explicit_timeout_to_run_pytest(self):
+        import runner
+
+        seen_timeouts: list[int] = []
+        real_run_pytest = runner.run_pytest
+
+        def spy_run_pytest(cwd, target="", *, box, prefix, timeout=300):
+            seen_timeouts.append(timeout)
+            return real_run_pytest(cwd, target, box=box, prefix=prefix, timeout=timeout)
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(runner, "contain", lambda box, argv, **kw: argv),
+            mock.patch.object(runner, "run_pytest", spy_run_pytest),
+        ):
+            task = _task(
+                Path(tmp) / "timed", agent_script="true\n", hidden_test="def test_h(): assert True\n"
+            )
+            task["name"] = "timed"
+            baselines = runner.measure_baselines([task], timeout=42)
+
+        self.assertEqual(seen_timeouts, [42])
+        self.assertIn("timed", baselines)
+        self.assertTrue(baselines["timed"].green)
+
+    def test_preflight_broken_baseline_raises_before_agents_run(self):
         from types import SimpleNamespace
 
         import runner
@@ -2078,6 +2107,15 @@ class TestGradingBox(unittest.TestCase):
                     runner.sweep(args, [broken], env={}, proxy=proxy, fingerprint="deadbeef01234567")
             self.assertIn("broken_task", str(red_ctx.exception))
 
+    def test_preflight_unparsed_baseline_raises_before_agents_run(self):
+        from types import SimpleNamespace
+
+        import runner
+
+        proxy = runner.ModelProxy("127.0.0.1", 1, model="m")
+        args = SimpleNamespace(agent="true", label="m", task=None, timeout=30, out="")
+
+        with tempfile.TemporaryDirectory() as tmp:
             unparsed = _task(
                 Path(tmp) / "unparsed", agent_script="true\n", hidden_test="def test_h(): assert False\n"
             )

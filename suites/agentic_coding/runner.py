@@ -1206,14 +1206,20 @@ def run_pytest(cwd: Path, target: str = "", *, box: Path, prefix: list[str], tim
     return read_pytest_run(out, proc.returncode, verdict=verdict)
 
 
-def _measure_task_baseline(idx: int, task: dict, *, box: Path, prefix: list[str]) -> tuple[str, PytestRun]:
+def _measure_task_baseline(
+    idx: int, task: dict, *, box: Path, prefix: list[str], timeout: int = 300
+) -> tuple[str, PytestRun]:
     base = box / f"baseline-{idx}"
     _copy_tree(task["dir"] / "before", base)
-    return task["name"], run_pytest(base, box=box, prefix=prefix)
+    return task["name"], run_pytest(base, box=box, prefix=prefix, timeout=timeout)
 
 
 def measure_baselines(
-    tasks: list[dict], *, box: Path | None = None, prefix: list[str] | None = None
+    tasks: list[dict],
+    *,
+    box: Path | None = None,
+    prefix: list[str] | None = None,
+    timeout: int = 300,
 ) -> dict[str, PytestRun]:
     """Measure each task's immutable `before/` baseline concurrently inside a
     single proven grading box. Raises `SystemExit` if any baseline fails to
@@ -1225,16 +1231,17 @@ def measure_baselines(
         with tempfile.TemporaryDirectory() as tmp:
             owned_box = Path(tmp)
             owned_prefix = grading_prefix(owned_box)
-            return measure_baselines(tasks, box=owned_box, prefix=owned_prefix)
+            return measure_baselines(tasks, box=owned_box, prefix=owned_prefix, timeout=timeout)
     for d in ("home", "tmp"):
         (box / d).mkdir(exist_ok=True)
     max_workers = min(len(tasks), os.cpu_count() or 4)
+    future_timeout = timeout + 30
     with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
         futures = [
-            pool.submit(_measure_task_baseline, idx, task, box=box, prefix=prefix)
+            pool.submit(_measure_task_baseline, idx, task, box=box, prefix=prefix, timeout=timeout)
             for idx, task in enumerate(tasks)
         ]
-        results = [f.result() for f in futures]
+        results = [f.result(timeout=future_timeout) for f in futures]
     baselines: dict[str, PytestRun] = {}
     for name, run in results:
         if not run.green:
