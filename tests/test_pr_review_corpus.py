@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 import json
+import threading
+import time
 
+import gh_client
 import prr_corpus as corpus
+import prr_replay as replay
 import prr_runner as runner
 import prr_score as score
 import pytest
@@ -167,3 +171,449 @@ def test_build_case_computes_replay_digests_without_storing_raw_inputs(monkeypat
     private_case = corpus.build_case(seed, private=True)
     assert "replay_digests" not in private_case
     assert len(compare_calls) == 1
+
+
+# --- caching, concurrency and CLI -------------------------------------------
+
+
+_SAMPLE_HEAD_DIFF = (
+    "diff --git a/app.py b/app.py\n--- a/app.py\n+++ b/app.py\n@@ -1,2 +1,2 @@\n-old\n+buggy\n keep\n"
+)
+_SAMPLE_FIX_DIFF = (
+    "diff --git a/app.py b/app.py\n--- a/app.py\n+++ b/app.py\n@@ -1,2 +1,2 @@\n-buggy\n+fixed\n keep\n"
+)
+
+
+def _pr_payload(number: int, *, additions: int = 50, deletions: int = 10, files: int = 2) -> dict:
+    return {
+        "base": {"sha": f"{number:040x}"},
+        "head": {"sha": f"{number + 1000:040x}"},
+        "merged_at": "2026-09-01T00:00:00Z",
+        "merge_commit_sha": f"{number + 2000:040x}",
+        "title": f"PR {number}",
+        "body": f"Details for change {number}",
+        "additions": additions,
+        "deletions": deletions,
+        "changed_files": files,
+    }
+
+
+def _track_concurrency(state: dict, delay: float) -> None:
+    with state["lock"]:
+        state["in_flight"] += 1
+        state["max_in_flight"] = max(state["max_in_flight"], state["in_flight"])
+    try:
+        time.sleep(delay)
+    finally:
+        with state["lock"]:
+            state["in_flight"] -= 1
+
+
+def test_compare_diff_shares_disk_cache_key_with_prr_replay(tmp_path, monkeypatch):
+    cache = gh_client.DiskCache(tmp_path / "cache")
+    version = {"n": 0}
+    calls: list[tuple[str, ...]] = []
+
+    def fake_gh(*args, **_kw):
+        calls.append(args)
+        version["n"] += 1
+        return f"{_SAMPLE_HEAD_DIFF}# v{version['n']}\n"
+
+    monkeypatch.setattr(corpus, "gh", fake_gh)
+    base, head = "b" * 40, "h" * 40
+    first = corpus.compare_diff("quadseven/x", base, head, cache=cache)
+    second = replay.compare_diff("quadseven/x", base, head, cache=cache)
+    assert second == first
+    assert len(calls) == 1
+
+    refreshed = corpus.compare_diff("quadseven/x", base, head, cache=cache, no_cache=True)
+    assert refreshed != first
+    assert len(calls) == 2
+    assert replay.compare_diff("quadseven/x", base, head, cache=cache) == refreshed
+    assert len(calls) == 2
+
+
+def test_fetch_helpers_use_distinct_cache_keys_and_no_cache_refresh(tmp_path, monkeypatch):
+    cache = gh_client.DiskCache(tmp_path / "cache")
+    gh_calls: list[tuple[str, ...]] = []
+    json_calls: list[tuple[str, ...]] = []
+    merged_state = {"merged": False, "verdict": 0}
+
+    def fake_gh(*args, **_kw):
+        gh_calls.append(args)
+        return f"diff:{args[1]}:{len(gh_calls)}"
+
+    def fake_gh_json(*args, **_kw):
+        json_calls.append(args)
+        if "check-runs" in args[1]:
+            return {"total_count": merged_state["verdict"]}
+        payload = _pr_payload(7)
+        if not merged_state["merged"]:
+            payload["merged_at"] = None
+        return payload
+
+    monkeypatch.setattr(corpus, "gh", fake_gh)
+    monkeypatch.setattr(corpus, "gh_json", fake_gh_json)
+
+    assert corpus.pr_diff("quadseven/x", 7, cache=cache) == corpus.pr_diff("quadseven/x", 7, cache=cache)
+    assert corpus.commit_diff("quadseven/x", "a" * 40, cache=cache) == corpus.commit_diff(
+        "quadseven/x", "a" * 40, cache=cache
+    )
+    assert corpus.compare_diff("quadseven/x", "b" * 40, "h" * 40, cache=cache) == corpus.compare_diff(
+        "quadseven/x", "b" * 40, "h" * 40, cache=cache
+    )
+    assert len(gh_calls) == 3
+
+    with pytest.raises(corpus.GitHubError, match="was not merged"):
+        corpus.pr_meta("quadseven/x", 7, cache=cache)
+    merged_state["merged"] = True
+    meta = corpus.pr_meta("quadseven/x", 7, cache=cache)
+    assert corpus.pr_meta("quadseven/x", 7, cache=cache) == meta
+
+    assert corpus.has_verdict("quadseven/x", "h" * 40, cache=cache) is False
+    assert corpus.has_verdict("quadseven/x", "h" * 40, cache=cache) is False
+    assert len(json_calls) == 3
+
+    merged_state["verdict"] = 1
+    assert corpus.has_verdict("quadseven/x", "h" * 40, cache=cache, no_cache=True) is True
+    assert corpus.has_verdict("quadseven/x", "h" * 40, cache=cache) is True
+    assert len(json_calls) == 4
+
+
+def test_build_concurrent_execution_and_warm_cache_reuse(tmp_path, monkeypatch):
+    seeds_path = tmp_path / "seeds.json"
+    cases_path = tmp_path / "cases.json"
+    sidecar_path = tmp_path / "corpus.sha256"
+    cache = gh_client.DiskCache(tmp_path / "cache")
+
+    seeds_data = {
+        "cases": [
+            {"repo": "quadseven/b", "pr": 20, "note": "clean b"},
+            {
+                "repo": "quadseven/a",
+                "pr": 10,
+                "defects": [{"description": "bug 10", "fix": {"kind": "pr", "number": 65}}],
+            },
+            {
+                "repo": "quadseven/a",
+                "pr": 11,
+                "defects": [{"description": "bug 11", "fix": {"kind": "pr", "number": 65}}],
+            },
+            {
+                "repo": "quadseven/b",
+                "pr": 12,
+                "defects": [{"description": "bug 12", "fix": {"kind": "commit", "sha": "c" * 40}}],
+            },
+            {"repo": "quadseven/a", "pr": 5, "note": "clean a"},
+        ]
+    }
+    seeds_path.write_text(json.dumps(seeds_data), encoding="utf-8")
+    monkeypatch.setattr(corpus, "SEEDS", seeds_path)
+    monkeypatch.setattr(corpus, "CASES", cases_path)
+    monkeypatch.setattr(corpus, "SIDECAR", sidecar_path)
+
+    state = {"lock": threading.Lock(), "in_flight": 0, "max_in_flight": 0}
+    calls: list[tuple[str, tuple[str, ...]]] = []
+
+    def fake_gh(*args, **_kw):
+        _track_concurrency(state, 0.03)
+        with state["lock"]:
+            calls.append(("gh", args))
+        endpoint = args[1]
+        if endpoint.endswith("/pulls/65") or "/commits/" in endpoint:
+            return _SAMPLE_FIX_DIFF
+        return _SAMPLE_HEAD_DIFF
+
+    def fake_gh_json(*args, **_kw):
+        _track_concurrency(state, 0.03)
+        with state["lock"]:
+            calls.append(("gh_json", args))
+        if args[:2] == ("repo", "view"):
+            return {"isPrivate": False}
+        number = int(args[1].rsplit("/", 1)[1])
+        return _pr_payload(number)
+
+    monkeypatch.setattr(corpus, "gh", fake_gh)
+    monkeypatch.setattr(corpus, "gh_json", fake_gh_json)
+
+    assert corpus.build(False, gh_workers=4, cache=cache) == 0
+    assert 1 < state["max_in_flight"] <= 4
+    vis_calls = [c for c in calls if c[1][:2] == ("repo", "view")]
+    assert len(vis_calls) == 2
+    cold_cases = cases_path.read_text(encoding="utf-8")
+    loaded = json.loads(cold_cases)["cases"]
+    assert [(c["kind"], c["repo"], c["pr"]) for c in loaded] == [
+        ("bug", "quadseven/a", 10),
+        ("bug", "quadseven/a", 11),
+        ("bug", "quadseven/b", 12),
+        ("clean", "quadseven/a", 5),
+        ("clean", "quadseven/b", 20),
+    ]
+    assert sidecar_path.read_text(encoding="utf-8").split()[0] == corpus.fingerprint(cases_path)
+
+    calls.clear()
+    assert corpus.build(False, gh_workers=4, cache=cache) == 0
+    assert cases_path.read_text(encoding="utf-8") == cold_cases
+    per_pr_calls = [c for c in calls if c[1][:2] != ("repo", "view")]
+    assert per_pr_calls == []
+    assert len(calls) == 2
+
+    calls.clear()
+    assert corpus.build(False, gh_workers=4, cache=cache, no_cache=True) == 0
+    per_pr_calls = [c for c in calls if c[1][:2] != ("repo", "view")]
+    assert len(per_pr_calls) > 0
+
+
+def test_build_preserves_deterministic_output_and_keep_going_failure_order(tmp_path, monkeypatch, capsys):
+    seeds_path = tmp_path / "seeds.json"
+    cases_path = tmp_path / "cases.json"
+    sidecar_path = tmp_path / "corpus.sha256"
+    cache = gh_client.DiskCache(tmp_path / "cache")
+
+    seeds_data = {
+        "cases": [
+            {"repo": "quadseven/priv", "pr": 1, "note": "wrong visibility 1"},
+            {"repo": "quadseven/pub-b", "pr": 20, "note": "clean slow"},
+            {"repo": "quadseven/pub-a", "pr": 10, "note": "boom gh"},
+            {"repo": "quadseven/priv", "pr": 2, "note": "wrong visibility 2"},
+            {
+                "repo": "quadseven/pub-a",
+                "pr": 5,
+                "defects": [
+                    {
+                        "description": "fast bug",
+                        "fix": {"kind": "pr", "number": 9},
+                        "locations": [["a.py", 1, 1]],
+                    }
+                ],
+            },
+            {"repo": "quadseven/pub-b", "pr": 15, "note": "boom val"},
+        ]
+    }
+    seeds_path.write_text(json.dumps(seeds_data), encoding="utf-8")
+    monkeypatch.setattr(corpus, "SEEDS", seeds_path)
+    monkeypatch.setattr(corpus, "CASES", cases_path)
+    monkeypatch.setattr(corpus, "SIDECAR", sidecar_path)
+
+    def fake_is_private(repo: str) -> bool:
+        return repo == "quadseven/priv"
+
+    def fake_build_case(seed: dict, *, private: bool = False, cache=None, no_cache: bool = False) -> dict:
+        pr = int(seed["pr"])
+        if pr == 20:
+            time.sleep(0.04)
+        if pr == 10:
+            raise corpus.GitHubError("missing pr")
+        if pr == 15:
+            raise ValueError("bad seed")
+        return {
+            "id": f"{seed['repo'].split('/')[1]}-{pr}",
+            "repo": seed["repo"],
+            "pr": pr,
+            "kind": "bug" if seed.get("defects") else "clean",
+            "defects": [],
+        }
+
+    monkeypatch.setattr(corpus, "is_private", fake_is_private)
+    monkeypatch.setattr(corpus, "build_case", fake_build_case)
+
+    assert corpus.build(False, keep_going=False, gh_workers=4, cache=cache) == 1
+    assert not cases_path.exists()
+    failed_lines = capsys.readouterr().err.strip().splitlines()
+    assert failed_lines == [
+        "FAILED quadseven/priv: belongs in seeds.private.json",
+        "FAILED quadseven/pub-a 10: missing pr",
+        "FAILED quadseven/priv: belongs in seeds.private.json",
+        "FAILED quadseven/pub-b 15: bad seed",
+    ]
+
+    assert corpus.build(False, keep_going=True, gh_workers=4, cache=cache) == 0
+    skipped_lines = capsys.readouterr().err.strip().splitlines()
+    assert skipped_lines == [
+        "SKIPPED quadseven/priv: belongs in seeds.private.json",
+        "SKIPPED quadseven/pub-a 10: missing pr",
+        "SKIPPED quadseven/priv: belongs in seeds.private.json",
+        "SKIPPED quadseven/pub-b 15: bad seed",
+    ]
+    built = json.loads(cases_path.read_text(encoding="utf-8"))["cases"]
+    assert [(c["kind"], c["repo"], c["pr"]) for c in built] == [
+        ("bug", "quadseven/pub-a", 5),
+        ("clean", "quadseven/pub-b", 20),
+    ]
+
+
+def test_build_keeps_is_private_uncached_and_fail_closed(tmp_path, monkeypatch):
+    seeds_path = tmp_path / "seeds.json"
+    cases_path = tmp_path / "cases.json"
+    sidecar_path = tmp_path / "corpus.sha256"
+    cache = gh_client.DiskCache(tmp_path / "cache")
+
+    seeds_path.write_text(
+        json.dumps({"cases": [{"repo": "quadseven/flip", "pr": 3, "note": "clean"}]}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(corpus, "SEEDS", seeds_path)
+    monkeypatch.setattr(corpus, "CASES", cases_path)
+    monkeypatch.setattr(corpus, "SIDECAR", sidecar_path)
+
+    vis = {"reply": {"isPrivate": False}}
+
+    def fake_gh(*_args, **_kw):
+        return _SAMPLE_HEAD_DIFF
+
+    def fake_gh_json(*args, **_kw):
+        if args[:2] == ("repo", "view"):
+            return vis["reply"]
+        return _pr_payload(3)
+
+    monkeypatch.setattr(corpus, "gh", fake_gh)
+    monkeypatch.setattr(corpus, "gh_json", fake_gh_json)
+
+    assert corpus.build(False, gh_workers=2, cache=cache) == 0
+
+    vis["reply"] = {"isPrivate": True}
+    assert corpus.build(False, gh_workers=2, cache=cache) == 1
+
+    vis["reply"] = {}
+    with pytest.raises(corpus.GitHubError, match="visibility unreadable"):
+        corpus.build(False, gh_workers=2, cache=cache)
+
+
+def test_suggest_controls_concurrent_batches_order_early_stop_and_cache(tmp_path, monkeypatch):
+    cache = gh_client.DiskCache(tmp_path / "cache")
+    merged_list = [_pr(i, f"Feature {i}", merged="2026-09-01T00:00:00Z") for i in range(1, 11)]
+    state = {"lock": threading.Lock(), "in_flight": 0, "max_in_flight": 0}
+    merged_calls: list[str] = []
+    fetched_prs: list[int] = []
+    verdict_shas: list[str] = []
+
+    def fake_merged_prs(repo: str) -> list[dict]:
+        merged_calls.append(repo)
+        return merged_list
+
+    def fake_gh_json(*args, **_kw):
+        _track_concurrency(state, 0.03)
+        endpoint = args[1]
+        if "check-runs" in endpoint:
+            sha = endpoint.split("/commits/")[1].split("/")[0]
+            with state["lock"]:
+                verdict_shas.append(sha)
+            return {"total_count": 1}
+        number = int(endpoint.rsplit("/", 1)[1])
+        with state["lock"]:
+            fetched_prs.append(number)
+        additions = 5 if number == 1 else 60
+        return _pr_payload(number, additions=additions, deletions=10, files=2)
+
+    monkeypatch.setattr(corpus, "merged_prs", fake_merged_prs)
+    monkeypatch.setattr(corpus, "gh_json", fake_gh_json)
+
+    picked = corpus.suggest_controls(
+        "quadseven/x",
+        "2026-08-01",
+        "2026-10-01",
+        3,
+        gh_workers=4,
+        cache=cache,
+    )
+    assert [p["pr"] for p in picked] == [2, 3, 4]
+    assert 1 < state["max_in_flight"] <= 4
+    assert set(fetched_prs) == {1, 2, 3, 4}
+
+    fetched_prs.clear()
+    verdict_shas.clear()
+    picked_warm = corpus.suggest_controls(
+        "quadseven/x",
+        "2026-08-01",
+        "2026-10-01",
+        3,
+        gh_workers=4,
+        cache=cache,
+    )
+    assert picked_warm == picked
+    assert len(merged_calls) == 2
+    assert fetched_prs == []
+    assert verdict_shas == []
+
+
+def test_cli_and_api_reject_invalid_gh_workers_and_pass_flags(tmp_path, monkeypatch):
+    with pytest.raises(SystemExit) as exc_build:
+        corpus.main(["build", "--gh-workers", "0"])
+    assert exc_build.value.code == 2
+
+    with pytest.raises(SystemExit) as exc_controls:
+        corpus.main(
+            [
+                "controls",
+                "--repo",
+                "quadseven/x",
+                "--after",
+                "2026-08-01",
+                "--before",
+                "2026-10-01",
+                "--out",
+                str(tmp_path / "controls.json"),
+                "--gh-workers",
+                "-1",
+            ]
+        )
+    assert exc_controls.value.code == 2
+
+    with pytest.raises(ValueError, match="gh_workers"):
+        corpus.build(False, gh_workers=0)
+    with pytest.raises(ValueError, match="gh_workers"):
+        corpus.suggest_controls("quadseven/x", "2026-08-01", "2026-10-01", 2, gh_workers=0)
+
+    seen_build: dict = {}
+
+    def fake_build(private, keep_going=False, *, gh_workers=0, cache=None, no_cache=False):
+        seen_build.update(
+            private=private,
+            keep_going=keep_going,
+            gh_workers=gh_workers,
+            cache=cache,
+            no_cache=no_cache,
+        )
+        return 0
+
+    monkeypatch.setattr(corpus, "build", fake_build)
+    assert corpus.main(["build", "--keep-going", "--gh-workers", "3", "--no-cache"]) == 0
+    assert seen_build["private"] is False
+    assert seen_build["keep_going"] is True
+    assert seen_build["gh_workers"] == 3
+    assert seen_build["no_cache"] is True
+    assert isinstance(seen_build["cache"], gh_client.DiskCache)
+
+    seen_controls: list[dict] = []
+
+    def fake_controls(repo, after, before, n, *, gh_workers=0, cache=None, no_cache=False):
+        seen_controls.append(
+            {"repo": repo, "gh_workers": gh_workers, "cache": cache, "no_cache": no_cache, "n": n}
+        )
+        return []
+
+    monkeypatch.setattr(corpus, "suggest_controls", fake_controls)
+    out = tmp_path / "controls.json"
+    rc = corpus.main(
+        [
+            "controls",
+            "--repo",
+            "quadseven/a",
+            "--repo",
+            "quadseven/b",
+            "--after",
+            "2026-08-01",
+            "--before",
+            "2026-10-01",
+            "--out",
+            str(out),
+            "--gh-workers",
+            "2",
+            "--no-cache",
+        ]
+    )
+    assert rc == 0
+    assert len(seen_controls) == 2
+    assert seen_controls[0]["cache"] is seen_controls[1]["cache"]
+    assert isinstance(seen_controls[0]["cache"], gh_client.DiskCache)
+    assert all(c["gh_workers"] == 2 and c["no_cache"] is True for c in seen_controls)

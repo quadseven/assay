@@ -74,16 +74,61 @@ def is_private(repo: str) -> bool:
     return out["isPrivate"]
 
 
-def pr_diff(repo: str, number: int) -> str:
-    return gh("api", f"repos/{repo}/pulls/{number}", "-H", "Accept: application/vnd.github.diff")
+def _cache_kwargs(cache: gh_client.DiskCache | None, no_cache: bool) -> dict:
+    kw: dict = {}
+    if cache is not None:
+        kw["cache"] = cache
+    if no_cache:
+        kw["no_cache"] = True
+    return kw
 
 
-def commit_diff(repo: str, sha: str) -> str:
-    return gh("api", f"repos/{repo}/commits/{sha}", "-H", "Accept: application/vnd.github.diff")
+def pr_diff(
+    repo: str,
+    number: int,
+    *,
+    cache: gh_client.DiskCache | None = None,
+    no_cache: bool = False,
+) -> str:
+    disk = cache if cache is not None else gh_client.DiskCache()
+    return disk.get_or_fetch(
+        ("pr_diff", repo, str(number)),
+        lambda: gh("api", f"repos/{repo}/pulls/{number}", "-H", "Accept: application/vnd.github.diff"),
+        no_cache=no_cache,
+    )
 
 
-def compare_diff(repo: str, base: str, head: str) -> str:
-    return gh("api", f"repos/{repo}/compare/{base}...{head}", "-H", "Accept: application/vnd.github.diff")
+def commit_diff(
+    repo: str,
+    sha: str,
+    *,
+    cache: gh_client.DiskCache | None = None,
+    no_cache: bool = False,
+) -> str:
+    disk = cache if cache is not None else gh_client.DiskCache()
+    return disk.get_or_fetch(
+        ("commit_diff", repo, sha),
+        lambda: gh("api", f"repos/{repo}/commits/{sha}", "-H", "Accept: application/vnd.github.diff"),
+        no_cache=no_cache,
+    )
+
+
+def compare_diff(
+    repo: str,
+    base: str,
+    head: str,
+    *,
+    cache: gh_client.DiskCache | None = None,
+    no_cache: bool = False,
+) -> str:
+    disk = cache if cache is not None else gh_client.DiskCache()
+    return disk.get_or_fetch(
+        ("compare_diff", repo, base, head),
+        lambda: gh(
+            "api", f"repos/{repo}/compare/{base}...{head}", "-H", "Accept: application/vnd.github.diff"
+        ),
+        no_cache=no_cache,
+    )
 
 
 def normalize_pr_text(title: str | None, body: str | None) -> dict[str, str]:
@@ -107,21 +152,32 @@ def pr_text_digest(title: str | None, body: str | None) -> str:
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
-def pr_meta(repo: str, number: int) -> dict:
-    pr = gh_json("api", f"repos/{repo}/pulls/{number}")
-    if not pr.get("merged_at"):
-        raise GitHubError(f"{repo} pull {number} was not merged")
-    return {
-        "base_sha": pr["base"]["sha"],
-        "head_sha": pr["head"]["sha"],
-        "merged_at": pr["merged_at"],
-        "merge_sha": pr.get("merge_commit_sha"),
-        "title": pr["title"],
-        "body": pr.get("body") or "",
-        "additions": pr["additions"],
-        "deletions": pr["deletions"],
-        "changed_files": pr["changed_files"],
-    }
+def pr_meta(
+    repo: str,
+    number: int,
+    *,
+    cache: gh_client.DiskCache | None = None,
+    no_cache: bool = False,
+) -> dict:
+    disk = cache if cache is not None else gh_client.DiskCache()
+
+    def _fetch() -> dict:
+        pr = gh_json("api", f"repos/{repo}/pulls/{number}")
+        if not pr.get("merged_at"):
+            raise GitHubError(f"{repo} pull {number} was not merged")
+        return {
+            "base_sha": pr["base"]["sha"],
+            "head_sha": pr["head"]["sha"],
+            "merged_at": pr["merged_at"],
+            "merge_sha": pr.get("merge_commit_sha"),
+            "title": pr["title"],
+            "body": pr.get("body") or "",
+            "additions": pr["additions"],
+            "deletions": pr["deletions"],
+            "changed_files": pr["changed_files"],
+        }
+
+    return disk.get_or_fetch(("pr_meta", repo, str(number)), _fetch, no_cache=no_cache)
 
 
 # --- discovery ---------------------------------------------------------------
@@ -192,30 +248,77 @@ def control_pool(prs: list[dict], after: str, before: str, exclude: set[int]) ->
     return sorted(pool, key=lambda p: p["number"])
 
 
-def has_verdict(repo: str, sha: str) -> bool:
-    runs = gh_json("api", f"repos/{repo}/commits/{sha}/check-runs?check_name=Grug%20-%20Elder")
-    return bool(runs and runs.get("total_count"))
+def has_verdict(
+    repo: str,
+    sha: str,
+    *,
+    cache: gh_client.DiskCache | None = None,
+    no_cache: bool = False,
+) -> bool:
+    disk = cache if cache is not None else gh_client.DiskCache()
+
+    def _fetch() -> bool:
+        runs = gh_json("api", f"repos/{repo}/commits/{sha}/check-runs?check_name=Grug%20-%20Elder")
+        return bool(runs and runs.get("total_count"))
+
+    return disk.get_or_fetch(("has_verdict", repo, sha), _fetch, no_cache=no_cache)
 
 
-def suggest_controls(repo: str, after: str, before: str, n: int) -> list[dict]:
+def _check_control_candidate(
+    repo: str,
+    pr: dict,
+    *,
+    cache: gh_client.DiskCache,
+    no_cache: bool,
+) -> dict | None:
+    meta = pr_meta(repo, pr["number"], cache=cache, no_cache=no_cache)
+    size = meta["additions"] + meta["deletions"]
+    if (
+        30 <= size <= 800
+        and meta["changed_files"] <= 20
+        and has_verdict(repo, meta["head_sha"], cache=cache, no_cache=no_cache)
+    ):
+        return {"repo": repo, "pr": pr["number"], "note": pr["title"][:120]}
+    return None
+
+
+def suggest_controls(
+    repo: str,
+    after: str,
+    before: str,
+    n: int,
+    *,
+    gh_workers: int = gh_client.DEFAULT_WORKERS,
+    cache: gh_client.DiskCache | None = None,
+    no_cache: bool = False,
+) -> list[dict]:
     """Clean-control seeds: in-window, mid-sized, code-changing, reviewed by the bot.
 
     Walks the pool at an even stride so the pick does not cluster in one week,
     and keeps a pull request only when its size is 30 to 800 changed lines in
     at most 20 files and the bot's verdict check exists on its head.
     """
+    if gh_workers < 1:
+        raise ValueError("gh_workers must be >= 1")
+    if n <= 0:
+        return []
     prs = merged_prs(repo)
     named = {c["pr"] for c in find_candidates(prs)}
     pool = control_pool(prs, after, before, named)
     stride = max(1, len(pool) // (n * 3))
-    out = []
-    for p in pool[::stride]:
-        meta = pr_meta(repo, p["number"])
-        size = meta["additions"] + meta["deletions"]
-        if 30 <= size <= 800 and meta["changed_files"] <= 20 and has_verdict(repo, meta["head_sha"]):
-            out.append({"repo": repo, "pr": p["number"], "note": p["title"][:120]})
+    candidates = pool[::stride]
+    disk_cache = cache if cache is not None else gh_client.DiskCache()
+    out: list[dict] = []
+    for start in range(0, len(candidates), gh_workers):
+        batch = candidates[start : start + gh_workers]
+        picked = gh_client.map_bounded(
+            batch,
+            lambda p: _check_control_candidate(repo, p, cache=disk_cache, no_cache=no_cache),
+            max_workers=gh_workers,
+        )
+        out.extend(filter(None, picked))
         if len(out) >= n:
-            break
+            return out[:n]
     return out
 
 
@@ -228,9 +331,16 @@ def _evidence_url(repo: str, fix: dict) -> str:
     return f"https://github.com/{repo}/commit/{fix['sha']}"
 
 
-def build_case(seed: dict, *, private: bool = False) -> dict:
+def build_case(
+    seed: dict,
+    *,
+    private: bool = False,
+    cache: gh_client.DiskCache | None = None,
+    no_cache: bool = False,
+) -> dict:
     repo, number = seed["repo"], int(seed["pr"])
-    meta = pr_meta(repo, number)
+    ckw = _cache_kwargs(cache, no_cache)
+    meta = pr_meta(repo, number, **ckw)
     case = {
         "id": f"{repo.split('/')[1]}-{number}",
         "repo": repo,
@@ -248,13 +358,13 @@ def build_case(seed: dict, *, private: bool = False) -> dict:
     }
     if not private:
         case["replay_digests"] = {
-            "diff_sha256": diff_digest(compare_diff(repo, meta["base_sha"], meta["head_sha"])),
+            "diff_sha256": diff_digest(compare_diff(repo, meta["base_sha"], meta["head_sha"], **ckw)),
             "pr_text_sha256": pr_text_digest(meta.get("title", ""), meta.get("body", "")),
         }
     if not seed.get("defects"):
         case["note"] = seed.get("note", "")
         return case
-    head = prr_diff.parse_diff(pr_diff(repo, number))
+    head = prr_diff.parse_diff(pr_diff(repo, number, **ckw))
     for i, d in enumerate(seed["defects"], 1):
         fix = d["fix"]
         scope = d.get("scope", "lines")
@@ -263,7 +373,11 @@ def build_case(seed: dict, *, private: bool = False) -> dict:
         elif scope == "pr":
             locations, method = prr_diff.whole_pr_locations(head), "whole-pr"
         else:
-            fix_text = pr_diff(repo, fix["number"]) if fix["kind"] == "pr" else commit_diff(repo, fix["sha"])
+            fix_text = (
+                pr_diff(repo, fix["number"], **ckw)
+                if fix["kind"] == "pr"
+                else commit_diff(repo, fix["sha"], **ckw)
+            )
             locations, method = prr_diff.locate(head, prr_diff.parse_diff(fix_text))
         if not locations:
             raise GitHubError(
@@ -301,23 +415,66 @@ def load(path: Path = CASES) -> list[dict]:
     return json.loads(path.read_text(encoding="utf-8"))["cases"]
 
 
-def build(private: bool, keep_going: bool = False) -> int:
-    seeds_path, cases_path = (PRIVATE_SEEDS, PRIVATE_CASES) if private else (SEEDS, CASES)
-    seeds = json.loads(seeds_path.read_text(encoding="utf-8"))
-    visibility: dict[str, bool] = {}
-    cases, failures = [], []
-    for seed in seeds["cases"]:
+def _build_seed(
+    seed: dict,
+    *,
+    private: bool,
+    cache: gh_client.DiskCache,
+    no_cache: bool,
+) -> tuple[dict | None, str | None]:
+    try:
+        return build_case(seed, private=private, cache=cache, no_cache=no_cache), None
+    except (GitHubError, KeyError, ValueError) as exc:
+        return None, f"{seed['repo']} {seed.get('pr')}: {exc}"
+
+
+def _collect_build_results(
+    seed_list: list[dict],
+    visibility: dict[str, bool],
+    built_results: list[tuple[dict | None, str | None]],
+    *,
+    private: bool,
+) -> tuple[list[dict], list[str]]:
+    cases: list[dict] = []
+    failures: list[str] = []
+    built_iter = iter(built_results)
+    for seed in seed_list:
         repo = seed["repo"]
-        if repo not in visibility:
-            visibility[repo] = is_private(repo)
         if visibility[repo] != private:
             where = "seeds.private.json" if visibility[repo] else "seeds.json"
             failures.append(f"{repo}: belongs in {where}")
             continue
-        try:
-            cases.append(build_case(seed, private=private))
-        except (GitHubError, KeyError, ValueError) as exc:
-            failures.append(f"{repo} {seed.get('pr')}: {exc}")
+        case, err = next(built_iter)
+        if err is not None:
+            failures.append(err)
+        elif case is not None:
+            cases.append(case)
+    return cases, failures
+
+
+def build(
+    private: bool,
+    keep_going: bool = False,
+    *,
+    gh_workers: int = gh_client.DEFAULT_WORKERS,
+    cache: gh_client.DiskCache | None = None,
+    no_cache: bool = False,
+) -> int:
+    if gh_workers < 1:
+        raise ValueError("gh_workers must be >= 1")
+    seeds_path, cases_path = (PRIVATE_SEEDS, PRIVATE_CASES) if private else (SEEDS, CASES)
+    seed_list = json.loads(seeds_path.read_text(encoding="utf-8"))["cases"]
+    repos = list(dict.fromkeys(seed["repo"] for seed in seed_list))
+    vis_results = gh_client.map_bounded(repos, is_private, max_workers=gh_workers)
+    visibility = dict(zip(repos, vis_results, strict=True))
+    disk_cache = cache if cache is not None else gh_client.DiskCache()
+    valid_seeds = [seed for seed in seed_list if visibility[seed["repo"]] == private]
+    built_results = gh_client.map_bounded(
+        valid_seeds,
+        lambda s: _build_seed(s, private=private, cache=disk_cache, no_cache=no_cache),
+        max_workers=gh_workers,
+    )
+    cases, failures = _collect_build_results(seed_list, visibility, built_results, private=private)
     for line in failures:
         print(f"{'SKIPPED' if keep_going else 'FAILED'} {line}", file=sys.stderr)
     if failures and not keep_going:
@@ -326,13 +483,27 @@ def build(private: bool, keep_going: bool = False) -> int:
     body = {"version": 1, "cases": cases}
     cases_path.write_text(json.dumps(body, indent=1, ensure_ascii=True) + "\n", encoding="utf-8")
     if not private:
-        SIDECAR.write_text(f"{fingerprint()}  cases.json\n", encoding="utf-8")
+        SIDECAR.write_text(f"{fingerprint(cases_path)}  cases.json\n", encoding="utf-8")
     bugs = sum(c["kind"] == "bug" for c in cases)
     print(f"wrote {cases_path.name}: {bugs} bug cases, {len(cases) - bugs} clean controls")
     return 0
 
 
-def main(argv: list[str] | None = None) -> int:
+def _add_gh_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--gh-workers",
+        type=int,
+        default=gh_client.DEFAULT_WORKERS,
+        help="concurrent GitHub fetches (default %(default)s)",
+    )
+    parser.add_argument(
+        "--no-cache",
+        action="store_true",
+        help="bypass GitHub disk cache reads and refresh cached entries",
+    )
+
+
+def _parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
     d = sub.add_parser("discover")
@@ -344,23 +515,59 @@ def main(argv: list[str] | None = None) -> int:
     c.add_argument("--before", required=True, help="ISO date: latest merge, months before today")
     c.add_argument("--n", type=int, default=3, help="controls per repository")
     c.add_argument("--out", type=Path, required=True)
+    _add_gh_args(c)
     b = sub.add_parser("build")
     b.add_argument("--private", action="store_true")
     b.add_argument("--keep-going", action="store_true", help="write the cases that built and list the rest")
+    _add_gh_args(b)
     sub.add_parser("check")
+    return ap
+
+
+def _run_discover(args: argparse.Namespace) -> int:
+    found = [c for repo in args.repo for c in discover(repo)]
+    args.out.write_text(json.dumps(found, indent=1) + "\n", encoding="utf-8")
+    print(f"{len(found)} candidates -> {args.out}")
+    return 0
+
+
+def _run_controls(args: argparse.Namespace) -> int:
+    disk_cache = gh_client.DiskCache()
+    found = [
+        item
+        for repo in args.repo
+        for item in suggest_controls(
+            repo,
+            args.after,
+            args.before,
+            args.n,
+            gh_workers=args.gh_workers,
+            cache=disk_cache,
+            no_cache=args.no_cache,
+        )
+    ]
+    args.out.write_text(json.dumps(found, indent=1) + "\n", encoding="utf-8")
+    print(f"{len(found)} controls -> {args.out}")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = _parser()
     args = ap.parse_args(argv)
+    if getattr(args, "gh_workers", 1) < 1:
+        ap.error("--gh-workers must be >= 1")
     if args.cmd == "discover":
-        found = [c for repo in args.repo for c in discover(repo)]
-        args.out.write_text(json.dumps(found, indent=1) + "\n", encoding="utf-8")
-        print(f"{len(found)} candidates -> {args.out}")
-        return 0
+        return _run_discover(args)
     if args.cmd == "controls":
-        found = [c for repo in args.repo for c in suggest_controls(repo, args.after, args.before, args.n)]
-        args.out.write_text(json.dumps(found, indent=1) + "\n", encoding="utf-8")
-        print(f"{len(found)} controls -> {args.out}")
-        return 0
+        return _run_controls(args)
     if args.cmd == "build":
-        return build(args.private, args.keep_going)
+        return build(
+            args.private,
+            args.keep_going,
+            gh_workers=args.gh_workers,
+            cache=gh_client.DiskCache(),
+            no_cache=args.no_cache,
+        )
     ok = fingerprint() == recorded_fingerprint()
     print("corpus matches its sidecar" if ok else "corpus drifted from corpus.sha256")
     return 0 if ok else 1
