@@ -119,32 +119,82 @@ def _parse_summaries(output: str) -> list[PytestRun]:
     return summaries
 
 
+_UNSET = object()
+
+
+def _is_nonneg_int(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def _read_structured_verdict(verdict: object, exit_code: int) -> PytestRun:
+    """Validate a structured verdict emitted by the grader-owned pytest plugin.
+
+    Requires the verdict dict to exist, carry integer counts and exit_code,
+    and agree with the subprocess exit code. A run is green only when
+    `exit_code == 0`, `failed == 0`, `skipped == 0`, `collected > 0`, and
+    `passed == collected`.
+    """
+    if not isinstance(verdict, dict):
+        return PytestRun(passed=0, failed=0, parsed=False)
+    collected = verdict.get("collected")
+    passed = verdict.get("passed")
+    failed = verdict.get("failed")
+    skipped = verdict.get("skipped")
+    verdict_exit_code = verdict.get("exit_code")
+    if not (
+        _is_nonneg_int(collected)
+        and _is_nonneg_int(passed)
+        and _is_nonneg_int(failed)
+        and _is_nonneg_int(skipped)
+        and isinstance(verdict_exit_code, int)
+        and not isinstance(verdict_exit_code, bool)
+    ):
+        return PytestRun(passed=0, failed=0, parsed=False)
+    if verdict_exit_code != exit_code:
+        return PytestRun(passed=0, failed=0, parsed=False)
+    if failed == 0 and skipped == 0:
+        if exit_code == 0 and collected > 0 and passed == collected:
+            return PytestRun(passed=passed, failed=0, parsed=True, skipped=0)
+        return PytestRun(passed=0, failed=0, parsed=False)
+    if exit_code == 0:
+        return PytestRun(passed=0, failed=0, parsed=False)
+    return PytestRun(passed=passed, failed=failed, parsed=True, skipped=skipped)
+
+
 def parse_pytest(output: str) -> PytestRun:
     """Read pytest's summary counts out of its terminal output.
 
-    Scans the LAST matching summary line: pytest prints per-file progress and
-    a final summary, and an early line can carry counts that the run then
-    changes.
+    Scans the LAST matching summary line, but rejects a trailing green summary
+    whenever any earlier summary line reported failures or errors (for example
+    when untrusted code prints a spoofed passing summary after a real failure).
     """
     summaries = _parse_summaries(output)
     if not summaries:
         return PytestRun(passed=0, failed=0, parsed=False)
-    return summaries[-1]
+    run = summaries[-1]
+    if run.green and run.skipped == 0 and any(prev.failed > 0 for prev in summaries[:-1]):
+        return PytestRun(passed=0, failed=0, parsed=False)
+    return run
 
 
-def read_pytest_run(stdout: str, exit_code: int) -> PytestRun:
-    """The verdict of one pytest run, from its report stream and exit code.
+def read_pytest_run(
+    stdout: str,
+    exit_code: int,
+    verdict: dict[str, object] | None | object = _UNSET,
+) -> PytestRun:
+    """The verdict of one pytest run, from its structured verdict or report stream.
 
-    pytest writes its summary to stdout, so stderr is never read for counts.
-    And the code under test runs in pytest's own process: an atexit hook in
-    it prints after the summary, so the last summary-shaped line is not
-    always pytest's. A clean green summary (`run.green and run.skipped == 0`)
-    is rejected as unparsed when `exit_code != 0` or when any earlier summary
-    line reported skipped or failed tests. Genuine unspoofed skip summaries
-    (where the final summary has `run.skipped > 0` and is not followed by a
-    trailing green summary) are preserved so `grade()` keeps exact skip
-    diagnostics even when the runner enforces a nonzero exit on skips.
+    When `verdict` is supplied (including `None`, indicating the grader plugin
+    did not emit a valid JSON verdict over the dedicated pipe FD), the verdict
+    is authoritative and must exist, agree with `exit_code`, and account for
+    every collected test before the run can be green.
+
+    Legacy two-argument callers (`verdict` omitted) fall back to parsing stdout
+    against `exit_code`, rejecting a trailing green summary when `exit_code != 0`
+    or when any earlier summary line reported failures or skips.
     """
+    if verdict is not _UNSET:
+        return _read_structured_verdict(verdict, exit_code)
     summaries = _parse_summaries(stdout)
     if not summaries:
         return PytestRun(passed=0, failed=0, parsed=False)

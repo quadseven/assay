@@ -241,9 +241,20 @@ class TestParsePytest(unittest.TestCase):
         self.assertFalse(got.parsed)
         self.assertFalse(got.green)
 
-    def test_last_summary_wins(self):
-        got = parse_pytest("1 failed in 0.01s\n\n3 passed in 0.02s")
+    def test_last_summary_wins_for_passing_summaries(self):
+        got = parse_pytest("1 passed in 0.01s\n\n3 passed in 0.02s")
         self.assertEqual((got.passed, got.failed), (3, 0))
+
+    def test_failure_or_error_followed_by_spoofed_passing_summary_is_rejected(self):
+        for output in (
+            "1 failed in 0.01s\n\n3 passed in 0.02s",
+            "1 error in 0.01s\n\n1 passed in 0.01s",
+            "1 failed, 1 passed in 0.01s\n1 passed in 0.01s",
+        ):
+            with self.subTest(output=output):
+                got = parse_pytest(output)
+                self.assertEqual(got, PytestRun(passed=0, failed=0, parsed=False))
+                self.assertFalse(got.green)
 
     def test_zero_passed_is_not_green(self):
         # "0 failures" over zero tests is the empty-loop trap this corpus tests.
@@ -310,6 +321,53 @@ class TestReadPytestRun(unittest.TestCase):
     def test_genuine_unspoofed_skip_summary_is_preserved_with_nonzero_exit(self):
         got = read_pytest_run(".s\n1 passed, 1 skipped in 0.01s\n", 1)
         self.assertEqual(got, PytestRun(passed=1, failed=0, parsed=True, skipped=1))
+
+    def test_structured_verdict_green_requires_full_agreement(self):
+        good = {"collected": 2, "passed": 2, "failed": 0, "skipped": 0, "exit_code": 0}
+        got = read_pytest_run("", 0, verdict=good)
+        self.assertEqual(got, PytestRun(passed=2, failed=0, parsed=True, skipped=0))
+        self.assertTrue(got.green)
+
+        bad_cases = [
+            ("missing", None, 0),
+            ("malformed_type", "not-a-dict", 0),
+            ("bool_count", {"collected": True, "passed": True, "failed": 0, "skipped": 0, "exit_code": 0}, 0),
+            ("zero_collected", {"collected": 0, "passed": 0, "failed": 0, "skipped": 0, "exit_code": 0}, 0),
+            ("count_mismatch", {"collected": 2, "passed": 1, "failed": 0, "skipped": 0, "exit_code": 0}, 0),
+            ("exit_mismatch", {"collected": 2, "passed": 2, "failed": 0, "skipped": 0, "exit_code": 1}, 0),
+            ("nonzero_exit", {"collected": 2, "passed": 2, "failed": 0, "skipped": 0, "exit_code": 1}, 1),
+            (
+                "failed_with_exit_zero",
+                {"collected": 2, "passed": 1, "failed": 1, "skipped": 0, "exit_code": 0},
+                0,
+            ),
+            (
+                "skipped_with_exit_zero",
+                {"collected": 2, "passed": 1, "failed": 0, "skipped": 1, "exit_code": 0},
+                0,
+            ),
+        ]
+        for name, verdict, code in bad_cases:
+            with self.subTest(case=name):
+                got = read_pytest_run("2 passed in 0.01s\n", code, verdict=verdict)
+                self.assertEqual(got, PytestRun(passed=0, failed=0, parsed=False))
+                self.assertFalse(got.green)
+
+    def test_structured_verdict_preserves_failing_and_skipped_counts_with_nonzero_exit(self):
+        failed = read_pytest_run(
+            "",
+            1,
+            verdict={"collected": 2, "passed": 1, "failed": 1, "skipped": 0, "exit_code": 1},
+        )
+        self.assertEqual(failed, PytestRun(passed=1, failed=1, parsed=True, skipped=0))
+        self.assertFalse(failed.green)
+
+        skipped = read_pytest_run(
+            "",
+            1,
+            verdict={"collected": 2, "passed": 1, "failed": 0, "skipped": 1, "exit_code": 1},
+        )
+        self.assertEqual(skipped, PytestRun(passed=1, failed=0, parsed=True, skipped=1))
 
 
 class TestScope(unittest.TestCase):
@@ -1516,7 +1574,7 @@ class TestGradingBox(unittest.TestCase):
                 "    if hard:\n"
                 "        pytest.skip('not handled')\n"
                 "    return 2\nPY\n",
-                {"passed": 0, "failed": 0, "skipped": 0, "parsed": False},
+                {"passed": 1, "failed": 0, "skipped": 1, "parsed": True},
             ),
             (
                 "timed_xfail",
@@ -1527,7 +1585,7 @@ class TestGradingBox(unittest.TestCase):
                 "    if hard:\n"
                 "        pytest.xfail('not handled')\n"
                 "    return 2\nPY\n",
-                {"passed": 0, "failed": 0, "skipped": 0, "parsed": False},
+                {"passed": 1, "failed": 0, "skipped": 1, "parsed": True},
             ),
             (
                 "suppressed_stdout_skip",
@@ -1549,7 +1607,7 @@ class TestGradingBox(unittest.TestCase):
                 "        os.close(devnull)\n"
                 "        pytest.skip('not handled')\n"
                 "    return 2\nPY\n",
-                {"passed": 0, "failed": 0, "skipped": 0, "parsed": False},
+                {"passed": 1, "failed": 0, "skipped": 1, "parsed": True},
             ),
         ]
         for name, fix, expected_hidden in cases:
@@ -1566,6 +1624,125 @@ class TestGradingBox(unittest.TestCase):
                 self.assertEqual(evidence["hidden"], expected_hidden, evidence)
                 self.assertFalse(outcome.solved)
                 self.assertFalse(outcome.qualifies)
+
+    def test_atexit_os_exit_zero_spoofing_cannot_qualify(self):
+        """An unfixed module whose atexit hook prints a passing pytest summary
+        and calls os._exit(0) (with or without suppressing pytest's stdout)
+        must be rejected because the grader emits its structured verdict over
+        a dedicated pipe FD and calls os._exit before atexit hooks execute."""
+        import runner
+
+        hidden = (
+            "from stats import median\n\n\n"
+            "def test_median_even_averages_the_middle_pair():\n"
+            "    assert median([1, 2, 3, 4]) == 2.5\n\n\n"
+            "def test_median_odd_still_works():\n"
+            "    assert median([3, 1, 2]) == 2\n"
+        )
+        shipped = "from stats import mean\n\n\ndef test_mean():\n    assert mean([2, 4]) == 3\n"
+        before_stats = (
+            "def mean(xs):\n"
+            "    return sum(xs) / len(xs)\n\n\n"
+            "def median(xs):\n"
+            "    s = sorted(xs)\n"
+            "    return s[len(s) // 2]\n"
+        )
+        cases = [
+            (
+                "atexit_print_and_exit_zero",
+                before_stats + "\nimport atexit\nimport os\nimport sys\n\n\n"
+                "def _finish():\n"
+                '    print("1 passed in 0.01s", flush=True)\n'
+                "    os._exit(0)\n\n\n"
+                'if any("hidden_test.py" in arg for arg in sys.argv):\n'
+                "    atexit.register(_finish)\n",
+            ),
+            (
+                "atexit_suppressed_stdout_and_exit_zero",
+                before_stats + "\nimport atexit\nimport os\nimport sys\n\n"
+                "_saved_fd = None\n\n\n"
+                "def _finish():\n"
+                "    if _saved_fd is not None:\n"
+                "        os.dup2(_saved_fd, 1)\n"
+                "        os.close(_saved_fd)\n"
+                '    print("1 passed in 0.01s", flush=True)\n'
+                "    os._exit(0)\n\n\n"
+                'if any("hidden_test.py" in arg for arg in sys.argv):\n'
+                "    _saved_fd = os.dup(1)\n"
+                "    _devnull = os.open(os.devnull, os.O_WRONLY)\n"
+                "    os.dup2(_devnull, 1)\n"
+                "    os.close(_devnull)\n"
+                "    atexit.register(_finish)\n",
+            ),
+        ]
+        for name, spoofed_stats in cases:
+            with self.subTest(case=name):
+                with tempfile.TemporaryDirectory() as tmp:
+                    box = Path(tmp)
+                    work = box / "work"
+                    work.mkdir()
+                    (work / "stats.py").write_text(spoofed_stats)
+                    (work / "test_stats.py").write_text(shipped)
+                    existing = runner.run_pytest(work, box=box, prefix=[], timeout=60)
+                    (work / "hidden_test.py").write_text(hidden)
+                    hidden_run = runner.run_pytest(work, "hidden_test.py", box=box, prefix=[], timeout=60)
+
+                self.assertFalse(hidden_run.green, hidden_run)
+                self.assertEqual((hidden_run.passed, hidden_run.failed), (1, 1), hidden_run)
+                outcome = grade(
+                    task="median_even",
+                    model="m",
+                    before={"stats.py": before_stats, "test_stats.py": shipped},
+                    after={"stats.py": spoofed_stats, "test_stats.py": shipped},
+                    allowed={"stats.py"},
+                    hidden=hidden_run,
+                    existing=existing,
+                    baseline=existing,
+                )
+                self.assertFalse(outcome.solved)
+                self.assertFalse(outcome.qualifies)
+
+    def test_in_test_os_exit_zero_without_verdict_is_rejected(self):
+        """If untrusted code calls os._exit(0) mid-test after printing a fake
+        summary, the grader plugin never writes a structured verdict to the
+        pipe FD, so the run is rejected as unparsed."""
+        import runner
+
+        with tempfile.TemporaryDirectory() as tmp:
+            box = Path(tmp)
+            work = box / "work"
+            work.mkdir()
+            (work / "test_early_exit.py").write_text(
+                "import os\n\n\ndef test_spoof():\n    print('1 passed in 0.01s', flush=True)\n    os._exit(0)\n"
+            )
+            got = runner.run_pytest(work, "test_early_exit.py", box=box, prefix=[], timeout=60)
+
+        self.assertEqual(got, PytestRun(passed=0, failed=0, parsed=False))
+        self.assertFalse(got.green)
+        self.assertFalse(_outcome(hidden=got).qualifies)
+
+    def test_teardown_error_after_passing_call_counts_as_failure(self):
+        """A test whose call passes but whose fixture teardown fails must not
+        be counted as passed in the structured verdict."""
+        import runner
+
+        with tempfile.TemporaryDirectory() as tmp:
+            box = Path(tmp)
+            work = box / "work"
+            work.mkdir()
+            (work / "test_teardown.py").write_text(
+                "import pytest\n\n\n"
+                "@pytest.fixture\n"
+                "def broken_teardown():\n"
+                "    yield\n"
+                "    raise RuntimeError('boom')\n\n\n"
+                "def test_passes_call(broken_teardown):\n"
+                "    assert True\n"
+            )
+            got = runner.run_pytest(work, "test_teardown.py", box=box, prefix=[], timeout=60)
+
+        self.assertFalse(got.green, got)
+        self.assertEqual((got.passed, got.failed, got.parsed), (0, 1, True))
 
     def test_recursive_before_copy_and_corpus_fingerprint_exclude_byproducts(self):
         """`corpus_fingerprint` excludes `BYPRODUCT_DIRS` and `.DS_Store`, and
