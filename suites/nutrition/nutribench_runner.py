@@ -46,6 +46,7 @@ import logging
 import os
 import sys
 import time
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -125,6 +126,14 @@ quantities are not specified, assume typical serving sizes.
 """
 
 
+def _validate_http_url(url: str) -> str:
+    """Ensure url uses http or https before handing it to urllib."""
+    scheme = urllib.parse.urlparse(url).scheme
+    if scheme not in ("http", "https"):
+        raise ValueError(f"endpoint must be an http(s) URL, got scheme {scheme!r}: {url!r}")
+    return url
+
+
 def ollama_generate_nb(
     *, model: str, meal_description: str, think: bool | None = None
 ) -> tuple[dict | None, float, str]:
@@ -147,8 +156,8 @@ def ollama_generate_nb(
     }
     if think is not None:
         body["think"] = think
-    url = f"{OLLAMA_BASE_URL}/api/generate"
-    req = urllib.request.Request(
+    url = _validate_http_url(f"{OLLAMA_BASE_URL}/api/generate")
+    req = urllib.request.Request(  # noqa: S310 -- scheme checked above
         url,
         data=json.dumps(body).encode("utf-8"),
         headers={"Content-Type": "application/json"},
@@ -156,7 +165,7 @@ def ollama_generate_nb(
     )
     t0 = time.time()
     try:
-        with urllib.request.urlopen(req, timeout=OLLAMA_TIMEOUT) as resp:
+        with urllib.request.urlopen(req, timeout=OLLAMA_TIMEOUT) as resp:  # noqa: S310 -- scheme checked above
             data = json.loads(resp.read().decode("utf-8"))
     except Exception as e:
         return None, time.time() - t0, f"http_error: {e}"

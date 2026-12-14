@@ -45,6 +45,7 @@ if str(_HERE) not in sys.path:
 from nutribench_runner import (  # noqa: E402 -- must follow the sys.path insert above
     SPLIT_PATHS,
     TOLERANCE,
+    _validate_http_url,
     load_split,
     within_tolerance,
 )
@@ -102,8 +103,8 @@ def ollama_generate_cot(*, model: str, meal_description: str) -> tuple[dict | No
             "num_predict": 800,
         },
     }
-    url = f"{OLLAMA_BASE_URL}/api/generate"
-    req = urllib.request.Request(
+    url = _validate_http_url(f"{OLLAMA_BASE_URL}/api/generate")
+    req = urllib.request.Request(  # noqa: S310 -- scheme checked above
         url,
         data=json.dumps(body).encode("utf-8"),
         headers={"Content-Type": "application/json"},
@@ -111,7 +112,7 @@ def ollama_generate_cot(*, model: str, meal_description: str) -> tuple[dict | No
     )
     t0 = time.time()
     try:
-        with urllib.request.urlopen(req, timeout=OLLAMA_TIMEOUT) as resp:
+        with urllib.request.urlopen(req, timeout=OLLAMA_TIMEOUT) as resp:  # noqa: S310 -- scheme checked above
             data = json.loads(resp.read().decode("utf-8"))
     except Exception as e:
         return None, time.time() - t0, f"http_error: {e}"

@@ -45,7 +45,10 @@ _HERE = Path(__file__).resolve().parent
 if str(_HERE) not in sys.path:
     sys.path.insert(0, str(_HERE))
 
-from nutribench_runner import NB_RESPONSE_SCHEMA  # noqa: E402 -- must follow the sys.path insert above
+from nutribench_runner import (  # noqa: E402 -- must follow the sys.path insert above
+    NB_RESPONSE_SCHEMA,
+    _validate_http_url,
+)
 from nutribench_runner_cloud import (  # noqa: E402 -- must follow the sys.path insert above
     PROVIDERS,
     _maybe_init_llmobs,
@@ -67,14 +70,15 @@ def _ollama_call(*, base_url: str, model: str, meal: str) -> tuple[str, float]:
         "format": NB_RESPONSE_SCHEMA,
         "options": {"temperature": 0, "num_ctx": 2048, "num_predict": 200},
     }
-    req = urllib.request.Request(
-        f"{base_url.rstrip('/')}/api/generate",
+    url = _validate_http_url(f"{base_url.rstrip('/')}/api/generate")
+    req = urllib.request.Request(  # noqa: S310 -- scheme checked above
+        url,
         data=json.dumps(body).encode("utf-8"),
         headers={"Content-Type": "application/json"},
         method="POST",
     )
     t0 = time.time()
-    with urllib.request.urlopen(req, timeout=180) as resp:
+    with urllib.request.urlopen(req, timeout=180) as resp:  # noqa: S310 -- scheme checked above
         data = json.loads(resp.read().decode("utf-8"))
     return data.get("response") or "", time.time() - t0
 
