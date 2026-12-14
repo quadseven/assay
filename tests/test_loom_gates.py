@@ -765,6 +765,32 @@ def test_scrub_results_only_mutates_detail_and_finding_messages():
     assert raw[0]["findings"][0]["message"] == f"dropped 85% on {issue}"
 
 
+def test_scrub_results_leaves_ordinary_text_unchanged():
+    detail = "ordinary prose with 42 items, a bare # comment, a lone % sign, and a | pipe"
+    message = "check a | b with 100 retries, #note tag, and plain words"
+    raw = [
+        {
+            "case": "good-case",
+            "gate": "elder.scan",
+            "status": "passed",
+            "detail": detail,
+            "findings": [
+                {
+                    "severity": "low",
+                    "rule": "plain-rule",
+                    "file": "src/app.py",
+                    "line": 12,
+                    "message": message,
+                }
+            ],
+        }
+    ]
+    cleaned = replay.scrub_results(raw)
+    assert cleaned[0]["detail"] == detail
+    assert cleaned[0]["findings"][0]["message"] == message
+    assert cleaned == raw
+
+
 def test_payload_packs_scanner_bytes_and_omits_when_none(monkeypatch):
     monkeypatch.setattr(replay, "_add_archive", lambda *_a, **_k: None)
     scanner_data = b"#!/usr/bin/env python3\nprint('ok')\n"
