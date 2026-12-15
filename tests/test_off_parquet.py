@@ -618,3 +618,160 @@ def test_parameterized_queries_handle_sql_special_chars_in_path_and_query(monkey
     batched = off_parquet.search_many(["chef's roasted", "chef's wild"], k=5)
     assert [p.barcode for p in batched["chef's roasted"]] == ["5001"]
     assert [p.barcode for p in batched["chef's wild"]] == ["5002"]
+
+
+def test_retrieve_for_rows_batches_frozen_nutribench_csv_in_one_scan(monkeypatch, tmp_path):
+    import csv
+
+    import nutribench_runner_rag
+
+    csv_path = Path(__file__).resolve().parent.parent / "suites" / "nutrition" / "eval_prompts_nutribench.csv"
+    with csv_path.open(encoding="utf-8", newline="") as f:
+        descriptions = [row["meal_description"] for row in csv.DictReader(f)]
+    assert len(descriptions) == 30
+
+    parquet_file = tmp_path / "rich.parquet"
+    _write_rich_parquet(parquet_file)
+
+    real_con = duckdb.connect(":memory:")
+    counting_con = _CountingConnection(real_con)
+    monkeypatch.setattr(off_parquet, "PARQUET_PATH", parquet_file)
+    monkeypatch.setattr(off_parquet, "_connection", lambda: counting_con)
+
+    try:
+        off_parquet.clear_search_cache()
+        per_row = [nutribench_runner_rag.retrieve_for_row(desc) for desc in descriptions]
+        assert counting_con.execute_count == 30
+
+        off_parquet.clear_search_cache()
+        counting_con.execute_count = 0
+        batched = nutribench_runner_rag.retrieve_for_rows(descriptions)
+
+        assert counting_con.execute_count == 1
+        assert batched == per_row
+        assert any(candidates for candidates, _ in batched)
+    finally:
+        real_con.close()
+
+
+def test_main_uses_upfront_cross_row_batching(monkeypatch, tmp_path):
+    import sys
+
+    import nutribench_runner_rag
+
+    parquet_file = tmp_path / "rich.parquet"
+    _write_rich_parquet(parquet_file)
+
+    real_con = duckdb.connect(":memory:")
+    counting_con = _CountingConnection(real_con)
+    monkeypatch.setattr(off_parquet, "PARQUET_PATH", parquet_file)
+    monkeypatch.setattr(off_parquet, "_connection", lambda: counting_con)
+
+    rows = [
+        {
+            "meal_description": "100g fresh broccoli and 20g brown sugar",
+            "energy": 110.0,
+            "protein": 3.0,
+            "carb": 26.0,
+            "fat": 0.4,
+        },
+        {
+            "meal_description": "80g baby carrots and 50g garden peas",
+            "energy": 73.0,
+            "protein": 3.4,
+            "carb": 14.9,
+            "fat": 0.4,
+        },
+        {
+            "meal_description": "120g chicken rice bowl with sweet corn",
+            "energy": 250.0,
+            "protein": 18.0,
+            "carb": 30.0,
+            "fat": 5.0,
+        },
+    ]
+    seen_calls: list[tuple[str, list[str]]] = []
+
+    def _fake_generate(*, model: str, meal_description: str, candidates):
+        seen_calls.append((meal_description, [p.barcode for p in candidates]))
+        return {"energy": 100.0, "protein": 5.0, "carb": 15.0, "fat": 2.0}, 0.05, "{}"
+
+    monkeypatch.setattr(nutribench_runner_rag, "load_split", lambda split, max_rows: rows)
+    monkeypatch.setattr(nutribench_runner_rag, "ollama_generate_rag", _fake_generate)
+    monkeypatch.setattr(sys, "argv", ["nutribench_runner_rag.py", "--model", "test-model", "--max-rows", "3"])
+
+    try:
+        rc = nutribench_runner_rag.main()
+        assert rc == 0
+        assert counting_con.execute_count == 1
+        assert len(seen_calls) == 3
+        assert seen_calls[0][1] == ["2002", "2001"]
+        assert seen_calls[1][1] == ["2005", "2007"]
+        assert seen_calls[2][1] == ["2006", "2008"]
+    finally:
+        real_con.close()
+
+
+def test_retrieve_for_rows_chunks_above_cache_maxsize_without_eviction_rescans(monkeypatch, tmp_path):
+    import math
+
+    import nutribench_runner_rag
+
+    assert nutribench_runner_rag.BATCH_KEYWORD_CHUNK_SIZE < off_parquet.SEARCH_CACHE_MAXSIZE
+
+    nutr = [
+        {"name": "energy-kcal", "100g": 120.0},
+        {"name": "proteins", "100g": 4.0},
+        {"name": "carbohydrates", "100g": 20.0},
+        {"name": "fat", "100g": 2.0},
+    ]
+    # Include products matching the first and last synthetic tokens so we can
+    # verify an evicted early keyword still resolves from the run-local map.
+    records = [
+        ([{"lang": "en", "text": "tokaaaa special food"}], "BrandA", "6001", nutr),
+        ([{"lang": "en", "text": "tokazzz special food"}], "BrandZ", "6002", nutr),
+    ]
+    parquet_file = tmp_path / "chunk_test.parquet"
+    _write_custom_parquet(parquet_file, records)
+
+    real_con = duckdb.connect(":memory:")
+    counting_con = _CountingConnection(real_con)
+    monkeypatch.setattr(off_parquet, "PARQUET_PATH", parquet_file)
+    monkeypatch.setattr(off_parquet, "_connection", lambda: counting_con)
+
+    # Generate 1,100 unique alphabetic tokens (> SEARCH_CACHE_MAXSIZE = 1024),
+    # then repeat the very first token in an extra final row.
+    alphabet = "abcdefghijklmnopqrstuvwxyz"
+    tokens = [
+        f"tok{alphabet[(i // 676) % 26]}{alphabet[(i // 26) % 26]}{alphabet[i % 26]}a" for i in range(1100)
+    ]
+    tokens[0] = "tokaaaa"
+    tokens[-1] = "tokazzz"
+    descriptions = [*tokens, "tokaaaa"]
+
+    chunk_size = nutribench_runner_rag.BATCH_KEYWORD_CHUNK_SIZE
+    expected_scans = math.ceil(len(tokens) / chunk_size)
+
+    try:
+        results = nutribench_runner_rag.retrieve_for_rows(descriptions, chunk_size=chunk_size)
+
+        assert counting_con.execute_count == expected_scans == 3
+        assert off_parquet.search_cache_info().currsize == off_parquet.SEARCH_CACHE_MAXSIZE
+        # First, last unique, and final repeated-evicted rows all resolve with zero extra scans.
+        got = (
+            len(results),
+            tuple(p.barcode for p in results[0][0]),
+            tuple(p.barcode for p in results[-2][0]),
+            tuple(p.barcode for p in results[-1][0]),
+        )
+        assert got == (len(descriptions), ("6001",), ("6002",), ("6001",))
+    finally:
+        real_con.close()
+
+
+def test_retrieve_for_rows_empty_and_invalid_chunk_size():
+    import nutribench_runner_rag
+
+    assert nutribench_runner_rag.retrieve_for_rows([]) == []
+    with pytest.raises(ValueError, match="chunk_size must be positive"):
+        nutribench_runner_rag.retrieve_for_rows(["chicken"], chunk_size=0)
