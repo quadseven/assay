@@ -380,10 +380,18 @@ def _scan_local_ascii(state: _FileScanState, entry: _ScanEntry, search_text: str
 
 
 def _scan_filter(state: _FileScanState, entry: _ScanEntry, search_text: str) -> None:
-    if not any(anchor in search_text for anchor in entry.anchors):
-        return
-    assert entry.rx is not None
-    _scan_lines_with_regex(state, entry, entry.rx)
+    rx = entry.rx
+    assert rx is not None
+    checked_lines: set[int] = set()
+    for anchor in entry.anchors:
+        start = 0
+        while (pos := search_text.find(anchor, start)) != -1:
+            _, starts = state.ensure_lines()
+            line_idx = bisect.bisect_right(starts, pos) - 1
+            if line_idx not in checked_lines:
+                checked_lines.add(line_idx)
+                _confirm_anchored_hit(state, entry, rx, pos)
+            start = pos + 1
 
 
 def _confirm_anchored_hit(state: _FileScanState, entry: _ScanEntry, rx: re.Pattern[str], pos: int) -> None:
