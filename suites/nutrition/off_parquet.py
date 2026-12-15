@@ -186,6 +186,7 @@ def _execute_single_query(parquet_path: str, normalized_query: str, k: int) -> t
           AND list_bool_or(list_transform(product_name, x -> contains(lower(coalesce(x.text, '')), ?)))
           AND nutriments IS NOT NULL
           AND len(nutriments) > 0
+        ORDER BY code, product_name, brands
         LIMIT ?
     """
     # Pull a buffer larger than k, since some rows will fail nutrient
@@ -205,12 +206,11 @@ def _execute_batch_query(
     sql = """
         WITH name_matched AS MATERIALIZED (
             SELECT
-                file_row_number,
                 product_name,
                 brands,
                 code,
                 nutriments
-            FROM read_parquet(?, file_row_number=true)
+            FROM read_parquet(?)
             WHERE product_name IS NOT NULL
               AND len(product_name) > 0
               AND list_bool_or(list_transform(
@@ -226,7 +226,6 @@ def _execute_batch_query(
         expanded AS (
             SELECT
                 q.q_idx,
-                m.file_row_number,
                 m.product_name,
                 m.brands,
                 m.code,
@@ -242,8 +241,8 @@ def _execute_batch_query(
         )
         SELECT q_idx, product_name, brands, code, nutriments
         FROM expanded
-        QUALIFY row_number() OVER (PARTITION BY q_idx ORDER BY file_row_number) <= ?
-        ORDER BY q_idx, file_row_number
+        QUALIFY row_number() OVER (PARTITION BY q_idx ORDER BY code, product_name, brands) <= ?
+        ORDER BY q_idx, code, product_name, brands
     """
     params: list[object] = [
         parquet_path,

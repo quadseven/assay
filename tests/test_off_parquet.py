@@ -521,3 +521,100 @@ def test_nutrition_readme_has_no_stale_setup_references():
     assert "OFF_PARQUET_PATH" in readme
     assert "uv sync --extra llmobs" in readme
     assert "uv run --extra llmobs" in readme
+
+
+def _write_custom_parquet(path: Path, records: list[tuple]) -> None:
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            """
+            CREATE TABLE items (
+                product_name STRUCT(lang VARCHAR, text VARCHAR)[],
+                brands VARCHAR,
+                code VARCHAR,
+                nutriments STRUCT(name VARCHAR, "100g" DOUBLE)[]
+            )
+            """
+        )
+        con.executemany("INSERT INTO items VALUES (?, ?, ?, ?)", records)
+        con.table("items").write_parquet(str(path))
+    finally:
+        con.close()
+
+
+def test_search_and_search_many_order_deterministically_regardless_of_row_order(monkeypatch, tmp_path):
+    nutr = [
+        {"name": "energy-kcal", "100g": 150.0},
+        {"name": "proteins", "100g": 12.0},
+        {"name": "carbohydrates", "100g": 10.0},
+        {"name": "fat", "100g": 5.0},
+    ]
+    # Include distinct codes, tied codes with different names, tied codes+names
+    # with different brands, and NULL code to exercise full tie-breaking.
+    records = [
+        ([{"lang": "en", "text": "Chicken Zeta"}], "BrandZ", "2002", nutr),
+        ([{"lang": "en", "text": "Chicken Beta"}], "BrandB", "1001", nutr),
+        ([{"lang": "en", "text": "Chicken Alpha"}], "BrandC", "1001", nutr),
+        ([{"lang": "en", "text": "Chicken Alpha"}], "BrandA", "1001", nutr),
+        ([{"lang": "en", "text": "Chicken NullCode"}], "BrandN", None, nutr),
+        ([{"lang": "en", "text": "Chicken Gamma"}], "BrandG", "1002", nutr),
+        ([{"lang": "en", "text": "Rice Bowl B"}], "GrainB", "3002", nutr),
+        ([{"lang": "en", "text": "Rice Bowl A"}], "GrainA", "3001", nutr),
+    ]
+    forward_parquet = tmp_path / "forward.parquet"
+    reversed_parquet = tmp_path / "reversed.parquet"
+    _write_custom_parquet(forward_parquet, records)
+    _write_custom_parquet(reversed_parquet, list(reversed(records)))
+
+    expected_all_chicken = [
+        ("1001", "Chicken Alpha", "BrandA"),
+        ("1001", "Chicken Alpha", "BrandC"),
+        ("1001", "Chicken Beta", "BrandB"),
+        ("1002", "Chicken Gamma", "BrandG"),
+        ("2002", "Chicken Zeta", "BrandZ"),
+        ("", "Chicken NullCode", "BrandN"),
+    ]
+
+    for k in (2, 10):
+        monkeypatch.setattr(off_parquet, "PARQUET_PATH", forward_parquet)
+        off_parquet.clear_search_cache()
+        fwd_single = off_parquet.search("chicken", k=k)
+        off_parquet.clear_search_cache()
+        fwd_batch = off_parquet.search_many(["chicken", "rice"], k=k)
+
+        monkeypatch.setattr(off_parquet, "PARQUET_PATH", reversed_parquet)
+        off_parquet.clear_search_cache()
+        rev_single = off_parquet.search("chicken", k=k)
+        off_parquet.clear_search_cache()
+        rev_batch = off_parquet.search_many(["chicken", "rice"], k=k)
+
+        assert fwd_single == rev_single
+        assert fwd_batch == rev_batch
+        assert fwd_batch["chicken"] == fwd_single
+        assert [(p.barcode, p.name, p.brand) for p in fwd_single] == expected_all_chicken[:k]
+        assert [p.barcode for p in fwd_batch["rice"]] == ["3001", "3002"][:k]
+
+
+def test_parameterized_queries_handle_sql_special_chars_in_path_and_query(monkeypatch, tmp_path):
+    nutr = [
+        {"name": "energy-kcal", "100g": 220.0},
+        {"name": "proteins", "100g": 18.0},
+        {"name": "carbohydrates", "100g": 12.0},
+        {"name": "fat", "100g": 8.0},
+    ]
+    records = [
+        ([{"lang": "en", "text": "Chef's Roasted Chicken"}], "Kitchen's Best", "5001", nutr),
+        ([{"lang": "en", "text": "Chef's Wild Rice"}], "Grain's Co", "5002", nutr),
+    ]
+    special_path = tmp_path / "food's_sample'; DROP TABLE items;--.parquet"
+    _write_custom_parquet(special_path, records)
+    monkeypatch.setattr(off_parquet, "PARQUET_PATH", special_path)
+
+    single = off_parquet.search("chef's roasted", k=5)
+    assert [p.barcode for p in single] == ["5001"]
+    assert single[0].name == "Chef's Roasted Chicken"
+
+    off_parquet.clear_search_cache()
+    batched = off_parquet.search_many(["chef's roasted", "chef's wild"], k=5)
+    assert [p.barcode for p in batched["chef's roasted"]] == ["5001"]
+    assert [p.barcode for p in batched["chef's wild"]] == ["5002"]
