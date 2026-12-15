@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import logging
 import os
 import threading
 import urllib.parse
@@ -16,6 +17,7 @@ from collections.abc import Callable
 from typing import Any
 
 DEFAULT_TIMEOUT = 120
+_LOG = logging.getLogger(__name__)
 
 # The steering text sent with every prompt is capped: a whole fleet tree does
 # not fit a small context, and the case's own checks already name the files
@@ -140,7 +142,7 @@ class HttpConnectionPool:
         try:
             conn.close()
         except Exception:  # noqa: BLE001 - best-effort socket cleanup
-            pass
+            _LOG.debug("ignoring error closing pooled HTTP connection", exc_info=True)
 
     def post(
         self,
@@ -199,7 +201,7 @@ class HttpConnectionPool:
             try:
                 conn.close()
             except Exception:  # noqa: BLE001 - best-effort socket cleanup
-                pass
+                _LOG.debug("ignoring error closing pooled HTTP connection", exc_info=True)
 
 
 def _post(url: str, payload: dict[str, Any], headers: dict[str, str], timeout: int) -> dict[str, Any]:

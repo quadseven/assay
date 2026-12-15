@@ -11,6 +11,7 @@ from __future__ import annotations
 import gc
 import http.client
 import json
+import logging
 import os
 import threading
 import time
@@ -645,3 +646,32 @@ def test_http_connection_pool_closes_all_connections_cleanly_on_exit():
 
     resource_warnings = [w for w in caught if issubclass(w.category, ResourceWarning)]
     assert resource_warnings == []
+
+
+def test_http_connection_pool_logs_close_errors_at_debug(caplog):
+    closed: list[str] = []
+
+    class _FlakyConn:
+        def __init__(self, name: str, fail: bool) -> None:
+            self.name = name
+            self.fail = fail
+
+        def close(self) -> None:
+            closed.append(self.name)
+            if self.fail:
+                raise OSError("socket already closed")
+
+    pool = fs_engine.HttpConnectionPool()
+    evict_conn = _FlakyConn("evict", fail=True)
+    bad_conn = _FlakyConn("bad", fail=True)
+    good_conn = _FlakyConn("good", fail=False)
+    conns: dict[fs_engine._PoolKey, object] = {("http", "127.0.0.1", 80, 5): evict_conn}
+    pool._all_conns.update([evict_conn, bad_conn, good_conn])  # type: ignore[arg-type]
+
+    with caplog.at_level(logging.DEBUG, logger=fs_engine.__name__):
+        pool._evict(conns, ("http", "127.0.0.1", 80, 5), evict_conn)  # type: ignore[arg-type]
+        pool.close()
+
+    assert set(closed) == {"evict", "bad", "good"}
+    assert len(caplog.records) == 2
+    assert all("ignoring error closing pooled HTTP connection" in r.message for r in caplog.records)
