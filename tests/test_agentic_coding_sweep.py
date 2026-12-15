@@ -484,6 +484,7 @@ class TestParallelWorkerSweepAndResume(unittest.TestCase):
 
             def tracked_end():
                 end_calls.append(worker_id)
+                gate.set()
                 return orig_end()
 
             def tracked_close():
@@ -501,7 +502,6 @@ class TestParallelWorkerSweepAndResume(unittest.TestCase):
             with started_lock:
                 started.append(task["name"])
             if task["name"] == "alpha":
-                gate.set()
                 if mode == "proxy_busy":
                     raise runner.ProxyBusy("handler still alive")
                 if mode == "mismatched":
@@ -534,6 +534,8 @@ class TestParallelWorkerSweepAndResume(unittest.TestCase):
             )
         self.assertEqual(rc, 3)
         self.assertFalse(out.exists())
+        self.assertIn("alpha", started)
+        self.assertLessEqual(set(started), {"alpha", "beta"})
         self.assertEqual(len(created_proxies), 2)
         self.assertIn(0, end_calls)
         self.assertIn(1, end_calls)
