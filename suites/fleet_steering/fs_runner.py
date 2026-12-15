@@ -74,7 +74,7 @@ def collect_roots(roots: list[Path]) -> list[fs_grade.File]:
     return files
 
 
-def context_for(case: dict, index: list[fs_grade.File]) -> str:
+def context_for(case: dict, index: list[fs_grade.File] | fs_grade.FileIndex) -> str:
     seen: set[tuple[str, str]] = set()
     chunks: list[str] = []
     for check in case["checks"]:
@@ -93,7 +93,7 @@ def context_for(case: dict, index: list[fs_grade.File]) -> str:
 
 def _run_live_case(
     case: dict,
-    index: list[fs_grade.File],
+    index: list[fs_grade.File] | fs_grade.FileIndex,
     args: argparse.Namespace,
     key: str | None,
     transport: Callable[..., dict],
@@ -116,20 +116,24 @@ def _run_live_case(
     return case["id"], fs_grade.grade_answer(case, reply)
 
 
-def run_live(cases: list[dict], index: list[fs_grade.File], args: argparse.Namespace) -> dict[str, list]:
+def run_live(
+    cases: list[dict], index: list[fs_grade.File] | fs_grade.FileIndex, args: argparse.Namespace
+) -> dict[str, list]:
     key = fs_engine.key_from_env(args.engine_key_env)
     live_cases = [case for case in cases if case.get("answer")]
     if not live_cases:
         return {}
+    file_index = index if isinstance(index, fs_grade.FileIndex) else fs_grade.FileIndex(index)
     jobs = max(1, int(getattr(args, "jobs", 4)))
     with fs_engine.HttpConnectionPool() as pool:
         if jobs == 1 or len(live_cases) == 1:
-            pairs = [_run_live_case(case, index, args, key, pool.post) for case in live_cases]
+            pairs = [_run_live_case(case, file_index, args, key, pool.post) for case in live_cases]
         else:
             workers = min(jobs, len(live_cases))
             with ThreadPoolExecutor(max_workers=workers) as executor:
                 futures = [
-                    executor.submit(_run_live_case, case, index, args, key, pool.post) for case in live_cases
+                    executor.submit(_run_live_case, case, file_index, args, key, pool.post)
+                    for case in live_cases
                 ]
                 pairs = [future.result() for future in futures]
     return dict(pairs)
@@ -291,7 +295,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         print("at least one --root is required to grade the steering tree", file=sys.stderr)
         return 2
-    index = collect_roots(args.root)
+    index = fs_grade.FileIndex(collect_roots(args.root))
     results = fs_grade.grade_cases(cases, index)
 
     if args.engine_url:
