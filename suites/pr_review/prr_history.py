@@ -33,6 +33,7 @@ _TOOLS = str(Path(__file__).resolve().parents[2] / "tools")
 if _TOOLS not in sys.path:
     sys.path.insert(0, _TOOLS)
 
+import elder_verdict  # noqa: E402
 import gh_client  # noqa: E402
 
 BOT = "grug-tribe[bot]"
@@ -97,7 +98,7 @@ def pick_verdict(check_runs: list[dict]) -> dict | None:
         "completed_at": first["completed_at"],
         "conclusion": first["conclusion"],
         "title": title[:160],
-        "degraded": "degraded" in title.lower(),
+        "degraded": elder_verdict.is_degraded_title(title),
     }
 
 

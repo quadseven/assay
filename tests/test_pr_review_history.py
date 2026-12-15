@@ -78,6 +78,64 @@ def test_pick_verdict_takes_the_first_concluded_elder_run():
     assert v["completed_at"] == "2026-11-01T00:05:00Z" and v["degraded"]
 
 
+def test_pick_verdict_classifies_production_degraded_and_valid_titles():
+    degraded_titles = [
+        "Living Hunt 7491e36c..963ab9eb - WARN Grug eyes clouded (no_diff)",
+        "WARN Grug eyes clouded (all_failed)",
+        "Living Hunt da4e2dd1..3dc4ce89 - WARN Grug eyes clouded (no_diff)",
+        "Living Hunt 12b93e5c..34cfbe51 - WARN Elder review coverage partial",
+        "Living Hunt 01711f93..c3606586 - WARN Grug eyes clouded (parse_failed)",
+        "WARN Grug eyes clouded (parse_failed)",
+        "Living Hunt 8718a93d..4865950b - WARN Elder review coverage partial",
+        "Living Hunt 3dc608cd..5720ab89 - WARN Elder review coverage partial",
+        "Degraded review (timeout): not a verdict",
+    ]
+    for title in degraded_titles:
+        v = h.pick_verdict([_run(conclusion="neutral", title=title)])
+        assert v is not None and v["degraded"] is True, title
+
+    valid_cases = [
+        ("neutral", "\U0001faa8 Grug found 4 omens (from the Cave)"),
+        ("success", "Elder clear - no markings"),
+        ("success", "Elder markings - 0 blocking, 3 total"),
+        (
+            "success",
+            "Living Hunt f6a97638..70d71031 - Elder markings - 0 blocking, 1 total; 6 earlier finding(s) still open (0 high/critical)",
+        ),
+    ]
+    for conclusion, title in valid_cases:
+        v = h.pick_verdict([_run(conclusion=conclusion, title=title)])
+        assert v is not None and v["degraded"] is False, title
+
+
+def test_rescore_fails_on_stale_degraded_case_and_passes_on_updated_baseline(tmp_path, capsys):
+    import json
+
+    import prr_runner as runner
+
+    baseline = runner.RESULTS / "2026-11-16-94ca4c9.json"
+    assert runner.rescore(baseline) == 0
+    stored = json.loads(baseline.read_text(encoding="utf-8"))
+    summary = stored["summary"]["public"]["all"]
+    assert summary["bug_cases"] == 16
+    assert summary["clean_cases"] == 15
+    assert summary["catch_rate"] == 0.0625
+    assert summary["false_positives_on_clean"] == 5
+    assert summary["not_scored"]["error"] == 8
+
+    # Mutate a degraded case back to status="scored" to simulate a stale baseline.
+    stale = json.loads(baseline.read_text(encoding="utf-8"))
+    degraded_case = next(c for c in stale["cases"] if c["id"] == "mod-overseer-99")
+    degraded_case["status"] = "scored"
+    degraded_case["verdict"]["degraded"] = False
+    stale_path = tmp_path / "stale.json"
+    stale_path.write_text(json.dumps(stale, indent=1) + "\n", encoding="utf-8")
+
+    capsys.readouterr()
+    assert runner.rescore(stale_path) == 1
+    assert "mod-overseer-99" in capsys.readouterr().err
+
+
 def test_pick_verdict_is_none_with_no_elder_run():
     assert h.pick_verdict([_run(name="Grug - Guard")]) is None
 

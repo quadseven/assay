@@ -12,65 +12,69 @@
  "summary": {
   "public": {
    "all": {
-    "bug_cases": 19,
-    "clean_cases": 20,
-    "defects": 19,
+    "bug_cases": 16,
+    "clean_cases": 15,
+    "defects": 16,
     "caught": 1,
-    "catch_rate": 0.0526,
-    "line_defects": 6,
+    "catch_rate": 0.0625,
+    "line_defects": 5,
     "line_caught": 1,
-    "line_catch_rate": 0.1667,
-    "false_positives_on_clean": 7,
-    "false_positives_per_clean_pr": 0.35,
-    "clean_prs_with_any_false_positive": 6,
+    "line_catch_rate": 0.2,
+    "false_positives_on_clean": 5,
+    "false_positives_per_clean_pr": 0.3333,
+    "clean_prs_with_any_false_positive": 4,
     "unmatched_findings_on_bug_cases": 16,
-    "median_time_to_verdict_s": 87,
-    "p90_time_to_verdict_s": 954,
+    "median_time_to_verdict_s": 81,
+    "p90_time_to_verdict_s": 721,
     "not_scored": {
-     "unreviewed": 11
+     "unreviewed": 11,
+     "error": 8
     }
    },
    "by_scope": {
     "clean": {
      "bug_cases": 0,
-     "clean_cases": 20,
+     "clean_cases": 15,
      "defects": 0,
      "caught": 0,
      "catch_rate": null,
      "line_defects": 0,
      "line_caught": 0,
      "line_catch_rate": null,
-     "false_positives_on_clean": 7,
-     "false_positives_per_clean_pr": 0.35,
-     "clean_prs_with_any_false_positive": 6,
+     "false_positives_on_clean": 5,
+     "false_positives_per_clean_pr": 0.3333,
+     "clean_prs_with_any_false_positive": 4,
      "unmatched_findings_on_bug_cases": 0,
-     "median_time_to_verdict_s": 132,
-     "p90_time_to_verdict_s": 1214,
-     "not_scored": {}
+     "median_time_to_verdict_s": 87,
+     "p90_time_to_verdict_s": 721,
+     "not_scored": {
+      "error": 5
+     }
     },
     "lines": {
-     "bug_cases": 6,
+     "bug_cases": 5,
      "clean_cases": 0,
-     "defects": 6,
+     "defects": 5,
      "caught": 1,
-     "catch_rate": 0.1667,
-     "line_defects": 6,
+     "catch_rate": 0.2,
+     "line_defects": 5,
      "line_caught": 1,
-     "line_catch_rate": 0.1667,
+     "line_catch_rate": 0.2,
      "false_positives_on_clean": 0,
      "false_positives_per_clean_pr": null,
      "clean_prs_with_any_false_positive": 0,
      "unmatched_findings_on_bug_cases": 16,
-     "median_time_to_verdict_s": 85,
+     "median_time_to_verdict_s": 104,
      "p90_time_to_verdict_s": 1061,
      "not_scored": {
-      "unreviewed": 10
+      "unreviewed": 10,
+      "error": 1
      }
     },
     "pr": {
-     "bug_cases": 13,
+     "bug_cases": 11,
      "clean_cases": 0,
-     "defects": 13,
+     "defects": 11,
      "caught": 0,
      "catch_rate": 0.0,
      "line_defects": 0,
@@ -83,7 +87,8 @@
      "median_time_to_verdict_s": 59,
      "p90_time_to_verdict_s": 233,
      "not_scored": {
-      "unreviewed": 1
+      "unreviewed": 1,
+      "error": 2
      }
     }
    }
@@ -486,22 +491,17 @@
    "repo": "quadseven/mod-overseer",
    "pr": 99,
    "kind": "bug",
-   "status": "scored",
+   "status": "error",
    "findings": [],
    "verdict": {
     "completed_at": "2026-08-30T19:14:22Z",
     "conclusion": "neutral",
     "title": "Living Hunt 7491e36c..963ab9eb - WARN Grug eyes clouded (no_diff)",
-    "degraded": false
+    "degraded": true
    },
    "pushed_at": "2026-08-30T19:14:05Z",
-   "verdict_seconds": 17,
-   "caught": [],
-   "missed": [
-    "d1"
-   ],
-   "false_positives": 0,
-   "below_threshold": 0
+   "verdict_seconds": null,
+   "error": "degraded: Living Hunt 7491e36c..963ab9eb - WARN Grug eyes clouded (no_diff)"
   },
   {
    "id": "mod-overseer-162",
@@ -900,32 +900,17 @@
    "repo": "quadseven/wow-overseer",
    "pr": 1079,
    "kind": "bug",
-   "status": "scored",
-   "findings": [
-    {
-     "path": "bridge.py",
-     "line": 19196,
-     "severity": "medium",
-     "category": "robustness",
-     "rule": "unbounded-growth",
-     "outdated": false,
-     "commit": "4461aac25518"
-    }
-   ],
+   "status": "error",
+   "findings": [],
    "verdict": {
     "completed_at": "2026-10-16T12:27:07Z",
     "conclusion": "neutral",
     "title": "WARN Grug eyes clouded (all_failed)",
-    "degraded": false
+    "degraded": true
    },
    "pushed_at": "2026-10-16T12:25:25Z",
-   "verdict_seconds": 102,
-   "caught": [],
-   "missed": [
-    "d1"
-   ],
-   "false_positives": 0,
-   "below_threshold": 0
+   "verdict_seconds": null,
+   "error": "degraded: WARN Grug eyes clouded (all_failed)"
   },
   {
    "id": "wow-overseer-1160",
@@ -1039,22 +1024,17 @@
    "repo": "quadseven/zippie",
    "pr": 211,
    "kind": "bug",
-   "status": "scored",
+   "status": "error",
    "findings": [],
    "verdict": {
     "completed_at": "2026-10-15T12:35:16Z",
     "conclusion": "neutral",
     "title": "Living Hunt da4e2dd1..3dc4ce89 - WARN Grug eyes clouded (no_diff)",
-    "degraded": false
+    "degraded": true
    },
    "pushed_at": "2026-10-15T12:35:01Z",
-   "verdict_seconds": 15,
-   "caught": [],
-   "missed": [
-    "d1"
-   ],
-   "false_positives": 0,
-   "below_threshold": 0
+   "verdict_seconds": null,
+   "error": "degraded: Living Hunt da4e2dd1..3dc4ce89 - WARN Grug eyes clouded (no_diff)"
   },
   {
    "id": "grug-897",
@@ -1111,50 +1091,34 @@
    "repo": "quadseven/grug",
    "pr": 938,
    "kind": "clean",
-   "status": "scored",
+   "status": "error",
    "findings": [],
    "verdict": {
     "completed_at": "2026-09-12T12:42:34Z",
     "conclusion": "neutral",
     "title": "Living Hunt 12b93e5c..34cfbe51 - WARN Elder review coverage partial",
-    "degraded": false
+    "degraded": true
    },
    "pushed_at": "2026-09-12T12:34:55Z",
-   "verdict_seconds": 459,
-   "caught": [],
-   "missed": [],
-   "false_positives": 0,
-   "below_threshold": 0
+   "verdict_seconds": null,
+   "error": "degraded: Living Hunt 12b93e5c..34cfbe51 - WARN Elder review coverage partial"
   },
   {
    "id": "grug-949",
    "repo": "quadseven/grug",
    "pr": 949,
    "kind": "clean",
-   "status": "scored",
-   "findings": [
-    {
-     "path": "services/_shared/github_app_auth/__init__.py",
-     "line": 210,
-     "severity": "high",
-     "category": "general",
-     "rule": "lint-security",
-     "outdated": true,
-     "commit": "01711f93fba0"
-    }
-   ],
+   "status": "error",
+   "findings": [],
    "verdict": {
     "completed_at": "2026-09-12T13:46:21Z",
     "conclusion": "neutral",
     "title": "Living Hunt 01711f93..c3606586 - WARN Grug eyes clouded (parse_failed)",
-    "degraded": false
+    "degraded": true
    },
    "pushed_at": "2026-09-12T13:46:06Z",
-   "verdict_seconds": 15,
-   "caught": [],
-   "missed": [],
-   "false_positives": 1,
-   "below_threshold": 0
+   "verdict_seconds": null,
+   "error": "degraded: Living Hunt 01711f93..c3606586 - WARN Grug eyes clouded (parse_failed)"
   },
   {
    "id": "mod-overseer-49",
@@ -1370,20 +1334,17 @@
    "repo": "quadseven/wow-overseer",
    "pr": 369,
    "kind": "clean",
-   "status": "scored",
+   "status": "error",
    "findings": [],
    "verdict": {
     "completed_at": "2026-09-27T18:12:28Z",
     "conclusion": "neutral",
     "title": "WARN Grug eyes clouded (parse_failed)",
-    "degraded": false
+    "degraded": true
    },
    "pushed_at": "2026-09-27T18:09:53Z",
-   "verdict_seconds": 155,
-   "caught": [],
-   "missed": [],
-   "false_positives": 0,
-   "below_threshold": 0
+   "verdict_seconds": null,
+   "error": "degraded: WARN Grug eyes clouded (parse_failed)"
   },
   {
    "id": "wow-overseer-389",
@@ -1489,50 +1450,34 @@
    "repo": "quadseven/zippie",
    "pr": 34,
    "kind": "clean",
-   "status": "scored",
-   "findings": [
-    {
-     "path": "travel/bond-agent/zippie/agent.py",
-     "line": 3032,
-     "severity": "medium",
-     "category": "general",
-     "rule": "high-complexity",
-     "outdated": false,
-     "commit": "4865950b8a10"
-    }
-   ],
+   "status": "error",
+   "findings": [],
    "verdict": {
     "completed_at": "2026-08-30T16:46:31Z",
     "conclusion": "neutral",
     "title": "Living Hunt 8718a93d..4865950b - WARN Elder review coverage partial",
-    "degraded": false
+    "degraded": true
    },
    "pushed_at": "2026-08-30T16:26:17Z",
-   "verdict_seconds": 1214,
-   "caught": [],
-   "missed": [],
-   "false_positives": 1,
-   "below_threshold": 0
+   "verdict_seconds": null,
+   "error": "degraded: Living Hunt 8718a93d..4865950b - WARN Elder review coverage partial"
   },
   {
    "id": "zippie-42",
    "repo": "quadseven/zippie",
    "pr": 42,
    "kind": "clean",
-   "status": "scored",
+   "status": "error",
    "findings": [],
    "verdict": {
     "completed_at": "2026-09-04T22:22:52Z",
     "conclusion": "neutral",
     "title": "Living Hunt 3dc608cd..5720ab89 - WARN Elder review coverage partial",
-    "degraded": false
+    "degraded": true
    },
    "pushed_at": "2026-09-04T22:09:34Z",
-   "verdict_seconds": 798,
-   "caught": [],
-   "missed": [],
-   "false_positives": 0,
-   "below_threshold": 0
+   "verdict_seconds": null,
+   "error": "degraded: Living Hunt 3dc608cd..5720ab89 - WARN Elder review coverage partial"
   }
  ]
 }

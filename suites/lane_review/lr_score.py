@@ -9,9 +9,17 @@ finding at all (what a lane must answer before its pull request can land).
 from __future__ import annotations
 
 import re
+import sys
 from collections import Counter
 from collections.abc import Iterable
 from dataclasses import dataclass, field
+from pathlib import Path
+
+_TOOLS = str(Path(__file__).resolve().parents[2] / "tools")
+if _TOOLS not in sys.path:
+    sys.path.insert(0, _TOOLS)
+
+import elder_verdict  # noqa: E402
 
 BLOCKING = frozenset({"high", "critical"})
 _CLEAR_RE = re.compile(r"\bclear\b")
@@ -145,14 +153,23 @@ def score(verdicts: Iterable[Verdict]) -> Score:
 def live_verdict(fixture: dict) -> Verdict:
     """Elder's own verdict at merge, from the check run the corpus recorded:
     a failure conclusion blocked; a title that does not say "no markings"
-    flagged. A fixture with no recorded run is an error, not a pass."""
+    flagged. A fixture with no recorded run or a degraded check-run title is
+    an error, not a pass."""
     live = fixture.get("elder_live") or {}
     conclusion = live.get("conclusion")
     if not conclusion:
         return Verdict(
             fixture["id"], fixture["label"], tuple(fixture.get("classes", ())), error="no live run"
         )
-    title = (live.get("title") or "").lower()
+    raw_title = live.get("title") or ""
+    if elder_verdict.is_degraded_title(raw_title):
+        return Verdict(
+            fixture["id"],
+            fixture["label"],
+            tuple(fixture.get("classes", ())),
+            error=f"degraded: {raw_title}",
+        )
+    title = raw_title.lower()
     findings: tuple[tuple[str, str], ...] = ()
     if conclusion == "failure":
         findings = (("live", "high"),)
