@@ -442,6 +442,73 @@ class PatternAnchorsAndParity(unittest.TestCase):
             [f[:3] for f in anchored_actual],
         )
 
+    def test_tailnet_filter_mode_parity_across_anchors_case_and_multi_hits(self):
+        ts_hit = CONTROLS["tailnet-domain"]
+        ts_anchor, tailnet_anchor = next(
+            spec.anchors for (name, _), spec in leakscan.PATTERN_ANCHORS.items() if name == "tailnet-domain"
+        )
+        content = "\n".join(
+            [
+                "clean example.com 192.0.2.1",
+                f"bare {ts_anchor} and {tailnet_anchor} and {ts_anchor}",
+                f"upper: {ts_hit.upper()}",
+                f"bare {ts_anchor} before {ts_hit} and {ts_hit}",
+                f"subdomain: demo{tailnet_anchor}example",
+                f"bare {tailnet_anchor} then DEMO{tailnet_anchor.upper()}EXAMPLE",
+                f"bare {ts_anchor} then node{tailnet_anchor}org",
+            ]
+        )
+        (self.root / "tailnet.txt").write_text(content + "\n", encoding="utf-8")
+
+        expected = _reference_scan_tree(self.root, leakscan.PATTERNS)
+        actual = leakscan.scan_tree(self.root, leakscan.PATTERNS)
+        self.assertEqual(expected, actual)
+        self.assertEqual(
+            [
+                ("tailnet-domain", "tailnet.txt", 3),
+                ("tailnet-domain", "tailnet.txt", 4),
+                ("tailnet-domain", "tailnet.txt", 5),
+                ("tailnet-domain", "tailnet.txt", 6),
+                ("tailnet-domain", "tailnet.txt", 7),
+            ],
+            [f[:3] for f in actual],
+        )
+
+    def test_filter_mode_confirms_only_anchor_hit_lines_without_full_file_rescan(self):
+        ts_hit = CONTROLS["tailnet-domain"]
+        lines = (
+            ["clean example.com 192.0.2.1"] * 50 + [f"hit {ts_hit}"] + ["clean example.com 192.0.2.1"] * 50
+        )
+        (self.root / "multiline.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+        with mock.patch.object(
+            leakscan,
+            "_scan_lines_with_regex",
+            side_effect=AssertionError("filter mode must not rescan the full file"),
+        ):
+            findings = leakscan.scan_tree(self.root, leakscan.PATTERNS)
+
+        self.assertEqual([("tailnet-domain", "multiline.txt", 51)], [f[:3] for f in findings])
+
+    def test_filter_mode_checks_repeated_false_positive_anchors_once_per_line(self):
+        ts_anchor, tailnet_anchor = next(
+            spec.anchors for (name, _), spec in leakscan.PATTERN_ANCHORS.items() if name == "tailnet-domain"
+        )
+        (self.root / "repeated.txt").write_text(
+            f"{ts_anchor} {ts_anchor} {ts_anchor} {tailnet_anchor} {tailnet_anchor}\n",
+            encoding="utf-8",
+        )
+
+        with mock.patch.object(
+            leakscan,
+            "_confirm_anchored_hit",
+            wraps=leakscan._confirm_anchored_hit,
+        ) as confirm_spy:
+            findings = leakscan.scan_tree(self.root, leakscan.PATTERNS, {"tailnet-domain"})
+
+        self.assertEqual([], findings)
+        self.assertEqual(1, confirm_spy.call_count)
+
 
 if __name__ == "__main__":
     unittest.main()
