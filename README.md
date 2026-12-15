@@ -66,7 +66,7 @@ runs that support its default-model row.
 | Suite | What it asks |
 |---|---|
 | [`suites/agentic_coding/`](suites/agentic_coding/) | Can a model work a real backlog ticket unattended? The current catalog contains 9 tasks, each with a hidden test, and a contained runner. |
-| [`suites/spark_serving/`](suites/spark_serving/) | Does a served model hold `json_object`, `tool_calling` and `vision`, and how fast does it decode? |
+| [`suites/spark_serving/`](suites/spark_serving/) | Does a served model hold `json_object`, `tool_calling`, `vision` and `context`, and how fast does it decode? |
 | [`suites/nutrition/`](suites/nutrition/) | NutriBench macro extraction: base, RAG, chain-of-thought and cloud arms. |
 | [`suites/persona_chat/`](suites/persona_chat/) | Is a model usable as an in-character voice, fast enough for a player? |
 | [`suites/loom_lanes/`](suites/loom_lanes/) | How does each Loom lane's model do on real Loom tickets? Reads GitHub; runs no model. |
@@ -112,7 +112,7 @@ measure; these are the settings the suites read:
 | `OPENROUTER_REFERER` | environment | Optional cloud-arm request attribution (defaults to this public repository URL). |
 | `LEAKSCAN_TERMS` | environment | Optional local terms file path for `tools/leakscan.py` when `--terms` is omitted (defaults to gitignored `tools/leakscan.local.txt`). |
 | `--provider`, `--model` | command line | Nutrition cloud runs require `--provider` to select its key and default model; `--model` overrides that model. |
-| `--url`, `--model` | command line | Endpoint and model for the spark_serving and persona_chat probes. |
+| `--url`, `--model`, `--trials`, `--context-tokens` | command line | Endpoint and model for the spark_serving and persona_chat probes; optional `--trials` (default `3`) and `--context-tokens` (default `8192`) for spark_serving. |
 | `--agent`, `--label`, `--endpoint` | command line | Required agent command, result label and model-server `HOST:PORT` for agentic_coding. |
 | `--env`, `--endpoint-model` | command line | Pass the agent its proxy address through `{endpoint_host}` and `{endpoint_port}` in `--env` values; set the wire model when it differs from the label. |
 | `--base-url`, `--models` | command line | Optional review_quality endpoint and served model IDs; hosted runs require `OPENCODE_GO_API_KEY`. |

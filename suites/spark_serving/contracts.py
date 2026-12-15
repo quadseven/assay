@@ -14,6 +14,8 @@ capability wishlist. Each has a recorded failure mode from this fleet:
   identical to a genuinely clean one (grug#851).
 - vision: the operator talks to Hermes with screenshots daily. A text-only
   model removes that with no error anywhere.
+- context: the window has to fit a real agentic session. A model that
+  truncates or drops mid-context state fails silently instead of erroring.
 """
 
 from __future__ import annotations

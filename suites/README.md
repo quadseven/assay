@@ -25,7 +25,7 @@ not they flatter.
 | [`persona_chat/`](persona_chat/README.md) | In-character voice usability and reply latency over persona prompts. |
 | [`pr_review/`](pr_review/README.md) | Review-bot precision and recall on merged pull requests later reverted or hotfixed vs clean controls. |
 | [`review_quality/`](review_quality/README.md) | Hosted and served model comparison for pull-request code review quality, latency, and cost. |
-| [`spark_serving/`](spark_serving/README.md) | Serving contract compliance (`json_object`, `tool_calling`, `vision`) and decode throughput. |
+| [`spark_serving/`](spark_serving/README.md) | Serving contract compliance (`json_object`, `tool_calling`, `vision`, `context`) and decode throughput. |
 
 ## Layout
 
