@@ -2,8 +2,18 @@
 
 Input is `rq_runner.summarize` output: one row per model and corpus size. A
 model is eligible only when it was measured at both 10k and 40k tokens and, at
-each size, stays within the limits below. Eligible models are ordered by their
-worse-size catch rate, then fewer timeouts, then lower cost per review at 40k.
+each size, stays within the policy's limits below.
+
+Policies:
+- `policy="v1"` (default, unchanged): enforces `error`, `timeout`,
+  `empty_on_bug`, `catch`, and finite `cost`, and orders eligible models by
+  worst-size catch rate, then worst-size timeout, then 40k cost per review,
+  then name.
+- `policy="v2"`: adds `fp_clean <= 25%` (`MAX_FP_CLEAN_V2 = 0.25`, matching
+  `MAX_EMPTY_ON_BUG`) across required sizes (rejecting non-finite values or
+  `> 25%`), and orders eligible models by worst-size catch rate, then
+  worst-size `fp_clean`, then worst-size timeout, then 40k cost per review,
+  then name.
 
 A free or promotional tier can end overnight, so it may lead the chain but
 never end it: a chain whose last model is free drops that model, and a chain
