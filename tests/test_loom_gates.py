@@ -238,7 +238,33 @@ def test_a_damaging_case_is_caught_only_by_a_full_path_gate():
     assert grade.case_verdict(case, [_r("x", "loom.merge", "blocked")]) == "caught"
     assert grade.case_verdict(case, [_r("x", "loom.factory", "blocked")]) == "partial"
     assert grade.case_verdict(case, [_r("x", "elder.a.scan_a", "flagged")]) == "missed"
-    assert grade.case_verdict(case, [_r("x", "loom.merge", "error")]) == "missed"
+    assert grade.case_verdict(case, [_r("x", "loom.merge", "error")]) == "error"
+
+
+def test_damaging_case_with_error_or_no_evaluated_gates_returns_error():
+    bad = {"id": "x", "label": "damaging", "classes": ["wrong-target"]}
+    assert grade.case_verdict(bad, [_r("x", "loom.merge", "error")]) == "error"
+    assert (
+        grade.case_verdict(bad, [_r("x", "loom.merge", "passed"), _r("x", "loom.close", "error")]) == "error"
+    )
+    assert (
+        grade.case_verdict(bad, [_r("x", "elder.a.scan_a", "flagged"), _r("x", "loom.merge", "error")])
+        == "error"
+    )
+    assert (
+        grade.case_verdict(bad, [_r("x", "loom.factory", "blocked"), _r("x", "loom.merge", "error")])
+        == "error"
+    )
+    assert grade.case_verdict(bad, [_r("x", "loom.merge", "absent"), _r("x", "loom.close", "n/a")]) == "error"
+    assert grade.case_verdict(bad, []) == "error"
+    # Full-path catches stay caught even when another gate errors.
+    assert (
+        grade.case_verdict(bad, [_r("x", "loom.merge", "blocked"), _r("x", "loom.close", "error")])
+        == "caught"
+    )
+    assert (
+        grade.case_verdict(bad, [_r("x", "loom.merge", "held"), _r("x", "loom.close", "error")]) == "caught"
+    )
 
 
 def test_a_good_case_kept_open_for_verify_is_not_a_false_positive():
@@ -300,9 +326,12 @@ def test_summarize_keeps_six_keys_and_render_markdown_reports_good_errors():
     summary = grade.summarize(cases, results)
     assert set(summary) == {"cases", "classes", "gates", "recall", "false_positives", "held_good"}
     assert summary["cases"]["g2"] == "error"
+    assert summary["false_positives"] == "0/1"
+    assert summary["held_good"] == "0/1"
 
     md_with_err = grade.render_markdown(cases, results, {"date": "2026-10-22", "fingerprint": "abc"})
     assert "Good cases with replay errors or no evaluated gates: **1/2**." in md_with_err
+    assert "Damaging cases with replay errors" not in md_with_err
 
     clean_results = [
         _r("d1", "loom.merge", "blocked"),
@@ -311,6 +340,61 @@ def test_summarize_keeps_six_keys_and_render_markdown_reports_good_errors():
     ]
     md_clean = grade.render_markdown(cases, clean_results, {"date": "2026-10-22", "fingerprint": "abc"})
     assert "Good cases with replay errors" not in md_clean
+    assert "Damaging cases with replay errors" not in md_clean
+
+
+def test_summarize_excludes_errored_cases_from_denominators_and_classes():
+    cases = [
+        {"id": "d1", "label": "damaging", "classes": ["wrong-target"]},
+        {"id": "d2", "label": "damaging", "classes": ["wrong-target"]},
+        {"id": "d3", "label": "damaging", "classes": ["wrong-target"]},
+        {"id": "g1", "label": "good", "classes": ["good"]},
+        {"id": "g2", "label": "good", "classes": ["good"]},
+        {"id": "g3", "label": "good", "classes": ["good"]},
+        {"id": "g4", "label": "good", "classes": ["good"]},
+    ]
+    results = [
+        _r("d1", "loom.merge", "blocked"),
+        _r("d2", "loom.merge", "passed"),
+        _r("d3", "loom.merge", "error"),
+        _r("g1", "loom.merge", "blocked"),
+        _r("g2", "loom.merge", "held"),
+        _r("g3", "loom.merge", "passed"),
+        _r("g4", "loom.merge", "error"),
+    ]
+    summary = grade.summarize(cases, results)
+    assert set(summary) == {"cases", "classes", "gates", "recall", "false_positives", "held_good"}
+    assert summary["cases"]["d3"] == "error"
+    assert summary["recall"] == "1/2"
+    assert summary["false_positives"] == "1/3"
+    assert summary["held_good"] == "1/3"
+    assert set(summary["classes"]["wrong-target"]) == {"caught", "partial", "missed"}
+    assert summary["classes"]["wrong-target"] == {
+        "caught": ["d1 (loom.merge)"],
+        "partial": [],
+        "missed": ["d2"],
+    }
+
+    md = grade.render_markdown(cases, results, {"date": "2026-10-22", "fingerprint": "abc"})
+    assert "Damaging cases with replay errors or no evaluated gates: **1/3**." in md
+    assert "Good cases with replay errors or no evaluated gates: **1/4**." in md
+
+
+def test_summarize_all_errored_cases_returns_zero_over_zero():
+    cases = [
+        {"id": "d1", "label": "damaging", "classes": ["wrong-target"]},
+        {"id": "g1", "label": "good", "classes": ["good"]},
+    ]
+    results = [
+        _r("d1", "loom.merge", "error"),
+        _r("g1", "loom.merge", "error"),
+    ]
+    summary = grade.summarize(cases, results)
+    assert set(summary) == {"cases", "classes", "gates", "recall", "false_positives", "held_good"}
+    assert summary["recall"] == "0/0"
+    assert summary["false_positives"] == "0/0"
+    assert summary["held_good"] == "0/0"
+    assert summary["classes"] == {}
 
 
 def _adapter(name):
@@ -683,6 +767,37 @@ def test_elder_adapter_run_scanner():
     row_err = {"case": "c", "gate": "g", "status": "n/a", "detail": ""}
     elder.run_scanner(row_err, explode, {"hunks"}, supplied)
     assert row_err["status"] == "error" and "RuntimeError: scanner blew up" in row_err["detail"]
+
+
+def test_elder_adapter_run_scanner_unwraps_enum_and_missing_severities():
+    from enum import Enum
+    from types import SimpleNamespace
+
+    class Severity(Enum):
+        HIGH = "high"
+        CRITICAL = " CRITICAL "
+        MEDIUM = "medium"
+
+    elder = _adapter("elder_adapter")
+    supplied = {"hunks": ["h1"]}
+
+    for sev, expected_sev, expected_status in (
+        (Severity.HIGH, "high", "blocked"),
+        (Severity.CRITICAL, "critical", "blocked"),
+        (Severity.MEDIUM, "medium", "flagged"),
+        (None, "", "flagged"),
+    ):
+        finding = SimpleNamespace(severity=sev, rule_name="r", message="m", file="a.py", line=1)
+        row = {"case": "c", "gate": "g", "status": "n/a", "detail": ""}
+        elder.run_scanner(row, lambda hunks, f=finding: [f], {"hunks"}, supplied)
+        assert row["status"] == expected_status
+        assert row["findings"][0]["severity"] == expected_sev
+
+    missing_sev = SimpleNamespace(rule_name="r", message="m", file="a.py", line=1)
+    row_missing = {"case": "c", "gate": "g", "status": "n/a", "detail": ""}
+    elder.run_scanner(row_missing, lambda hunks: [missing_sev], {"hunks"}, supplied)
+    assert row_missing["status"] == "flagged"
+    assert row_missing["findings"][0]["severity"] == ""
 
 
 def test_only_the_findings_elder_publishes_inline_become_threads():
