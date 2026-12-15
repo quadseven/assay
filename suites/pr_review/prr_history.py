@@ -22,6 +22,8 @@ from __future__ import annotations
 import json
 import re
 import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import quote
 
@@ -121,6 +123,100 @@ def _merge_paginated_pages(pages: object, key: str, context: str) -> list[dict]:
     raise GitHubError(f"{context}: unreadable check data")
 
 
+def _call_gh(semaphore: threading.Semaphore | None, *args: str) -> str:
+    if semaphore is None:
+        return gh(*args)
+    with semaphore:
+        return gh(*args)
+
+
+def _call_gh_json(semaphore: threading.Semaphore | None, *args: str):
+    if semaphore is None:
+        return gh_json(*args)
+    with semaphore:
+        return gh_json(*args)
+
+
+def _committer_date(data: dict) -> str | None:
+    commit = data.get("commit")
+    if not isinstance(commit, dict):
+        return None
+    return ((commit.get("commit") or {}).get("committer") or {}).get("date")
+
+
+def _fetch_comments(repo: str, pr: int, semaphore: threading.Semaphore | None) -> list[dict]:
+    raw = _call_gh(
+        semaphore,
+        "api",
+        "--paginate",
+        f"repos/{repo}/pulls/{pr}/comments?per_page=100",
+        "--jq",
+        ".[]",
+    )
+    return [json.loads(ln) for ln in raw.splitlines() if ln.strip()]
+
+
+def _fetch_runs(repo: str, head_sha: str, semaphore: threading.Semaphore | None):
+    return _call_gh_json(
+        semaphore,
+        "api",
+        f"repos/{repo}/commits/{head_sha}/check-runs?per_page=100&check_name={quote(VERDICT_CHECK)}",
+        "--paginate",
+        "--slurp",
+    )
+
+
+def _fetch_suites(repo: str, head_sha: str, semaphore: threading.Semaphore | None):
+    return _call_gh_json(
+        semaphore,
+        "api",
+        f"repos/{repo}/commits/{head_sha}/check-suites?per_page=100",
+        "--paginate",
+        "--slurp",
+    )
+
+
+def _fetch_independent(
+    repo: str,
+    pr: int,
+    head_sha: str,
+    semaphore: threading.Semaphore | None,
+) -> tuple[list[dict], object, object]:
+    if semaphore is None:
+        return (
+            _fetch_comments(repo, pr, None),
+            _fetch_runs(repo, head_sha, None),
+            _fetch_suites(repo, head_sha, None),
+        )
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        f_comments = pool.submit(_fetch_comments, repo, pr, semaphore)
+        f_runs = pool.submit(_fetch_runs, repo, head_sha, semaphore)
+        f_suites = pool.submit(_fetch_suites, repo, head_sha, semaphore)
+        return f_comments.result(), f_runs.result(), f_suites.result()
+
+
+def _fetch_raw(
+    repo: str,
+    pr: int,
+    head_sha: str,
+    semaphore: threading.Semaphore | None,
+) -> dict:
+    comments, runs, suites = _fetch_independent(repo, pr, head_sha, semaphore)
+    check_runs = _merge_paginated_pages(runs, "check_runs", f"{repo} {pr}")
+    check_suites = _merge_paginated_pages(suites, "check_suites", f"{repo} {pr}")
+    commit = None
+    if not any(s.get("created_at") for s in check_suites):
+        commit = _call_gh_json(semaphore, "api", f"repos/{repo}/commits/{head_sha}")
+        if not isinstance(commit, dict):
+            raise GitHubError(f"{repo} {pr}: unreadable check data")
+    return {
+        "comments": comments,
+        "runs": {"check_runs": check_runs},
+        "suites": {"check_suites": check_suites},
+        "commit": commit,
+    }
+
+
 def collect(
     repo: str,
     pr: int,
@@ -129,42 +225,17 @@ def collect(
     *,
     cache: gh_client.DiskCache | None = None,
     no_cache: bool = False,
+    semaphore: threading.Semaphore | None = None,
 ) -> dict:
     """Every GitHub read the historical score needs for one case."""
-
-    def _fetch_raw() -> dict:
-        raw = gh("api", "--paginate", f"repos/{repo}/pulls/{pr}/comments?per_page=100", "--jq", ".[]")
-        comments = [json.loads(ln) for ln in raw.splitlines() if ln.strip()]
-        runs = gh_json(
-            "api",
-            f"repos/{repo}/commits/{head_sha}/check-runs?per_page=100&check_name={quote(VERDICT_CHECK)}",
-            "--paginate",
-            "--slurp",
-        )
-        suites = gh_json(
-            "api",
-            f"repos/{repo}/commits/{head_sha}/check-suites?per_page=100",
-            "--paginate",
-            "--slurp",
-        )
-        check_runs = _merge_paginated_pages(runs, "check_runs", f"{repo} {pr}")
-        check_suites = _merge_paginated_pages(suites, "check_suites", f"{repo} {pr}")
-        commit = gh_json("api", f"repos/{repo}/commits/{head_sha}")
-        if not isinstance(commit, dict):
-            raise GitHubError(f"{repo} {pr}: unreadable check data")
-        return {
-            "comments": comments,
-            "runs": {"check_runs": check_runs},
-            "suites": {"check_suites": check_suites},
-            "commit": commit,
-        }
-
     disk = cache if cache is not None else gh_client.DiskCache()
-    data = disk.get_or_fetch(("prr_history", repo, str(pr), head_sha), _fetch_raw, no_cache=no_cache)
+    data = disk.get_or_fetch(
+        ("prr_history", repo, str(pr), head_sha),
+        lambda: _fetch_raw(repo, pr, head_sha, semaphore),
+        no_cache=no_cache,
+    )
     return {
         "findings": findings_from_comments(data["comments"], merged_at),
         "verdict": pick_verdict(data["runs"].get("check_runs", [])),
-        "pushed_at": pushed_at(
-            data["suites"].get("check_suites", []), data["commit"]["commit"]["committer"]["date"]
-        ),
+        "pushed_at": pushed_at(data["suites"].get("check_suites", []), _committer_date(data)),
     }
