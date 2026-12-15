@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import queue
 import textwrap
 import threading
 import time
@@ -634,3 +635,52 @@ def test_streaming_replay_end_to_end_with_lr_pipeline(tmp_path, monkeypatch):
         sys.path[:] = saved_path
         for name in set(sys.modules) - saved_mods:
             del sys.modules[name]
+
+
+def test_start_fetch_stream_handles_empty_cases_and_high_concurrency_without_race():
+    empty_inbox: queue.Queue = queue.Queue()
+    empty_pool = replay._start_fetch_stream(
+        [],
+        lambda case: (case["id"], None, None),
+        gh_workers=4,
+        inbox=empty_inbox,
+        stop_event=threading.Event(),
+    )
+    try:
+        kind, payload = empty_inbox.get(timeout=2.0)
+        assert kind is replay._FETCH_DONE and payload is None
+    finally:
+        empty_pool.shutdown(wait=True, cancel_futures=True)
+    assert empty_inbox.empty()
+
+    total_cases = 64
+    cases = [_case(f"c{i}") for i in range(total_cases)]
+    inbox: queue.Queue = queue.Queue()
+    stop_event = threading.Event()
+
+    def fetch_one(case: dict) -> tuple[str, dict | None, dict | None]:
+        idx = int(case["id"][1:])
+        if idx % 3 == 0:
+            time.sleep(0.001)
+        return case["id"], {"id": case["id"]}, None
+
+    pool = replay._start_fetch_stream(cases, fetch_one, gh_workers=8, inbox=inbox, stop_event=stop_event)
+    seen_ids: list[str] = []
+    done_count = 0
+    try:
+        while True:
+            kind, payload = inbox.get(timeout=5.0)
+            if kind is replay._FETCH_DONE:
+                done_count += 1
+                break
+            assert kind is replay._FETCH_RESULT
+            cid, fixture, err = payload
+            assert err is None and fixture == {"id": cid}
+            seen_ids.append(cid)
+    finally:
+        pool.shutdown(wait=True, cancel_futures=True)
+
+    assert done_count == 1
+    assert len(seen_ids) == total_cases
+    assert set(seen_ids) == {f"c{i}" for i in range(total_cases)}
+    assert inbox.empty()

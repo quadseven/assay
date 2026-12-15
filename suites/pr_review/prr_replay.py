@@ -281,6 +281,29 @@ def _next_stream_fixture(
             return cid, fixture
 
 
+class _Countdown:
+    """Lock-guarded countdown that reports when the final item finishes."""
+
+    def __init__(self, total: int) -> None:
+        self._lock = threading.Lock()
+        self._remaining = total
+
+    def decrement_is_last(self) -> bool:
+        with self._lock:
+            self._remaining -= 1
+            return self._remaining == 0
+
+
+class _StreamingReview:
+    """Typed callable wrapper marking a reviewer that consumes fixtures lazily."""
+
+    def __init__(self, fn: Callable[[Iterable[dict]], list]) -> None:
+        self._fn = fn
+
+    def __call__(self, fixtures: Iterable[dict]) -> list:
+        return self._fn(fixtures)
+
+
 def _start_fetch_stream(
     cases: list[dict],
     fetch_one: Callable[[dict], tuple[str, dict | None, dict | None]],
@@ -288,12 +311,13 @@ def _start_fetch_stream(
     inbox: queue.Queue,
     stop_event: threading.Event,
 ) -> ThreadPoolExecutor:
-    remaining = len(cases)
-    remaining_lock = threading.Lock()
-    pool = ThreadPoolExecutor(max_workers=min(gh_workers, remaining))
+    pool = ThreadPoolExecutor(max_workers=max(1, min(gh_workers, len(cases))))
+    if not cases:
+        inbox.put((_FETCH_DONE, None))
+        return pool
+    countdown = _Countdown(len(cases))
 
     def _run_case(case: dict) -> None:
-        nonlocal remaining
         try:
             if not stop_event.is_set():
                 inbox.put((_FETCH_RESULT, fetch_one(case)))
@@ -301,10 +325,7 @@ def _start_fetch_stream(
             stop_event.set()
             inbox.put((_FETCH_ERROR, exc))
         finally:
-            with remaining_lock:
-                remaining -= 1
-                done = remaining == 0
-            if done:
+            if countdown.decrement_is_last():
                 inbox.put((_FETCH_DONE, None))
 
     for case in cases:
@@ -346,7 +367,7 @@ def _replay_stream(
 
 def replay(
     cases: list[dict],
-    review: Callable[[list[dict]], list],
+    review: Callable[[Iterable[dict]], list],
     fetch_diff: Callable[[str, str, str], str] = compare_diff,
     fetch_text: Callable[[str, int], dict] = pr_text,
     *,
@@ -356,9 +377,15 @@ def replay(
 ) -> dict[str, dict]:
     """Findings-file rows for every case.
 
-    `review` takes the fixtures and returns one `lr_pipeline.Review` per
-    fixture, in order. A case that cannot be fetched or whose inputs drifted
-    from pinned SHA-256 digests never reaches it."""
+    `review` takes the fetched fixtures and returns one `lr_pipeline.Review`
+    per fixture, in order. A case that cannot be fetched or whose inputs
+    drifted from pinned SHA-256 digests never reaches it.
+
+    When `stream` is `True` (or `None` and `review` is a `_StreamingReview`,
+    such as the callable returned by `_pipeline_review`), `review` receives a
+    lazy `Iterable[dict]` that yields each fixture as soon as its fetch
+    completes so reviews overlap with remaining fetches. Otherwise `replay`
+    materializes a `list[dict]` before calling `review`."""
     if gh_workers < 1:
         raise ValueError("gh_workers must be >= 1")
     if not cases:
@@ -368,7 +395,7 @@ def replay(
     def _fetch_one(case: dict) -> tuple[str, dict | None, dict | None]:
         return _fetch_case(case, fetch_diff, fetch_text, digests, semaphore)
 
-    use_stream = getattr(review, "_accepts_stream", False) if stream is None else stream
+    use_stream = isinstance(review, _StreamingReview) if stream is None else stream
     if use_stream:
         return _replay_stream(cases, review, _fetch_one, gh_workers)
 
@@ -392,7 +419,7 @@ def grug_sha(grug: Path) -> str:
     return done.stdout.strip()
 
 
-def _pipeline_review(args: argparse.Namespace) -> Callable[[Iterable[dict]], list]:
+def _pipeline_review(args: argparse.Namespace) -> _StreamingReview:
     sys.path.insert(0, str(LANE_REVIEW))
     import lr_pipeline
 
@@ -408,8 +435,7 @@ def _pipeline_review(args: argparse.Namespace) -> Callable[[Iterable[dict]], lis
         print(f"model replies: {cache.hits} cached, {cache.misses} new", file=sys.stderr)
         return reviews
 
-    review._accepts_stream = True  # type: ignore[attr-defined]
-    return review
+    return _StreamingReview(review)
 
 
 def _parser() -> argparse.ArgumentParser:
