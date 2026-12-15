@@ -1,9 +1,8 @@
-"""Shared pure-stdlib grading, parsing, and metrics core for NutriBench.
+"""Shared pure-stdlib grading and parsing core for NutriBench.
 
-This module owns the canonical JSON extraction, axis validation, tolerance
-grading, and run-level metric aggregation shared across the Promptfoo judge
-and standalone NutriBench runners. It performs no I/O and has no third-party
-dependencies.
+This module owns the canonical JSON extraction, axis validation, and tolerance
+grading shared across the Promptfoo judge and standalone NutriBench runners.
+It performs no I/O and has no third-party dependencies.
 """
 
 from __future__ import annotations
@@ -12,7 +11,7 @@ import json
 import math
 import re
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 # Pass criterion: predicted value within +/-20% of ground truth.
 TOLERANCE: float = 0.20
@@ -167,98 +166,3 @@ def grade_row(
         score=passed_axes / float(len(AXES)),
         passed=passed_axes == len(AXES),
     )
-
-
-@dataclass
-class RunMetrics:
-    """Aggregate pass rates, finite-only errors, and latencies across a run.
-
-    Per-axis pass rates always use total rows `total_rows` as the denominator
-    so parse failures count as failures rather than being silently excluded.
-    """
-
-    total_rows: int = 0
-    parsed_rows: int = 0
-    pass_counts: dict[str, int] = field(default_factory=lambda: {axis: 0 for axis in AXES})
-    abs_errors: dict[str, list[float]] = field(default_factory=lambda: {axis: [] for axis in AXES})
-    rel_errors: dict[str, list[float]] = field(default_factory=lambda: {axis: [] for axis in AXES})
-    latencies: list[float] = field(default_factory=list)
-
-    def record_parse_failure(self, latency_s: float | None = None) -> None:
-        """Record an unparseable model output against total row count."""
-        self.total_rows += 1
-        if latency_s is not None and not isinstance(latency_s, bool) and math.isfinite(latency_s):
-            self.latencies.append(float(latency_s))
-
-    def record_row(self, grade: RowGrade, latency_s: float | None = None) -> None:
-        """Record a graded parsed row and its finite error metrics."""
-        self.total_rows += 1
-        self.parsed_rows += 1
-        if latency_s is not None and not isinstance(latency_s, bool) and math.isfinite(latency_s):
-            self.latencies.append(float(latency_s))
-        for axis in AXES:
-            res = grade.axes[axis]
-            if res.passed:
-                self.pass_counts[axis] += 1
-            if res.abs_error is not None and math.isfinite(res.abs_error):
-                self.abs_errors[axis].append(res.abs_error)
-            if res.rel_error is not None and math.isfinite(res.rel_error):
-                self.rel_errors[axis].append(res.rel_error)
-
-    @property
-    def parse_rate(self) -> float:
-        """Fraction of total rows that parsed as a JSON object."""
-        if self.total_rows <= 0:
-            return 0.0
-        return self.parsed_rows / self.total_rows
-
-    def axis_pass_rate(self, axis: str) -> float:
-        """Fraction of total rows passing on `axis` (denominator = total_rows)."""
-        if self.total_rows <= 0:
-            return 0.0
-        return self.pass_counts[axis] / self.total_rows
-
-    def axis_mae(self, axis: str) -> float | None:
-        """Mean absolute error over finite values for `axis`, or None if empty."""
-        vals = [v for v in self.abs_errors[axis] if math.isfinite(v)]
-        if not vals:
-            return None
-        return sum(vals) / len(vals)
-
-    def axis_mape(self, axis: str) -> float | None:
-        """Mean absolute percentage error (fraction) over finite values, or None."""
-        vals = [v for v in self.rel_errors[axis] if math.isfinite(v)]
-        if not vals:
-            return None
-        return sum(vals) / len(vals)
-
-    @property
-    def mean_latency(self) -> float | None:
-        """Mean request latency in seconds, or None if no latencies recorded."""
-        if not self.latencies:
-            return None
-        return sum(self.latencies) / len(self.latencies)
-
-    @property
-    def p95_latency(self) -> float | None:
-        """95th-percentile request latency in seconds, or None if empty."""
-        if not self.latencies:
-            return None
-        ordered = sorted(self.latencies)
-        idx = min(int(0.95 * len(ordered)), len(ordered) - 1)
-        return ordered[idx]
-
-
-def format_axis_summary_lines(metrics: RunMetrics, *, tol: float = TOLERANCE) -> list[str]:
-    """Format per-axis pass rate, MAE, and MAPE summary lines."""
-    if metrics.total_rows <= 0:
-        return []
-    lines = [f"  pass rate by axis (within +/-{int(tol * 100)}% of ground truth):"]
-    for axis in AXES:
-        pass_pct = 100.0 * metrics.axis_pass_rate(axis)
-        mae = metrics.axis_mae(axis)
-        mape = metrics.axis_mape(axis)
-        mae_str = f"{mae:.1f}" if mae is not None else "N/A"
-        mape_str = f"{100.0 * mape:.1f}%" if mape is not None else "N/A"
-        lines.append(f"    {axis:8s}  {pass_pct:5.1f}%   MAE={mae_str}   MAPE={mape_str}")
-    return lines
