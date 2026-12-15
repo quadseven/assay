@@ -1,7 +1,8 @@
-"""Shared pure-stdlib grading and parsing core for NutriBench.
+"""Shared pure-stdlib grading, parsing, and cloud provider core for NutriBench.
 
-This module owns the canonical JSON extraction, axis validation, and tolerance
-grading shared across the Promptfoo judge and standalone NutriBench runners.
+This module owns the canonical JSON extraction, axis validation, tolerance
+grading, and OpenAI-compatible cloud request/response helpers shared across the
+Promptfoo judge, provider, and standalone NutriBench runners.
 It performs no I/O and has no third-party dependencies.
 """
 
@@ -9,6 +10,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -256,3 +258,192 @@ def format_axis_summary_lines(metrics: RunMetrics, *, tol: float = TOLERANCE) ->
             f"MAPE={100 * metrics.axis_mape(axis):.1f}%"
         )
     return lines
+
+
+@dataclass(frozen=True)
+class CloudProvider:
+    """Static config per OpenAI-compat provider."""
+
+    name: str
+    base_url: str
+    default_model: str
+    api_key_env: str
+    extra_headers: dict[str, str] | None = None
+    # Reasoning models (o1, r1, Poolside laguna, Gemma 4) emit hidden CoT
+    # before the visible answer. Need higher max_tokens budget so
+    # reasoning + answer both fit.
+    is_reasoning_model: bool = False
+    max_tokens: int = 200
+    # Some providers (Poolside, vLLM-style) accept `chat_template_kwargs`
+    # to toggle reasoning on/off per request. Gemini OpenAI-compat does
+    # NOT  --  it 400s on the unknown field.
+    supports_chat_template_kwargs: bool = False
+
+
+PROVIDERS: dict[str, CloudProvider] = {
+    "poolside": CloudProvider(
+        name="poolside",
+        base_url="https://inference.poolside.ai/v1",
+        default_model="poolside/laguna-m.1",
+        api_key_env="POOLSIDE_API_KEY",
+        is_reasoning_model=True,
+        max_tokens=2500,
+        supports_chat_template_kwargs=True,
+    ),
+    "openrouter": CloudProvider(
+        name="openrouter",
+        base_url="https://openrouter.ai/api/v1",
+        default_model="deepseek/deepseek-chat-v3-0324:free",
+        api_key_env="OPENROUTER_API_KEY",
+        extra_headers={
+            "HTTP-Referer": os.getenv(
+                "OPENROUTER_REFERER",
+                "https://github.com/quadseven/assay",  # leak-guard-allow: public repo URL
+            ),
+            # Sent to the provider on every call and visible in their dashboards, so
+            # it names the SUITE rather than the private project it was built for.
+            "X-Title": "assay-nutribench-eval",
+        },
+        max_tokens=300,
+    ),
+    "anthropic": CloudProvider(
+        # Anthropic OpenAI-compat: https://docs.anthropic.com/en/api/openai-sdk
+        # POST /v1/chat/completions with Authorization: Bearer.
+        name="anthropic",
+        base_url="https://api.anthropic.com/v1",
+        default_model="claude-haiku-4-5-20251001",
+        api_key_env="ANTHROPIC_API_KEY",
+        max_tokens=300,
+    ),
+    "gemini": CloudProvider(
+        # Google AI Studio OpenAI-compat:
+        # https://ai.google.dev/gemini-api/docs/openai
+        # Gemma family pinned. Gemma 4 always emits <thought>...</thought>
+        # then the answer. We treat it as a regular (non-reasoning) provider
+        # and strip the thought-block in extraction. max_tokens=2500 hits
+        # 500 INTERNAL upstream; 800 works.
+        name="gemini",
+        base_url="https://generativelanguage.googleapis.com/v1beta/openai",
+        default_model="gemma-4-31b-it",
+        api_key_env="GEMINI_API_KEY",
+        is_reasoning_model=False,
+        max_tokens=800,
+        supports_chat_template_kwargs=False,
+    ),
+    "openai": CloudProvider(
+        name="openai",
+        base_url="https://api.openai.com/v1",
+        default_model="gpt-4o-mini",
+        api_key_env="OPENAI_API_KEY",
+        max_tokens=300,
+    ),
+}
+
+
+def select_cloud_max_tokens(provider: CloudProvider, *, enable_thinking: bool = True) -> int:
+    """Select max_tokens for a cloud provider request.
+
+    Non-reasoning providers keep their configured `provider.max_tokens`
+    (preserving 800 for Gemini). Reasoning providers drop to 300 only when
+    thinking is explicitly disabled.
+    """
+    if provider.is_reasoning_model and not enable_thinking:
+        return 300
+    return provider.max_tokens
+
+
+def build_cloud_request(
+    *,
+    provider: CloudProvider,
+    model: str,
+    api_key: str,
+    system_prompt: str,
+    meal_description: str,
+    enable_thinking: bool = True,
+) -> tuple[str, dict[str, str], dict[str, object], float]:
+    """Build URL, headers, JSON body, and timeout for an OpenAI-compat request."""
+    url = f"{provider.base_url.rstrip('/')}/chat/completions"
+    headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
+    if provider.extra_headers:
+        headers.update(provider.extra_headers)
+
+    is_thinking = provider.is_reasoning_model and enable_thinking
+    timeout_s = 180.0 if is_thinking else 60.0
+    max_tokens = select_cloud_max_tokens(provider, enable_thinking=enable_thinking)
+
+    # Gemma family on Gemini OpenAI-compat rejects role=system. Detect
+    # and merge into a single user message.
+    is_gemma = provider.name == "gemini" and "gemma" in model.lower()
+    if is_gemma:
+        messages = [
+            {
+                "role": "user",
+                # no-dd-sa:python-security/prompt-injection -- offline benchmark; meal_description from frozen NutriBench parquet
+                "content": f"{system_prompt}\n\nMeal description:\n{meal_description}\n\nReturn the JSON now.",
+            },
+        ]
+    else:
+        messages = [
+            {"role": "system", "content": system_prompt},
+            # no-dd-sa:python-security/prompt-injection -- offline benchmark; meal_description from frozen NutriBench parquet
+            {"role": "user", "content": f"Meal description:\n{meal_description}\n\nReturn the JSON now."},
+        ]
+
+    body: dict[str, object] = {
+        "model": model,
+        "messages": messages,
+        "temperature": 0,
+        "max_tokens": max_tokens,
+    }
+    # Poolside / vLLM-style providers expose `chat_template_kwargs`
+    # to toggle hidden CoT on/off. Gemini OpenAI-compat 400s on it.
+    if provider.supports_chat_template_kwargs:
+        body["chat_template_kwargs"] = {"enable_thinking": enable_thinking}
+    # response_format=json_object  --  supported by Poolside, OpenRouter,
+    # OpenAI. Anthropic + Gemini's OpenAI-compat layer don't accept
+    # this field (Anthropic uses tool-use, Gemini errors with 400).
+    if provider.name not in ("anthropic", "gemini"):
+        body["response_format"] = {"type": "json_object"}
+
+    return url, headers, body, timeout_s
+
+
+def extract_cloud_text(data: object, *, is_reasoning_model: bool = False) -> str:
+    """Safely extract model answer text from an OpenAI-compat response payload."""
+    if not isinstance(data, Mapping):
+        return ""
+    choices = data.get("choices")
+    if not isinstance(choices, list) or not choices:
+        return ""
+    first_choice = choices[0]
+    if not isinstance(first_choice, Mapping):
+        return ""
+    msg = first_choice.get("message")
+    if not isinstance(msg, Mapping):
+        return ""
+
+    raw_content = msg.get("content")
+    text = raw_content if isinstance(raw_content, str) else ""
+    text = strip_fences(strip_thought_blocks(text))
+
+    # Reasoning models put the visible answer in `content`, hidden CoT
+    # in `reasoning_content`. Prefer content; fall back to last
+    # JSON-shaped substring of reasoning_content if content is empty
+    # (e.g. truncated mid-reasoning).
+    if not text and is_reasoning_model:
+        raw_rc = msg.get("reasoning_content")
+        rc = raw_rc if isinstance(raw_rc, str) else ""
+        last_open = rc.rfind("{")
+        last_close = rc.rfind("}")
+        if 0 <= last_open < last_close:
+            text = rc[last_open : last_close + 1]
+
+    # Last-ditch: if a model left unclosed thought/prose before the JSON tail,
+    # pull the last `{...}` substring from text.
+    if text and "{" in text and not text.lstrip().startswith("{"):
+        last_open = text.rfind("{")
+        last_close = text.rfind("}")
+        if 0 <= last_open < last_close:
+            text = text[last_open : last_close + 1]
+
+    return text
