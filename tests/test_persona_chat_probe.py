@@ -97,5 +97,167 @@ class TestTransportErrorSeparation(unittest.TestCase):
         self.assertTrue(all(p["qualifies"] is None for p in report["prompts"]))
 
 
+class _FakeHTTPResponse:
+    def __init__(self, body: bytes):
+        self._body = body
+
+    def read(self) -> bytes:
+        return self._body
+
+    def __enter__(self) -> _FakeHTTPResponse:
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        return None
+
+
+class TestResponseEnvelopeValidation(unittest.TestCase):
+    def _ask_with_body(self, body: bytes) -> tuple[str, float, dict]:
+        with mock.patch.object(probe.urllib.request, "urlopen", return_value=_FakeHTTPResponse(body)):
+            return probe.ask("http://example.invalid", "test-model", "hi", timeout=1)
+
+    def _run_main_with_body(self, body: bytes) -> tuple[int, dict]:
+        buf = io.StringIO()
+        with mock.patch.object(
+            probe.urllib.request, "urlopen", side_effect=lambda *a, **kw: _FakeHTTPResponse(body)
+        ):
+            with contextlib.redirect_stdout(buf):
+                rc = probe.main(["--url", "http://example.invalid", "--model", "test-model"])
+        return rc, json.loads(buf.getvalue())
+
+    def test_http_200_error_envelope_dict_raises_probe_response_error(self):
+        body = json.dumps({"error": {"message": "upstream overloaded", "type": "server_error"}}).encode()
+        with self.assertRaises(probe.ProbeResponseError) as ctx:
+            self._ask_with_body(body)
+        self.assertIn("upstream overloaded", str(ctx.exception))
+
+    def test_http_200_error_envelope_string_raises_probe_response_error(self):
+        body = json.dumps({"error": "gateway timeout"}).encode()
+        with self.assertRaises(probe.ProbeResponseError) as ctx:
+            self._ask_with_body(body)
+        self.assertIn("gateway timeout", str(ctx.exception))
+
+    def test_http_200_null_error_with_valid_choices_succeeds(self):
+        body = json.dumps(
+            {
+                "error": None,
+                "choices": [{"message": {"content": "Keep moving."}, "finish_reason": "stop"}],
+                "usage": {"completion_tokens": 3},
+            }
+        ).encode()
+        content, _elapsed, diagnosis = self._ask_with_body(body)
+        self.assertEqual(content, "Keep moving.")
+        self.assertEqual(diagnosis["finish_reason"], "stop")
+        self.assertEqual(diagnosis["completion_tokens"], 3)
+        self.assertFalse(diagnosis["thinking_overrun"])
+
+    def test_missing_or_empty_choices_raises_probe_response_error(self):
+        for payload in (
+            {"id": "chatcmpl-1"},
+            {"choices": []},
+            {"choices": None},
+            {"choices": "not-a-list"},
+        ):
+            with self.subTest(payload=payload):
+                with self.assertRaises(probe.ProbeResponseError):
+                    self._ask_with_body(json.dumps(payload).encode())
+
+    def test_malformed_choice_or_message_shape_raises_probe_response_error(self):
+        for payload in (
+            {"choices": ["not-a-dict"]},
+            {"choices": [None]},
+            {"choices": [{}]},
+            {"choices": [{"message": None}]},
+            {"choices": [{"message": "plain string"}]},
+            {"choices": [{"message": {"content": ["not-a-string"]}}]},
+        ):
+            with self.subTest(payload=payload):
+                with self.assertRaises(probe.ProbeResponseError):
+                    self._ask_with_body(json.dumps(payload).encode())
+
+    def test_non_json_html_body_raises_probe_response_error(self):
+        with self.assertRaises(probe.ProbeResponseError):
+            self._ask_with_body(b"<html><body>502 Bad Gateway</body></html>")
+
+    def test_invalid_utf8_body_raises_probe_response_error(self):
+        with self.assertRaises(probe.ProbeResponseError):
+            self._ask_with_body(b"\xff\xfe\xfd")
+
+    def test_non_object_json_raises_probe_response_error_with_type(self):
+        for raw, expected_type in ((b"[]", "list"), (b'"hello"', "str"), (b"42", "int")):
+            with self.subTest(raw=raw):
+                with self.assertRaises(probe.ProbeResponseError) as ctx:
+                    self._ask_with_body(raw)
+                self.assertIn(expected_type, str(ctx.exception))
+
+    def test_valid_empty_replies_and_thinking_overrun_are_preserved(self):
+        for payload, expect_overrun in (
+            ({"choices": [{"message": {"content": ""}, "finish_reason": "stop"}]}, False),
+            ({"choices": [{"message": {"content": None}, "finish_reason": "stop"}]}, False),
+            (
+                {
+                    "choices": [
+                        {
+                            "message": {"content": "", "reasoning": "still deliberating"},
+                            "finish_reason": "length",
+                        }
+                    ],
+                    "usage": {"completion_tokens": 400},
+                },
+                True,
+            ),
+            (
+                {
+                    "choices": [
+                        {
+                            "message": {"content": None, "reasoning_content": "still thinking"},
+                            "finish_reason": "length",
+                        }
+                    ]
+                },
+                True,
+            ),
+        ):
+            with self.subTest(payload=payload):
+                content, _elapsed, diagnosis = self._ask_with_body(json.dumps(payload).encode())
+                self.assertEqual(content, "")
+                self.assertEqual(diagnosis["thinking_overrun"], expect_overrun)
+
+    def test_main_records_http_200_error_envelope_and_html_as_probe_errors(self):
+        for body in (
+            json.dumps({"error": {"message": "proxy error"}}).encode(),
+            json.dumps({"choices": []}).encode(),
+            b"<html><body>502 Bad Gateway</body></html>",
+        ):
+            with self.subTest(body=body):
+                rc, report = self._run_main_with_body(body)
+                self.assertEqual(rc, 1)
+                self.assertEqual(report["summary"]["qualify"], "0/0")
+                self.assertEqual(report["summary"]["evaluated"], 0)
+                self.assertEqual(report["summary"]["errors"], 4)
+                self.assertTrue(all(p["qualifies"] is None for p in report["prompts"]))
+                self.assertTrue(all("ProbeResponseError" in p["error"] for p in report["prompts"]))
+
+    def test_main_still_grades_valid_empty_reply_and_thinking_overrun(self):
+        body = json.dumps(
+            {
+                "choices": [
+                    {
+                        "message": {"content": "", "reasoning": "deliberating"},
+                        "finish_reason": "length",
+                    }
+                ],
+                "usage": {"completion_tokens": 400},
+            }
+        ).encode()
+        rc, report = self._run_main_with_body(body)
+        self.assertEqual(rc, 0)
+        self.assertEqual(report["summary"]["qualify"], "0/4")
+        self.assertEqual(report["summary"]["evaluated"], 4)
+        self.assertEqual(report["summary"]["errors"], 0)
+        self.assertTrue(all(p["qualifies"] is False for p in report["prompts"]))
+        self.assertTrue(all(p["diagnosis"]["thinking_overrun"] is True for p in report["prompts"]))
+
+
 if __name__ == "__main__":
     unittest.main()
