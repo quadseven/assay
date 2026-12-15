@@ -50,7 +50,7 @@ import threading
 import time
 import weakref
 from collections import Counter
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import TextIO
@@ -433,8 +433,22 @@ def _make_seeded_random(seed: int):
     return _seeded_random
 
 
+def _lookup_run(runs: dict[int, _Run], number: int, lock: threading.Lock | None) -> _Run:
+    if lock is None:
+        return runs[number]
+    with lock:
+        return runs[number]
+
+
 @contextlib.contextmanager
-def _patched(gateway_host: str, runs: dict[int, _Run], cache: ReplyCache, *, seed: int = 0) -> Iterator[None]:
+def _patched(
+    gateway_host: str,
+    runs: dict[int, _Run],
+    cache: ReplyCache,
+    *,
+    seed: int = 0,
+    runs_lock: threading.Lock | None = None,
+) -> Iterator[None]:
     """Stand the fixtures in for GitHub, keep every other host offline, and
     route model calls through the cache."""
     import github_app_auth
@@ -455,7 +469,7 @@ def _patched(gateway_host: str, runs: dict[int, _Run], cache: ReplyCache, *, see
     _seeded_random = _make_seeded_random(seed)
 
     def run_of(number) -> _Run:
-        return runs[int(number)]
+        return _lookup_run(runs, int(number), runs_lock)
 
     def fetch_diff(_token, _owner, _repo, number, **_k):
         return run_of(number).fixture["diff"]
@@ -609,22 +623,35 @@ def _prepare(grug: Path, gateway_url: str) -> None:
 
 
 def _drive(
-    grug: Path, corpus: list[dict], gateway_url: str, cache_dir: Path, workers: int, review, seed: int = 0
+    grug: Path,
+    corpus: Iterable[dict],
+    gateway_url: str,
+    cache_dir: Path,
+    workers: int,
+    review,
+    seed: int = 0,
 ):
     _prepare(grug, gateway_url)
-    runs = {i: _Run(i, f, seed=seed) for i, f in enumerate(corpus, start=1)}
+    runs: dict[int, _Run] = {}
+    runs_lock = threading.Lock()
     host = urlparse(gateway_url).hostname or ""
     with (
         ReplyCache(cache_dir / "replies.jsonl") as cache,
-        _patched(host, runs, cache, seed=seed),
+        _patched(host, runs, cache, seed=seed, runs_lock=runs_lock),
         ThreadPoolExecutor(max_workers=workers) as pool,
     ):
-        return list(pool.map(review, runs.values())), cache
+        futures = []
+        for idx, fixture in enumerate(corpus, start=1):
+            run = _Run(idx, fixture, seed=seed)
+            with runs_lock:
+                runs[idx] = run
+            futures.append(pool.submit(review, run))
+        return [future.result() for future in futures], cache
 
 
 def replay_pipeline(
     grug: Path,
-    corpus: list[dict],
+    corpus: Iterable[dict],
     *,
     gateway_url: str,
     cache_dir: Path,
@@ -637,7 +664,7 @@ def replay_pipeline(
 
 def replay_reviews(
     grug: Path,
-    corpus: list[dict],
+    corpus: Iterable[dict],
     *,
     gateway_url: str,
     cache_dir: Path,

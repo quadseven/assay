@@ -26,6 +26,7 @@ import subprocess
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -140,6 +141,31 @@ def _fetch_pr_reviews(
     return dict(gh_client.map_bounded(prs, _fetch_one, max_workers=gh_workers))
 
 
+def _collect_tickets_and_reviews(
+    repo: str,
+    prs: list[dict],
+    tickets: list[dict],
+    fields: str,
+    bot: str,
+    call,
+    gh_workers: int,
+) -> tuple[list[dict], dict[str, list[dict]]]:
+    if gh_workers == 1:
+        return (
+            _fetch_missing_tickets(repo, prs, tickets, fields, call, gh_workers),
+            _fetch_pr_reviews(repo, prs, bot, call, gh_workers),
+        )
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        missing_fut = pool.submit(_fetch_missing_tickets, repo, prs, tickets, fields, call, gh_workers)
+        reviews_fut = pool.submit(_fetch_pr_reviews, repo, prs, bot, call, gh_workers)
+        try:
+            return missing_fut.result(), reviews_fut.result()
+        except BaseException:
+            missing_fut.cancel()
+            reviews_fut.cancel()
+            raise
+
+
 def collect_repo(
     repo: str,
     since: str,
@@ -206,8 +232,10 @@ def collect_repo(
             "results may be truncated — shorten --days or paginate"
         )
     prs = [p for p in prs_raw if (p.get("headRefName") or "").startswith("loom/")]
-    tickets.extend(_fetch_missing_tickets(repo, prs, tickets, fields, _guarded, gh_workers))
-    reviews = _fetch_pr_reviews(repo, prs, bot, _guarded, gh_workers)
+    missing_tickets, reviews = _collect_tickets_and_reviews(
+        repo, prs, tickets, fields, bot, _guarded, gh_workers
+    )
+    tickets.extend(missing_tickets)
     return {"repo": repo, "private": private, "prs": prs, "tickets": tickets, "reviews": reviews}
 
 

@@ -5,6 +5,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import queue
+import textwrap
+import threading
+import time
 import types
 
 import prr_corpus as corpus
@@ -305,3 +309,378 @@ def test_replay_detects_diff_and_pr_text_digest_drift():
     assert rows["sidecar-drift"]["status"] == "error"
     assert "input drift" in rows["sidecar-drift"]["error"]
     assert all(rows[k]["findings"] == [] for k in ("diff-drift", "text-drift", "sidecar-drift"))
+
+
+class _ConcurrencyTracker:
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.active = 0
+        self.peak = 0
+        self.events: list[tuple[str, str]] = []
+
+    def enter(self, kind: str, key: str) -> None:
+        with self.lock:
+            self.active += 1
+            self.peak = max(self.peak, self.active)
+            self.events.append((kind, key))
+
+    def exit(self) -> None:
+        with self.lock:
+            self.active -= 1
+
+
+def test_fetch_diff_and_text_overlap_and_respect_gh_workers_semaphore():
+    barrier = threading.Barrier(2, timeout=2.0)
+
+    def overlapping_diff(repo, base, head):
+        barrier.wait()
+        return DIFF
+
+    def overlapping_text(repo, number):
+        barrier.wait()
+        return {"title": f"T{number}", "body": "B"}
+
+    rows = replay.replay(
+        [_case("solo")], lambda fx: [_review()], overlapping_diff, overlapping_text, gh_workers=2
+    )
+    assert rows["solo"]["status"] == "scored"
+
+    tracker = _ConcurrencyTracker()
+
+    def bounded_diff(repo, base, head):
+        tracker.enter("diff", head)
+        try:
+            time.sleep(0.02)
+            return DIFF
+        finally:
+            tracker.exit()
+
+    def bounded_text(repo, number):
+        tracker.enter("text", str(number))
+        try:
+            time.sleep(0.02)
+            return {"title": f"T{number}", "body": "B"}
+        finally:
+            tracker.exit()
+
+    cases = [{**_case(f"c{i}"), "pr": i, "head_sha": f"{i}" * 40} for i in range(4)]
+    bounded_rows = replay.replay(
+        cases,
+        lambda fx: [_review() for _ in fx],
+        bounded_diff,
+        bounded_text,
+        gh_workers=3,
+    )
+    assert list(bounded_rows) == ["c0", "c1", "c2", "c3"]
+    assert 1 < tracker.peak <= 3
+
+
+def test_fetch_diff_and_text_stay_sequential_at_gh_workers_one():
+    tracker = _ConcurrencyTracker()
+    cases = [
+        {**_case("c0"), "pr": 1, "head_sha": "1" * 40},
+        {**_case("c1"), "pr": 2, "head_sha": "2" * 40},
+        {**_case("c2"), "pr": 3, "head_sha": "3" * 40},
+    ]
+
+    def seq_diff(repo, base, head):
+        tracker.enter("diff", head[:1])
+        try:
+            if head.startswith("2"):
+                raise corpus.GitHubError("diff unavailable")
+            return DIFF
+        finally:
+            tracker.exit()
+
+    def seq_text(repo, number):
+        tracker.enter("text", str(number))
+        try:
+            return {"title": f"T{number}", "body": "B"}
+        finally:
+            tracker.exit()
+
+    rows = replay.replay(cases, lambda fx: [_review() for _ in fx], seq_diff, seq_text, gh_workers=1)
+    assert tracker.peak == 1
+    assert tracker.events == [("diff", "1"), ("text", "1"), ("diff", "2"), ("diff", "3"), ("text", "3")]
+    assert [rows[cid]["status"] for cid in ("c0", "c1", "c2")] == ["scored", "error", "scored"]
+
+
+def test_fetch_errors_propagate_cleanly_in_concurrent_mode():
+    cases = [
+        {**_case("ok"), "pr": 1, "head_sha": "1" * 40},
+        {**_case("text-err"), "pr": 2, "head_sha": "2" * 40},
+    ]
+
+    def text_with_gh_error(repo, number):
+        if number == 2:
+            raise corpus.GitHubError("pull not found")
+        return {"title": "T1", "body": "B"}
+
+    rows = replay.replay(
+        cases, lambda fx: [_review() for _ in fx], lambda *_: DIFF, text_with_gh_error, gh_workers=2
+    )
+    assert rows["ok"]["status"] == "scored"
+    assert rows["text-err"]["status"] == "error"
+    assert "pull not found" in rows["text-err"]["error"]
+
+    def crashing_text(repo, number):
+        raise RuntimeError("unexpected fetch crash")
+
+    with pytest.raises(RuntimeError, match="unexpected fetch crash"):
+        replay.replay([_case("boom")], lambda fx: [_review()], lambda *_: DIFF, crashing_text, gh_workers=2)
+
+
+def test_streaming_replay_starts_review_before_all_fetches_finish_and_preserves_order():
+    first_review_started = threading.Event()
+    cases = [
+        {**_case("c0"), "pr": 10, "head_sha": "0" * 40},
+        {**_case("c1"), "pr": 11, "head_sha": "1" * 40},
+        {**_case("c2"), "pr": 12, "head_sha": "2" * 40},
+    ]
+
+    def fetch_diff(repo, base, head):
+        if head.startswith("0"):
+            assert first_review_started.wait(timeout=2.0), "review did not start before c0 fetch completed"
+        if head.startswith("2"):
+            raise corpus.GitHubError("gone")
+        return DIFF
+
+    reviewed_order: list[str] = []
+
+    def streaming_review(fixtures):
+        out = []
+        for fx in fixtures:
+            reviewed_order.append(fx["id"])
+            first_review_started.set()
+            out.append(_review(seconds=len(out) + 1))
+        return out
+
+    rows = replay.replay(
+        cases,
+        streaming_review,
+        fetch_diff,
+        lambda repo, number: {"title": f"T{number}", "body": "B"},
+        gh_workers=2,
+        stream=True,
+    )
+    assert first_review_started.is_set()
+    assert reviewed_order == ["c1", "c0"]
+    assert list(rows) == ["c0", "c1", "c2"]
+    assert [rows[cid]["status"] for cid in ("c0", "c1", "c2")] == ["scored", "scored", "error"]
+
+
+def test_streaming_replay_handles_all_failed_and_unexpected_errors():
+    called = False
+
+    def never_called(fixtures):
+        nonlocal called
+        called = True
+        return list(fixtures)
+
+    rows = replay.replay(
+        [_case("a"), _case("b")],
+        never_called,
+        lambda *_: (_ for _ in ()).throw(corpus.GitHubError("nope")),
+        lambda *_: {"title": "", "body": ""},
+        gh_workers=2,
+        stream=True,
+    )
+    assert not called
+    assert [rows["a"]["status"], rows["b"]["status"]] == ["error", "error"]
+
+    def failing_review(fixtures):
+        next(iter(fixtures))
+        raise ValueError("review exploded")
+
+    with pytest.raises(ValueError, match="review exploded"):
+        replay.replay(
+            [_case("a"), _case("b")],
+            failing_review,
+            lambda *_: DIFF,
+            lambda *_: {"title": "T", "body": "B"},
+            gh_workers=2,
+            stream=True,
+        )
+
+    def crashing_second_diff(repo, base, head):
+        if head.startswith("2"):
+            time.sleep(0.02)
+            raise RuntimeError("mid-stream fetch crash")
+        return DIFF
+
+    cases = [{**_case("a"), "head_sha": "1" * 40}, {**_case("b"), "head_sha": "2" * 40}]
+    with pytest.raises(RuntimeError, match="mid-stream fetch crash"):
+        replay.replay(
+            cases,
+            lambda fixtures: [_review() for _ in fixtures],
+            crashing_second_diff,
+            lambda *_: {"title": "T", "body": "B"},
+            gh_workers=2,
+            stream=True,
+        )
+
+
+def _write_streaming_grug_stub(root, on_review_started_flag: str):
+    (root / "k8s").mkdir(parents=True)
+    (root / "k8s" / "consumer-deployment.yaml").write_text(
+        "env:\n  - {name: GRUG_CAVE_GATEWAY_URL, value: http://gw.invalid}\n",
+        encoding="utf-8",
+    )
+    stubs = {
+        "llm_client.py": (
+            "def _call_backend(config, messages, cancel_event=None): raise AssertionError('unused')\n"
+            "def _load_poolside_key(): return ''\n"
+            "def _load_openrouter_key(): return ''\n"
+            "def _load_opencode_go_key(): return ''\n"
+        ),
+        "github_app_auth/__init__.py": "def get_install_token(i): return 't'\n",
+        "adapters/__init__.py": "",
+        "adapters/install_store.py": (
+            "def get_elder_last_reviewed(**k): return None\ndef put_elder_last_reviewed(**k): return None\n"
+        ),
+        "personas/__init__.py": "",
+        "personas/review_publish.py": (
+            "from concurrent.futures import ThreadPoolExecutor\n"
+            "def is_real_degradation(reason): return bool(reason)\n"
+            "def with_install_token_retry(i, fn): return fn('t')\n"
+        ),
+        "personas/code_reviewer/__init__.py": "",
+        "personas/code_reviewer/dispatch.py": textwrap.dedent(
+            f"""
+            from concurrent.futures import ThreadPoolExecutor
+            import threading, types
+            REVIEW_STARTED = threading.Event()
+            SEEN_TITLES = []
+            def with_install_token_retry(i, fn): return fn("t")
+            def fetch_pr_diff(*a, **k): return ""
+            def fetch_file_contents(*a, **k): return {{}}
+            def build_issue_details_fetcher(**k): return lambda n: {{}}
+            def post_check_run(*a, **k): return {{"id": 1}}
+            def post_review(*a, **k): return {{"id": 2}}
+            def plan_publish(evaluation, **k): return evaluation
+            def dispatch_code_review(payload, *, blocking):
+                pr = payload["pull_request"]
+                diff = with_install_token_retry(1, lambda t: fetch_pr_diff(t, "o", "r", pr["number"]))
+                SEEN_TITLES.append(pr["title"])
+                if pr["title"] == "{on_review_started_flag}":
+                    REVIEW_STARTED.set()
+                finding = types.SimpleNamespace(
+                    file="new.py", line=1, severity="high", rule_name="r1", message=f"len={{len(diff)}}"
+                )
+                plan_publish(types.SimpleNamespace(findings=[finding], degraded_reason=None))
+                return {{"result": "ok"}}
+            """
+        ),
+    }
+    for rel, src in stubs.items():
+        path = root / "services" / "_shared" / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(src, encoding="utf-8")
+
+
+def test_streaming_replay_end_to_end_with_lr_pipeline(tmp_path, monkeypatch):
+    import os
+    import sys
+
+    grug_root = tmp_path / "grug"
+    _write_streaming_grug_stub(grug_root, on_review_started_flag="T11")
+    saved_env, saved_path, saved_mods = dict(os.environ), list(sys.path), set(sys.modules)
+    try:
+        monkeypatch.setenv("LR_GATEWAY_URL", "https://gw.invalid")
+        args = replay._parser().parse_args(
+            [
+                "--grug",
+                str(grug_root),
+                "--out",
+                str(tmp_path / "out.json"),
+                "--cache",
+                str(tmp_path / "cache"),
+                "--workers",
+                "2",
+                "--gh-workers",
+                "2",
+            ]
+        )
+        review_fn = replay._pipeline_review(args)
+        sys.path.insert(0, str(grug_root / "services" / "_shared"))
+        from personas.code_reviewer import dispatch as stub_dispatch
+
+        cases = [
+            {**_case("c0"), "pr": 10, "head_sha": "0" * 40},
+            {**_case("c1"), "pr": 11, "head_sha": "1" * 40},
+        ]
+
+        def fetch_diff(repo, base, head):
+            if head.startswith("0"):
+                assert stub_dispatch.REVIEW_STARTED.wait(timeout=2.0), (
+                    "lr_pipeline did not start reviewing c1 before c0 fetch completed"
+                )
+            return DIFF
+
+        rows = replay.replay(
+            cases,
+            review_fn,
+            fetch_diff,
+            lambda repo, number: {"title": f"T{number}", "body": "B"},
+            gh_workers=2,
+        )
+        assert stub_dispatch.REVIEW_STARTED.is_set()
+        assert list(rows) == ["c0", "c1"]
+        assert [rows["c0"]["status"], rows["c1"]["status"]] == ["scored", "scored"]
+        assert rows["c0"]["findings"][0]["rule"] == "r1"
+        assert rows["c1"]["findings"][0]["rule"] == "r1"
+    finally:
+        os.environ.clear()
+        os.environ.update(saved_env)
+        sys.path[:] = saved_path
+        for name in set(sys.modules) - saved_mods:
+            del sys.modules[name]
+
+
+def test_start_fetch_stream_handles_empty_cases_and_high_concurrency_without_race():
+    empty_inbox: queue.Queue = queue.Queue()
+    empty_pool = replay._start_fetch_stream(
+        [],
+        lambda case: (case["id"], None, None),
+        gh_workers=4,
+        inbox=empty_inbox,
+        stop_event=threading.Event(),
+    )
+    try:
+        kind, payload = empty_inbox.get(timeout=2.0)
+        assert kind is replay._FETCH_DONE and payload is None
+    finally:
+        empty_pool.shutdown(wait=True, cancel_futures=True)
+    assert empty_inbox.empty()
+
+    total_cases = 64
+    cases = [_case(f"c{i}") for i in range(total_cases)]
+    inbox: queue.Queue = queue.Queue()
+    stop_event = threading.Event()
+
+    def fetch_one(case: dict) -> tuple[str, dict | None, dict | None]:
+        idx = int(case["id"][1:])
+        if idx % 3 == 0:
+            time.sleep(0.001)
+        return case["id"], {"id": case["id"]}, None
+
+    pool = replay._start_fetch_stream(cases, fetch_one, gh_workers=8, inbox=inbox, stop_event=stop_event)
+    seen_ids: list[str] = []
+    done_count = 0
+    try:
+        while True:
+            kind, payload = inbox.get(timeout=5.0)
+            if kind is replay._FETCH_DONE:
+                done_count += 1
+                break
+            assert kind is replay._FETCH_RESULT
+            cid, fixture, err = payload
+            assert err is None and fixture == {"id": cid}
+            seen_ids.append(cid)
+    finally:
+        pool.shutdown(wait=True, cancel_futures=True)
+
+    assert done_count == 1
+    assert len(seen_ids) == total_cases
+    assert set(seen_ids) == {f"c{i}" for i in range(total_cases)}
+    assert inbox.empty()
