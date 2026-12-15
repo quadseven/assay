@@ -96,7 +96,8 @@ class TestParallelWorkerSweepAndResume(unittest.TestCase):
 
         import runner
 
-        cond = threading.Condition()
+        cond_lock = threading.Lock()
+        cond = threading.Condition(cond_lock)
         in_flight: dict[str, runner.ModelProxy] = {}
         concurrent_pair: list[tuple[str, runner.ModelProxy]] = []
         overlap_observed = False
@@ -109,20 +110,26 @@ class TestParallelWorkerSweepAndResume(unittest.TestCase):
             created_proxies.append(p)
             return p
 
+        def _overlap_ready() -> bool:
+            self.assertFalse(cond_lock.acquire(blocking=False))
+            return overlap_observed
+
         def fake_attempt(
             task, *, agent, label, timeout, env, proxy, baseline=None, prove_grading=True, prove_agent=True
         ):
             nonlocal overlap_observed
             name = task["name"]
             with cond:
+                self.assertFalse(cond_lock.acquire(blocking=False))
                 seen_proxies[name] = proxy
                 in_flight[name] = proxy
                 if len(in_flight) >= 2 and not overlap_observed:
+                    self.assertFalse(cond_lock.acquire(blocking=False))
                     overlap_observed = True
                     concurrent_pair[:] = list(in_flight.items())
                     cond.notify_all()
                 elif not overlap_observed:
-                    cond.wait_for(lambda: overlap_observed, timeout=5)
+                    cond.wait_for(_overlap_ready, timeout=5)
             try:
                 refused_before = len(proxy.refused)
                 if name == "alpha":
@@ -132,6 +139,7 @@ class TestParallelWorkerSweepAndResume(unittest.TestCase):
                 )
             finally:
                 with cond:
+                    self.assertFalse(cond_lock.acquire(blocking=False))
                     in_flight.pop(name, None)
 
         with (
@@ -522,12 +530,14 @@ class TestParallelWorkerSweepAndResume(unittest.TestCase):
             orig_close = p.close
 
             def tracked_end():
-                end_calls.append(worker_id)
+                with started_lock:
+                    end_calls.append(worker_id)
                 gate.set()
                 return orig_end()
 
             def tracked_close():
-                close_calls.append(worker_id)
+                with started_lock:
+                    close_calls.append(worker_id)
                 return orig_close()
 
             p.end_attempt = tracked_end
@@ -571,15 +581,19 @@ class TestParallelWorkerSweepAndResume(unittest.TestCase):
             rc = runner.sweep(
                 args, tasks, env={}, proxy=None, fingerprint="deadbeef01234567", proxy_factory=make_proxy
             )
+        with started_lock:
+            started_snapshot = list(started)
+            end_calls_snapshot = list(end_calls)
+            close_calls_snapshot = list(close_calls)
         self.assertEqual(rc, 3)
         self.assertFalse(out.exists())
-        self.assertIn("alpha", started)
-        self.assertLessEqual(set(started), {"alpha", "beta"})
+        self.assertIn("alpha", started_snapshot)
+        self.assertLessEqual(set(started_snapshot), {"alpha", "beta"})
         self.assertEqual(len(created_proxies), 2)
-        self.assertIn(0, end_calls)
-        self.assertIn(1, end_calls)
-        self.assertIn(0, close_calls)
-        self.assertIn(1, close_calls)
+        self.assertIn(0, end_calls_snapshot)
+        self.assertIn(1, end_calls_snapshot)
+        self.assertIn(0, close_calls_snapshot)
+        self.assertIn(1, close_calls_snapshot)
 
     def test_cross_worker_fatal_abort_stops_new_tasks_and_cleans_up_proxies(self):
         for mode in ("proxy_busy", "mismatched", "corpus_drift"):
