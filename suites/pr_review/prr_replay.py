@@ -52,10 +52,13 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import queue
 import re
 import subprocess
 import sys
-from collections.abc import Callable
+import threading
+from collections.abc import Callable, Iterable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import prr_corpus as corpus
@@ -193,6 +196,154 @@ def _verify_replay_digests(
     return None
 
 
+_FETCH_RESULT = object()
+_FETCH_ERROR = object()
+_FETCH_DONE = object()
+
+
+def _guarded_call(semaphore: threading.Semaphore, fn, *args):
+    with semaphore:
+        return fn(*args)
+
+
+def _fetch_pair(
+    case: dict,
+    fetch_diff: Callable[[str, str, str], str],
+    fetch_text: Callable[[str, int], dict],
+    semaphore: threading.Semaphore | None,
+) -> tuple[str, dict]:
+    if semaphore is None:
+        diff = fetch_diff(case["repo"], case["base_sha"], case["head_sha"])
+        if not diff.strip():
+            raise corpus.GitHubError("empty diff")
+        text = fetch_text(case["repo"], case["pr"])
+        return diff, text
+    with ThreadPoolExecutor(max_workers=2) as pair_pool:
+        diff_fut = pair_pool.submit(
+            _guarded_call, semaphore, fetch_diff, case["repo"], case["base_sha"], case["head_sha"]
+        )
+        text_fut = pair_pool.submit(_guarded_call, semaphore, fetch_text, case["repo"], case["pr"])
+        try:
+            diff = diff_fut.result()
+            if not diff.strip():
+                text_fut.cancel()
+                raise corpus.GitHubError("empty diff")
+            text = text_fut.result()
+            return diff, text
+        except BaseException:
+            diff_fut.cancel()
+            text_fut.cancel()
+            raise
+
+
+def _fetch_case(
+    case: dict,
+    fetch_diff: Callable[[str, str, str], str],
+    fetch_text: Callable[[str, int], dict],
+    digests: dict[str, dict[str, str]] | None,
+    semaphore: threading.Semaphore | None,
+) -> tuple[str, dict | None, dict | None]:
+    try:
+        diff, text = _fetch_pair(case, fetch_diff, fetch_text, semaphore)
+        drift = _verify_replay_digests(case, diff, text, digests)
+        if drift is not None:
+            return case["id"], None, {"status": "error", "error": drift, "findings": []}
+        fixture = fixture_of(case, diff, text)
+        return case["id"], fixture, None
+    except corpus.GitHubError as exc:
+        return case["id"], None, {"status": "error", "error": f"unreadable: {exc}", "findings": []}
+
+
+def _review_row(got) -> dict:
+    if got.error:
+        return {"status": "error", "error": got.error, "findings": []}
+    return {
+        "status": "scored",
+        "findings": [finding_row(f) for f in got.findings],
+        "verdict_seconds": got.seconds,
+    }
+
+
+def _next_stream_fixture(
+    inbox: queue.Queue,
+    rows: dict[str, dict],
+) -> tuple[str, dict] | None:
+    while True:
+        kind, payload = inbox.get()
+        if kind is _FETCH_DONE:
+            return None
+        if kind is _FETCH_ERROR:
+            raise payload
+        cid, fixture, err = payload
+        if err is not None:
+            rows[cid] = err
+        elif fixture is not None:
+            return cid, fixture
+
+
+def _start_fetch_stream(
+    cases: list[dict],
+    fetch_one: Callable[[dict], tuple[str, dict | None, dict | None]],
+    gh_workers: int,
+    inbox: queue.Queue,
+    stop_event: threading.Event,
+) -> ThreadPoolExecutor:
+    remaining = len(cases)
+    remaining_lock = threading.Lock()
+    pool = ThreadPoolExecutor(max_workers=min(gh_workers, remaining))
+
+    def _run_case(case: dict) -> None:
+        nonlocal remaining
+        try:
+            if not stop_event.is_set():
+                inbox.put((_FETCH_RESULT, fetch_one(case)))
+        except BaseException as exc:
+            stop_event.set()
+            inbox.put((_FETCH_ERROR, exc))
+        finally:
+            with remaining_lock:
+                remaining -= 1
+                done = remaining == 0
+            if done:
+                inbox.put((_FETCH_DONE, None))
+
+    for case in cases:
+        pool.submit(_run_case, case)
+    return pool
+
+
+def _replay_stream(
+    cases: list[dict],
+    review: Callable[[Iterable[dict]], list],
+    fetch_one: Callable[[dict], tuple[str, dict | None, dict | None]],
+    gh_workers: int,
+) -> dict[str, dict]:
+    rows: dict[str, dict] = {}
+    inbox: queue.Queue = queue.Queue()
+    stop_event = threading.Event()
+    pool = _start_fetch_stream(cases, fetch_one, gh_workers, inbox, stop_event)
+    try:
+        first = _next_stream_fixture(inbox, rows)
+        if first is not None:
+            submitted_ids: list[str] = []
+
+            def _fixture_stream() -> Iterator[dict]:
+                item: tuple[str, dict] | None = first
+                while item is not None:
+                    cid, fixture = item
+                    submitted_ids.append(cid)
+                    yield fixture
+                    item = _next_stream_fixture(inbox, rows)
+
+            reviews = review(_fixture_stream())
+            for cid, got in zip(submitted_ids, reviews, strict=True):
+                rows[cid] = _review_row(got)
+    finally:
+        stop_event.set()
+        pool.shutdown(wait=True, cancel_futures=True)
+    return {case["id"]: rows[case["id"]] for case in cases}
+
+
 def replay(
     cases: list[dict],
     review: Callable[[list[dict]], list],
@@ -201,26 +352,25 @@ def replay(
     *,
     gh_workers: int = gh_client.DEFAULT_WORKERS,
     digests: dict[str, dict[str, str]] | None = None,
+    stream: bool | None = None,
 ) -> dict[str, dict]:
     """Findings-file rows for every case.
 
     `review` takes the fixtures and returns one `lr_pipeline.Review` per
     fixture, in order. A case that cannot be fetched or whose inputs drifted
     from pinned SHA-256 digests never reaches it."""
+    if gh_workers < 1:
+        raise ValueError("gh_workers must be >= 1")
+    if not cases:
+        return {}
+    semaphore = threading.Semaphore(gh_workers) if gh_workers > 1 else None
 
     def _fetch_one(case: dict) -> tuple[str, dict | None, dict | None]:
-        try:
-            diff = fetch_diff(case["repo"], case["base_sha"], case["head_sha"])
-            if not diff.strip():
-                raise corpus.GitHubError("empty diff")
-            text = fetch_text(case["repo"], case["pr"])
-            drift = _verify_replay_digests(case, diff, text, digests)
-            if drift is not None:
-                return case["id"], None, {"status": "error", "error": drift, "findings": []}
-            fixture = fixture_of(case, diff, text)
-            return case["id"], fixture, None
-        except corpus.GitHubError as exc:
-            return case["id"], None, {"status": "error", "error": f"unreadable: {exc}", "findings": []}
+        return _fetch_case(case, fetch_diff, fetch_text, digests, semaphore)
+
+    use_stream = getattr(review, "_accepts_stream", False) if stream is None else stream
+    if use_stream:
+        return _replay_stream(cases, review, _fetch_one, gh_workers)
 
     rows: dict[str, dict] = {}
     fixtures: list[dict] = []
@@ -231,14 +381,7 @@ def replay(
             fixtures.append(fixture)
     reviews = review(fixtures) if fixtures else []
     for fixture, got in zip(fixtures, reviews, strict=True):
-        if got.error:
-            rows[fixture["id"]] = {"status": "error", "error": got.error, "findings": []}
-        else:
-            rows[fixture["id"]] = {
-                "status": "scored",
-                "findings": [finding_row(f) for f in got.findings],
-                "verdict_seconds": got.seconds,
-            }
+        rows[fixture["id"]] = _review_row(got)
     return {case["id"]: rows[case["id"]] for case in cases}
 
 
@@ -249,11 +392,11 @@ def grug_sha(grug: Path) -> str:
     return done.stdout.strip()
 
 
-def _pipeline_review(args: argparse.Namespace) -> Callable[[list[dict]], list]:
+def _pipeline_review(args: argparse.Namespace) -> Callable[[Iterable[dict]], list]:
     sys.path.insert(0, str(LANE_REVIEW))
     import lr_pipeline
 
-    def review(fixtures: list[dict]) -> list:
+    def review(fixtures: Iterable[dict]) -> list:
         reviews, cache = lr_pipeline.replay_reviews(
             args.grug,
             fixtures,
@@ -265,6 +408,7 @@ def _pipeline_review(args: argparse.Namespace) -> Callable[[list[dict]], list]:
         print(f"model replies: {cache.hits} cached, {cache.misses} new", file=sys.stderr)
         return reviews
 
+    review._accepts_stream = True  # type: ignore[attr-defined]
     return review
 
 

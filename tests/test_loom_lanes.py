@@ -14,6 +14,8 @@ import json
 import os
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
@@ -727,9 +729,111 @@ class TestCollectorTruncationAndCrossRepo(unittest.TestCase):
                 return []
             raise AssertionError(f"unexpected gh_json args: {args}")
 
-        with patch.object(lanes_collect, "gh_json", side_effect=fake_gh_json):
+        with (
+            patch.object(lanes_collect, "gh_json", side_effect=fake_gh_json),
+            patch.object(lanes_collect, "gh", return_value=""),
+        ):
             with self.assertRaisesRegex(ValueError, "repository visibility"):
                 lanes_collect.collect_repo("example/widgets", "2026-10-05T00:00:00Z", "grug-tribe[bot]")
+
+
+class TestCollectorPhaseOverlap(unittest.TestCase):
+    @staticmethod
+    def _sample_prs() -> list[dict]:
+        return [
+            {
+                "number": 70 + i,
+                "title": f"PR {i}",
+                "headRefName": f"loom/{i}-work",
+                "body": f"Loom ticket example.widgets-{100 + i}, lane codex, model gpt-6-luna.",
+                "state": "MERGED",
+                "createdAt": "2026-10-10T10:00:00Z",
+                "mergedAt": "2026-10-10T11:00:00Z",
+                "url": f"https://github.com/example/widgets/pull/{70 + i}",
+            }
+            for i in range(3)
+        ]
+
+    @staticmethod
+    def _ticket_payload(num: int) -> dict:
+        return {
+            "number": num,
+            "title": f"Ticket {num}",
+            "body": "",
+            "comments": [],
+            "createdAt": "2026-10-10T09:00:00Z",
+            "url": f"https://github.com/example/widgets/issues/{num}",
+        }
+
+    def _run_tracked_collect(self, gh_workers: int, barrier: threading.Barrier | None = None):
+        lock = threading.Lock()
+        state = {"active": 0, "peak": 0, "barrier_tripped": False}
+        phases: list[str] = []
+
+        def track(kind: str, fn):
+            with lock:
+                state["active"] += 1
+                state["peak"] = max(state["peak"], state["active"])
+                phases.append(kind)
+            try:
+                time.sleep(0.005)
+                return fn()
+            finally:
+                with lock:
+                    state["active"] -= 1
+
+        def handle_issue_view(num_str: str):
+            if barrier is not None and num_str == "100":
+                barrier.wait()
+                state["barrier_tripped"] = True
+            return self._ticket_payload(int(num_str))
+
+        json_handlers = {
+            ("repo", "view"): lambda _args: track("repo", lambda: {"isPrivate": False}),
+            ("pr", "list"): lambda _args: track("pr_list", self._sample_prs),
+            ("issue", "list"): lambda _args: track("issue_list", list),
+            ("issue", "view"): lambda args: track("ticket", lambda: handle_issue_view(args[2])),
+        }
+
+        def fake_gh_json(*args):
+            return json_handlers[args[:2]](args)
+
+        def fake_gh(*args):
+            def _comment():
+                if barrier is not None and "pulls/70/comments" in args[2]:
+                    barrier.wait()
+                return json.dumps({"login": "grug-tribe[bot]", "body": "note", "reply": None}) + "\n"
+
+            return track("review", _comment)
+
+        with (
+            patch.object(lanes_collect, "gh_json", side_effect=fake_gh_json),
+            patch.object(lanes_collect, "gh", side_effect=fake_gh),
+        ):
+            result = lanes_collect.collect_repo(
+                "example/widgets", "2026-10-05T00:00:00Z", "grug-tribe[bot]", gh_workers=gh_workers
+            )
+        return result, state, phases
+
+    def test_missing_tickets_and_pr_reviews_overlap_and_respect_semaphore_bound(self):
+        collected, state, _ = self._run_tracked_collect(2, barrier=threading.Barrier(2, timeout=2.0))
+        self.assertTrue(state["barrier_tripped"])
+        self.assertLessEqual(state["peak"], 2)
+        self.assertEqual([t["number"] for t in collected["tickets"]], [100, 101, 102])
+        self.assertEqual(list(collected["reviews"]), ["70", "71", "72"])
+
+    def test_collect_repo_stays_sequential_at_gh_workers_one_and_matches_concurrent_output(self):
+        seq_result, seq_state, seq_phases = self._run_tracked_collect(1)
+        par_result, par_state, _ = self._run_tracked_collect(4)
+
+        self.assertEqual(seq_state["peak"], 1)
+        self.assertEqual(
+            seq_phases,
+            ["repo", "pr_list", "issue_list", "ticket", "ticket", "ticket", "review", "review", "review"],
+        )
+        self.assertGreater(par_state["peak"], 1)
+        self.assertLessEqual(par_state["peak"], 4)
+        self.assertEqual(par_result, seq_result)
 
 
 class TestDocumentationAlignment(unittest.TestCase):
