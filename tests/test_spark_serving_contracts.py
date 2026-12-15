@@ -6,9 +6,9 @@ from __future__ import annotations
 
 import ast
 import json
-import urllib.error
 from pathlib import Path
 
+import httpx
 import pytest
 from contracts import (
     CONTRACT_VERSION,
@@ -327,7 +327,7 @@ def test_a_probe_host_without_pillow_aborts_instead_of_failing_the_model(monkeyp
 
     calls = []
 
-    def fake_post(url, body, timeout=180.0):
+    def fake_post(url, body, timeout=180.0, *, client=None):
         calls.append(body)
         if "response_format" in body:
             return _chat('{"findings": []}')
@@ -335,7 +335,7 @@ def test_a_probe_host_without_pillow_aborts_instead_of_failing_the_model(monkeyp
             return _chat(
                 None,
                 finish_reason="tool_calls",
-                tool_calls=[{"function": {"name": "read_file", "arguments": "{}"}}],
+                tool_calls=[{"function": {"name": "read_file", "arguments": '{"path": "/etc/hostname"}'}}],
             )
         raise AssertionError("the vision request must never be sent")
 
@@ -346,7 +346,7 @@ def test_a_probe_host_without_pillow_aborts_instead_of_failing_the_model(monkeyp
     monkeypatch.setattr(probe, "_red_png_data_uri", no_pillow)
 
     try:
-        probe.probe("http://example.invalid", "m")
+        probe.probe("http://example.invalid", "m", trials=1)
     except ModuleNotFoundError:
         pass
     else:
@@ -354,15 +354,17 @@ def test_a_probe_host_without_pillow_aborts_instead_of_failing_the_model(monkeyp
     assert len(calls) == 2
 
 
-def _http_error(code: int, msg: str = "error") -> urllib.error.HTTPError:
-    return urllib.error.HTTPError("http://example.invalid/v1/chat/completions", code, msg, {}, None)
+def _http_error(code: int, msg: str = "error") -> httpx.HTTPStatusError:
+    req = httpx.Request("POST", "http://example.invalid/v1/chat/completions")
+    resp = httpx.Response(code, request=req, text=msg)
+    return httpx.HTTPStatusError(msg, request=req, response=resp)
 
 
 @pytest.mark.parametrize("code", [400, 404, 415, 422])
 def test_probe_records_non_transient_4xx_vision_refusal_as_held_false(monkeypatch, code):
     import probe
 
-    def fake_post(url, body, timeout=180.0):
+    def fake_post(url, body, timeout=180.0, *, client=None):
         if "response_format" in body:
             return _chat('{"findings": []}')
         if "tools" in body:
@@ -383,7 +385,7 @@ def test_probe_records_non_transient_4xx_vision_refusal_as_held_false(monkeypatc
     assert by_name["json_object"]["held"] is True
     assert by_name["tool_calling"]["held"] is True
     assert by_name["vision"]["held"] is False
-    assert "HTTPError" in by_name["vision"]["detail"]
+    assert "HTTPStatusError" in by_name["vision"]["detail"]
     assert result["qualifies"] is False
 
 
@@ -394,7 +396,8 @@ def test_probe_records_non_transient_4xx_vision_refusal_as_held_false(monkeypatc
         _http_error(429, "Too Many Requests"),
         _http_error(500, "Internal Server Error"),
         _http_error(503, "Service Unavailable"),
-        urllib.error.URLError("connection refused"),
+        httpx.ConnectError("connection refused"),
+        httpx.ReadTimeout("timed out"),
         TimeoutError("timed out"),
         OSError("network unreachable"),
     ],
@@ -402,7 +405,7 @@ def test_probe_records_non_transient_4xx_vision_refusal_as_held_false(monkeypatc
 def test_probe_reraises_transient_and_transport_errors_on_vision(monkeypatch, exc):
     import probe
 
-    def fake_post(url, body, timeout=180.0):
+    def fake_post(url, body, timeout=180.0, *, client=None):
         if "response_format" in body:
             return _chat('{"findings": []}')
         if "tools" in body:
@@ -425,7 +428,7 @@ def test_probe_reraises_transient_and_transport_errors_on_vision(monkeypatch, ex
 def test_probe_validates_read_file_tool_name_and_path_arg(monkeypatch):
     import probe
 
-    def fake_post(url, body, timeout=180.0):
+    def fake_post(url, body, timeout=180.0, *, client=None):
         if "response_format" in body:
             return _chat('{"findings": []}')
         if "tools" in body:
@@ -453,7 +456,7 @@ def test_probe_runs_all_four_contracts_across_multiple_trials_and_emits_version(
 
     calls = []
 
-    def fake_post(url, body, timeout=180.0):
+    def fake_post(url, body, timeout=180.0, *, client=None):
         calls.append(body)
         if "response_format" in body:
             return _chat('{"findings": []}')
@@ -492,7 +495,7 @@ def test_probe_disqualifies_when_any_single_trial_fails(monkeypatch):
 
     context_calls = 0
 
-    def fake_post(url, body, timeout=180.0):
+    def fake_post(url, body, timeout=180.0, *, client=None):
         nonlocal context_calls
         if "response_format" in body:
             return _chat('{"findings": []}')
@@ -514,7 +517,7 @@ def test_probe_disqualifies_when_any_single_trial_fails(monkeypatch):
     monkeypatch.setattr(probe, "_post", fake_post)
     monkeypatch.setattr(probe, "_red_png_data_uri", lambda: "data:image/png;base64,AAAA")
 
-    result = probe.probe("http://example.invalid", "m", trials=3, context_tokens=200)
+    result = probe.probe("http://example.invalid", "m", trials=3, context_tokens=200, fail_fast=False)
     by_name = {c["name"]: c for c in result["contracts"]}
     assert by_name["json_object"]["held"] is True
     assert by_name["tool_calling"]["held"] is True
@@ -528,7 +531,7 @@ def test_probe_disqualifies_when_any_single_trial_fails(monkeypatch):
 def test_probe_records_4xx_context_limit_error_as_held_false(monkeypatch):
     import probe
 
-    def fake_post(url, body, timeout=180.0):
+    def fake_post(url, body, timeout=180.0, *, client=None):
         if "response_format" in body:
             return _chat('{"findings": []}')
         if "tools" in body:
@@ -549,8 +552,10 @@ def test_probe_records_4xx_context_limit_error_as_held_false(monkeypatch):
     result = probe.probe("http://example.invalid", "m", trials=2, context_tokens=200)
     by_name = {c["name"]: c for c in result["contracts"]}
     assert by_name["context"]["held"] is False
-    assert "0/2 trials passed" in by_name["context"]["detail"]
-    assert "HTTPError" in by_name["context"]["detail"]
+    assert "0/1 trials passed" in by_name["context"]["detail"]
+    assert "HTTPStatusError" in by_name["context"]["detail"]
+    assert result["timings"]["decode_tok_s"] is None
+    assert result["timings"]["decode_tokens"] == 0
     assert result["qualifies"] is False
 
 
@@ -568,8 +573,15 @@ def test_probe_preserves_http_scheme_validation_and_cli_options(monkeypatch, cap
 
     captured = {}
 
-    def fake_probe(url, model, *, trials, context_tokens):
-        captured.update(url=url, model=model, trials=trials, context_tokens=context_tokens)
+    def fake_probe(url, model, *, trials, context_tokens, fail_fast, contracts):
+        captured.update(
+            url=url,
+            model=model,
+            trials=trials,
+            context_tokens=context_tokens,
+            fail_fast=fail_fast,
+            contracts=contracts,
+        )
         return {"contract_version": CONTRACT_VERSION, "qualifies": True}
 
     monkeypatch.setattr(probe, "probe", fake_probe)
@@ -577,12 +589,247 @@ def test_probe_preserves_http_scheme_validation_and_cli_options(monkeypatch, cap
         ["--url", "http://example.invalid", "--model", "m", "--trials", "4", "--context-tokens", "4096"]
     )
     assert rc == 0
-    assert captured == {"url": "http://example.invalid", "model": "m", "trials": 4, "context_tokens": 4096}
+    assert captured == {
+        "url": "http://example.invalid",
+        "model": "m",
+        "trials": 4,
+        "context_tokens": 4096,
+        "fail_fast": True,
+        "contracts": None,
+    }
     out = json.loads(capsys.readouterr().out)
     assert out["contract_version"] == CONTRACT_VERSION
 
     with pytest.raises(SystemExit):
         probe.main(["--url", "http://example.invalid", "--model", "m", "--trials", "0"])
+
+
+def test_probe_fail_fast_stops_on_first_failure_and_skips_unrun_contracts_and_decode(monkeypatch):
+    import probe
+
+    calls = []
+
+    def fake_post(url, body, timeout=180.0, *, client=None):
+        calls.append(body)
+        if "response_format" in body:
+            return _chat("not json")
+        raise AssertionError("later contracts and decode must not run after json_object fails")
+
+    def fail_if_called(*args, **kwargs):
+        raise AssertionError("unused contract fixtures must not be built")
+
+    monkeypatch.setattr(probe, "_post", fake_post)
+    monkeypatch.setattr(probe, "_red_png_data_uri", fail_if_called)
+    monkeypatch.setattr(probe, "_build_context_prompt", fail_if_called)
+
+    result = probe.probe("http://example.invalid", "m", trials=3, context_tokens=200)
+    assert len(calls) == 1
+    assert [c["name"] for c in result["contracts"]] == ["json_object"]
+    assert result["contracts"][0]["held"] is False
+    assert "0/1 trials passed" in result["contracts"][0]["detail"]
+    assert result["timings"]["decode_tok_s"] is None
+    assert result["timings"]["decode_tokens"] == 0
+    assert result["qualifies"] is False
+
+
+def test_probe_fail_fast_averages_timings_by_executed_trials(monkeypatch):
+    import probe
+
+    tool_calls_seen = 0
+    ticks = iter([0.0, 1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 5.0, 5.0, 7.0])
+
+    def fake_post(url, body, timeout=180.0, *, client=None):
+        nonlocal tool_calls_seen
+        if "response_format" in body:
+            return _chat('{"findings": []}')
+        if "tools" in body:
+            tool_calls_seen += 1
+            if tool_calls_seen == 1:
+                return _chat(
+                    None,
+                    finish_reason="tool_calls",
+                    tool_calls=[
+                        {"function": {"name": "read_file", "arguments": '{"path": "/etc/hostname"}'}}
+                    ],
+                )
+            return _chat("I will call the tool.")
+        raise AssertionError("vision, context, and decode must be skipped after tool_calling fails")
+
+    monkeypatch.setattr(probe, "_post", fake_post)
+    monkeypatch.setattr(probe.time, "monotonic", lambda: next(ticks))
+
+    result = probe.probe("http://example.invalid", "m", trials=3, context_tokens=200)
+    assert [c["name"] for c in result["contracts"]] == ["json_object", "tool_calling"]
+    assert "3/3 trials passed" in result["contracts"][0]["detail"]
+    assert "1/2 trials passed" in result["contracts"][1]["detail"]
+    assert result["timings"]["json_object_s"] == 1.0
+    assert result["timings"]["tool_calling_s"] == 2.0
+    assert result["timings"]["decode_tok_s"] is None
+    assert result["timings"]["decode_tokens"] == 0
+    assert result["qualifies"] is False
+
+
+def test_probe_no_fail_fast_runs_all_trials_contracts_and_decode(monkeypatch):
+    import probe
+
+    calls = []
+
+    def fake_post(url, body, timeout=180.0, *, client=None):
+        calls.append(body)
+        if "response_format" in body:
+            return _chat("not json")
+        if "tools" in body:
+            return _chat(
+                None,
+                finish_reason="tool_calls",
+                tool_calls=[{"function": {"name": "read_file", "arguments": '{"path": "/etc/hostname"}'}}],
+            )
+        if isinstance(body["messages"][0]["content"], list):
+            return _chat("Red")
+        if probe._CONTEXT_SENTINEL in body["messages"][0]["content"]:
+            return _chat(probe._CONTEXT_SENTINEL)
+        return {"choices": [{"message": {"content": "def rev(x): pass"}}], "usage": {"completion_tokens": 25}}
+
+    monkeypatch.setattr(probe, "_post", fake_post)
+    monkeypatch.setattr(probe, "_red_png_data_uri", lambda: "data:image/png;base64,AAAA")
+
+    result = probe.probe("http://example.invalid", "m", trials=2, context_tokens=200, fail_fast=False)
+    assert len(calls) == 2 * 4 + 1
+    assert [c["name"] for c in result["contracts"]] == list(probe.ALL_CONTRACTS)
+    assert result["contracts"][0]["held"] is False
+    assert "0/2 trials passed" in result["contracts"][0]["detail"]
+    assert result["timings"]["decode_tokens"] == 25
+    assert result["qualifies"] is False
+
+
+def test_probe_contracts_subset_skips_unselected_fixtures_and_never_qualifies(monkeypatch):
+    import probe
+
+    order = []
+
+    def fake_post(url, body, timeout=180.0, *, client=None):
+        if "response_format" in body:
+            order.append("json_object")
+            return _chat('{"findings": []}')
+        if "tools" in body:
+            order.append("tool_calling")
+            return _chat(
+                None,
+                finish_reason="tool_calls",
+                tool_calls=[{"function": {"name": "read_file", "arguments": '{"path": "/etc/hostname"}'}}],
+            )
+        if isinstance(body["messages"][0]["content"], list):
+            raise AssertionError("vision must not run when excluded")
+        if probe._CONTEXT_SENTINEL in body["messages"][0]["content"]:
+            raise AssertionError("context must not run when excluded")
+        order.append("decode")
+        return {"choices": [{"message": {"content": "ok"}}], "usage": {"completion_tokens": 8}}
+
+    def fail_if_called(*args, **kwargs):
+        raise AssertionError("unselected fixture builder must not be called")
+
+    monkeypatch.setattr(probe, "_post", fake_post)
+    monkeypatch.setattr(probe, "_red_png_data_uri", fail_if_called)
+    monkeypatch.setattr(probe, "_build_context_prompt", fail_if_called)
+
+    result = probe.probe(
+        "http://example.invalid",
+        "m",
+        trials=2,
+        contracts=("tool_calling", "json_object"),
+    )
+    assert order == ["json_object", "json_object", "tool_calling", "tool_calling", "decode"]
+    assert [c["name"] for c in result["contracts"]] == ["json_object", "tool_calling"]
+    assert all(c["held"] for c in result["contracts"])
+    assert result["timings"]["decode_tokens"] == 8
+    assert result["qualifies"] is False
+
+
+def test_probe_and_cli_reject_invalid_contracts_and_wire_flags(monkeypatch, capsys):
+    import probe
+
+    for bad in ([], ["bogus"], ["json_object", "nope"], "json_object"):
+        with pytest.raises(ValueError):
+            probe.probe("http://example.invalid", "m", contracts=bad)
+
+    for bad_cli in ("", "bogus", "json_object,bogus"):
+        with pytest.raises(SystemExit):
+            probe.main(["--url", "http://example.invalid", "--model", "m", "--contracts", bad_cli])
+
+    captured = {}
+
+    def fake_probe(url, model, *, trials, context_tokens, fail_fast, contracts):
+        captured.update(fail_fast=fail_fast, contracts=contracts)
+        return {"contract_version": CONTRACT_VERSION, "qualifies": False}
+
+    monkeypatch.setattr(probe, "probe", fake_probe)
+    rc = probe.main(
+        [
+            "--url",
+            "http://example.invalid",
+            "--model",
+            "m",
+            "--no-fail-fast",
+            "--contracts",
+            "vision,json_object",
+        ]
+    )
+    assert rc == 0
+    assert captured == {"fail_fast": False, "contracts": ("json_object", "vision")}
+    assert json.loads(capsys.readouterr().out)["qualifies"] is False
+
+
+def test_probe_reuses_single_httpx_client_and_closes_it(monkeypatch):
+    import probe
+
+    created_clients = []
+    seen_clients = []
+
+    class TrackingClient:
+        def __init__(self):
+            self.closed = False
+            created_clients.append(self)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            self.closed = True
+            return False
+
+    def fake_post(url, body, timeout=180.0, *, client=None):
+        seen_clients.append(client)
+        if "response_format" in body:
+            return _chat('{"findings": []}')
+        return {"choices": [{"message": {"content": "ok"}}], "usage": {"completion_tokens": 5}}
+
+    monkeypatch.setattr(probe.httpx, "Client", TrackingClient)
+    monkeypatch.setattr(probe, "_post", fake_post)
+
+    probe.probe("http://example.invalid", "m", trials=2, contracts=("json_object",))
+    assert len(created_clients) == 1
+    assert created_clients[0].closed is True
+    assert len(seen_clients) == 3
+    assert all(c is created_clients[0] for c in seen_clients)
+
+
+def test_post_uses_httpx_client_and_raises_http_status_error():
+    import probe
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content.decode())
+        if payload.get("fail"):
+            return httpx.Response(400, json={"error": "bad request"})
+        return httpx.Response(200, json={"ok": True})
+
+    transport = httpx.MockTransport(handler)
+    with httpx.Client(transport=transport) as client:
+        assert probe._post("http://example.invalid/v1/chat/completions", {"fail": False}, client=client) == {
+            "ok": True
+        }
+        with pytest.raises(httpx.HTTPStatusError) as exc_info:
+            probe._post("http://example.invalid/v1/chat/completions", {"fail": True}, client=client)
+        assert exc_info.value.response.status_code == 400
 
 
 # --- documentation parity --------------------------------------------------
@@ -620,7 +867,7 @@ def _find_missing_readme_identifiers(readme_text: str, identifiers: list[str]) -
 def _run_mocked_probe(monkeypatch) -> dict:
     import probe
 
-    def fake_post(url, body, timeout=180.0):
+    def fake_post(url, body, timeout=180.0, *, client=None):
         if "response_format" in body:
             return _chat('{"findings": []}')
         if "tools" in body:
