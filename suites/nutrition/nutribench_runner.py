@@ -57,15 +57,23 @@ if str(_HERE) not in sys.path:
     sys.path.insert(0, str(_HERE))
 
 
+from nutribench_core import (  # noqa: E402 -- must follow the sys.path insert above
+    AXES,
+    TOLERANCE,
+    RunMetrics,
+    format_axis_summary_lines,
+    format_axis_value,
+    grade_row,
+    parse_json,
+)
+from nutribench_core import (  # noqa: E402 -- re-exported for backward compatibility
+    within_tolerance as within_tolerance,
+)
+
 log = logging.getLogger("assay.nutrition.nutribench")
 
 OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434").rstrip("/")
 OLLAMA_TIMEOUT = float(os.getenv("OLLAMA_TIMEOUT", "120"))
-
-# Pass criterion: predicted within +/-N% of ground truth. NutriBench paper
-# uses tighter bands; 20% is a generous starting threshold.
-TOLERANCE = 0.20
-AXES = ("energy", "protein", "carb", "fat")
 
 NB_DATA = _HERE / "data" / "nutribench"
 
@@ -200,27 +208,15 @@ def ollama_generate_nb(
     try:
         data = _post_json(url, body, timeout=OLLAMA_TIMEOUT)
     except Exception as e:
+        log.warning("Ollama request failed: %s", e)
         return None, time.time() - t0, f"http_error: {e}"
     elapsed = time.time() - t0
     text = data.get("response") or ""
-    try:
-        parsed = json.loads(text)
-        if isinstance(parsed, dict):
-            return parsed, elapsed, text
-    except json.JSONDecodeError as e:
-        log.debug("Ollama JSON parse failed: %s", e)
+    parsed = parse_json(text)
+    if parsed is not None:
+        return parsed, elapsed, text
+    log.debug("Ollama JSON parse failed (raw=%r)", text[:120])
     return None, elapsed, text
-
-
-def within_tolerance(actual: float, predicted: float, tol: float = TOLERANCE) -> bool:
-    """Predicted within +/-tol fraction of actual. Special-case zero
-    (e.g. "bottle of water" rows) to allow predicted <= 5 (small slack).
-    """
-    if actual <= 0:
-        return abs(predicted) <= 5.0
-    low = actual * (1 - tol)
-    high = actual * (1 + tol)
-    return low <= predicted <= high
 
 
 def load_split(split: str, max_rows: int | None) -> list[dict]:
@@ -232,14 +228,56 @@ def load_split(split: str, max_rows: int | None) -> list[dict]:
     path = NB_DATA / rel
     if not path.exists():
         raise FileNotFoundError(f"NutriBench parquet missing: {path}")
-    con = duckdb.connect()
-    sql = f"SELECT meal_description, carb, fat, energy, protein FROM '{path}'"
-    if max_rows and max_rows > 0:
-        sql += f" LIMIT {max_rows}"
-    rows = con.execute(sql).fetchall()
+    sql = (
+        "SELECT meal_description, carb, fat, energy, protein "
+        "FROM read_parquet(?) "
+        "ORDER BY meal_description, energy, protein, carb, fat"
+    )
+    params: list[object] = [str(path)]
+    if max_rows is not None and max_rows > 0:
+        sql += " LIMIT ?"
+        params.append(int(max_rows))
+    with duckdb.connect() as con:
+        rows = con.execute(sql, params).fetchall()
     return [
         {"meal_description": r[0], "carb": r[1], "fat": r[2], "energy": r[3], "protein": r[4]} for r in rows
     ]
+
+
+def _load_slice_file(slice_file: Path, parser: argparse.ArgumentParser) -> tuple[list[dict], bytes]:
+    corpus = slice_file.read_bytes()
+    reader = csv.DictReader(io.StringIO(corpus.decode("utf-8"), newline=""))
+    required = {"meal_description", *(f"expected_{axis}" for axis in AXES)}
+    if missing := required.difference(reader.fieldnames or []):
+        parser.error(f"slice file missing columns: {', '.join(sorted(missing))}")
+    rows = [
+        {
+            "meal_description": row["meal_description"],
+            **{axis: float(row[f"expected_{axis}"]) for axis in AXES},
+        }
+        for row in reader
+    ]
+    if not rows:
+        parser.error("slice file has no data rows")
+    return rows, corpus
+
+
+def _write_slice_output(
+    output: Path,
+    *,
+    model: str,
+    corpus: bytes,
+    responses: list[dict],
+    think: bool | None,
+) -> None:
+    record = {
+        "model": model,
+        "corpus_sha256": hashlib.sha256(corpus).hexdigest(),
+        "responses": responses,
+    }
+    if think is not None:
+        record["think"] = think
+    output.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
 
 
 def main() -> int:
@@ -256,90 +294,59 @@ def main() -> int:
 
     if args.output and not args.slice_file:
         p.error("--output requires --slice-file")
+    corpus = b""
     if args.slice_file:
-        corpus = args.slice_file.read_bytes()
-        reader = csv.DictReader(io.StringIO(corpus.decode("utf-8"), newline=""))
-        required = {"meal_description", *(f"expected_{axis}" for axis in AXES)}
-        if missing := required.difference(reader.fieldnames or []):
-            p.error(f"slice file missing columns: {', '.join(sorted(missing))}")
-        rows = [
-            {
-                "meal_description": row["meal_description"],
-                **{axis: float(row[f"expected_{axis}"]) for axis in AXES},
-            }
-            for row in reader
-        ]
-        if not rows:
-            p.error("slice file has no data rows")
+        rows, corpus = _load_slice_file(args.slice_file, p)
         source = f"slice-file={args.slice_file}"
     else:
         rows = load_split(args.split, args.max_rows)
         source = f"split={args.split}"
     print(f"\n=== NutriBench eval  --  model={args.model} {source} rows={len(rows)} ===\n")
 
-    pass_counts = {"energy": 0, "protein": 0, "carb": 0, "fat": 0}
-    abs_errors = {"energy": [], "protein": [], "carb": [], "fat": []}
-    rel_errors = {"energy": [], "protein": [], "carb": [], "fat": []}
-    fail_parse = 0
-    latencies: list[float] = []
+    metrics = RunMetrics()
     responses = []
 
     for i, row in enumerate(rows):
         parsed, elapsed, raw = ollama_generate_nb(
             model=args.model, meal_description=row["meal_description"], think=args.think
         )
-        latencies.append(elapsed)
         if args.output:
             responses.append({"response": raw, "elapsed_s": elapsed})
         if parsed is None:
-            fail_parse += 1
+            metrics.record_parse_failure(elapsed)
             print(f"  {i + 1:3d}/{len(rows)} PARSE-FAIL  {elapsed:5.1f}s  {raw[:80]}")
             continue
-        line_status = []
-        for axis in AXES:
-            actual = float(row[axis])
-            pred = float(parsed.get(axis, 0))
-            ok = within_tolerance(actual, pred)
-            if ok:
-                pass_counts[axis] += 1
-            abs_errors[axis].append(abs(pred - actual))
-            if actual > 0:
-                rel_errors[axis].append(abs(pred - actual) / actual)
-            line_status.append(f"{axis[0]}={'ok' if ok else 'X'}")
+        row_grade = grade_row(row, parsed, tol=TOLERANCE)
+        metrics.record_row(row_grade, elapsed)
+        line_status = [f"{axis[0]}={'ok' if row_grade.axes[axis].passed else 'X'}" for axis in AXES]
+        pred_energy = format_axis_value(row_grade.axes["energy"].predicted, ".0f")
+        pred_protein = format_axis_value(row_grade.axes["protein"].predicted, ".1f")
         print(
-            f"  {i + 1:3d}/{len(rows)} {' '.join(line_status)}  {elapsed:5.1f}s  | g={row['energy']:.0f} p={row['protein']:.1f} | pred g={parsed.get('energy', 0):.0f} p={parsed.get('protein', 0):.1f}"
+            f"  {i + 1:3d}/{len(rows)} {' '.join(line_status)}  {elapsed:5.1f}s  "
+            f"| g={row['energy']:.0f} p={row['protein']:.1f} | pred g={pred_energy} p={pred_protein}"
         )
 
-    n = len(rows)
-    n_parsed = n - fail_parse
     print()
     print("=" * 60)
     print(f"  RESULTS  --  {args.model} on {args.slice_file or args.split}")
     print("=" * 60)
-    print(f"  parse rate: {100 * n_parsed / n:.1f}%  ({n_parsed}/{n})")
-    if n_parsed > 0:
-        print(f"  pass rate by axis (within +/-{int(TOLERANCE * 100)}% of ground truth):")
-        for axis in AXES:
-            denom = n_parsed
-            print(
-                f"    {axis:8s}  {100 * pass_counts[axis] / denom:5.1f}%   "
-                f"MAE={sum(abs_errors[axis]) / max(len(abs_errors[axis]), 1):.1f}   "
-                f"MAPE={100 * sum(rel_errors[axis]) / max(len(rel_errors[axis]), 1):.1f}%"
-            )
-    if latencies:
-        latencies.sort()
-        print(f"  p95 latency: {latencies[int(0.95 * len(latencies))]:.1f}s")
-        print(f"  mean latency: {sum(latencies) / len(latencies):.1f}s")
+    print(f"  parse rate: {100 * metrics.parse_rate():.1f}%  ({metrics.parsed_rows}/{metrics.total_rows})")
+    for line in format_axis_summary_lines(metrics, tol=TOLERANCE):
+        print(line)
+    p95 = metrics.p95_latency()
+    mean_lat = metrics.mean_latency()
+    if p95 is not None and mean_lat is not None:
+        print(f"  p95 latency: {p95:.1f}s")
+        print(f"  mean latency: {mean_lat:.1f}s")
     print()
     if args.output:
-        record = {
-            "model": args.model,
-            "corpus_sha256": hashlib.sha256(corpus).hexdigest(),
-            "responses": responses,
-        }
-        if args.think is not None:
-            record["think"] = args.think
-        args.output.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+        _write_slice_output(
+            args.output,
+            model=args.model,
+            corpus=corpus,
+            responses=responses,
+            think=args.think,
+        )
     return 0
 
 

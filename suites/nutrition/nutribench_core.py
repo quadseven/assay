@@ -11,7 +11,7 @@ import json
 import math
 import re
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 # Pass criterion: predicted value within +/-20% of ground truth.
 TOLERANCE: float = 0.20
@@ -166,3 +166,93 @@ def grade_row(
         score=passed_axes / float(len(AXES)),
         passed=passed_axes == len(AXES),
     )
+
+
+def _empty_axis_counts() -> dict[str, int]:
+    return {axis: 0 for axis in AXES}
+
+
+def _empty_axis_errors() -> dict[str, list[float]]:
+    return {axis: [] for axis in AXES}
+
+
+@dataclass
+class RunMetrics:
+    """Run-level NutriBench metrics aggregated across all evaluated rows."""
+
+    total_rows: int = 0
+    parsed_rows: int = 0
+    pass_counts: dict[str, int] = field(default_factory=_empty_axis_counts)
+    abs_errors: dict[str, list[float]] = field(default_factory=_empty_axis_errors)
+    rel_errors: dict[str, list[float]] = field(default_factory=_empty_axis_errors)
+    latencies: list[float] = field(default_factory=list)
+
+    def _record_latency(self, elapsed_s: float) -> None:
+        if isinstance(elapsed_s, (int, float)) and not isinstance(elapsed_s, bool):
+            val = float(elapsed_s)
+            if math.isfinite(val):
+                self.latencies.append(val)
+
+    def record_parse_failure(self, elapsed_s: float) -> None:
+        """Record a row whose model output could not be parsed as JSON."""
+        self.total_rows += 1
+        self._record_latency(elapsed_s)
+
+    def record_row(self, row_grade: RowGrade, elapsed_s: float) -> None:
+        """Record a graded row, keeping only finite error values."""
+        self.total_rows += 1
+        self.parsed_rows += 1
+        self._record_latency(elapsed_s)
+        for axis in AXES:
+            grade = row_grade.axes[axis]
+            if grade.passed:
+                self.pass_counts[axis] += 1
+            if grade.abs_error is not None and math.isfinite(grade.abs_error):
+                self.abs_errors[axis].append(grade.abs_error)
+            if grade.rel_error is not None and math.isfinite(grade.rel_error):
+                self.rel_errors[axis].append(grade.rel_error)
+
+    def parse_rate(self) -> float:
+        """Fraction of total rows that parsed as JSON dicts."""
+        return (self.parsed_rows / self.total_rows) if self.total_rows > 0 else 0.0
+
+    def axis_pass_rate(self, axis: str) -> float:
+        """Fraction of total rows passing `axis` (parse failures count as failures)."""
+        return (self.pass_counts[axis] / self.total_rows) if self.total_rows > 0 else 0.0
+
+    def axis_mae(self, axis: str) -> float:
+        """Mean absolute error over finite observations for `axis`."""
+        finite = [v for v in self.abs_errors[axis] if math.isfinite(v)]
+        return (sum(finite) / len(finite)) if finite else 0.0
+
+    def axis_mape(self, axis: str) -> float:
+        """Mean absolute percentage error over finite observations for `axis`."""
+        finite = [v for v in self.rel_errors[axis] if math.isfinite(v)]
+        return (sum(finite) / len(finite)) if finite else 0.0
+
+    def mean_latency(self) -> float | None:
+        """Mean latency in seconds over finite recorded latencies."""
+        finite = [v for v in self.latencies if math.isfinite(v)]
+        return (sum(finite) / len(finite)) if finite else None
+
+    def p95_latency(self) -> float | None:
+        """95th-percentile latency in seconds over finite recorded latencies."""
+        finite = sorted(v for v in self.latencies if math.isfinite(v))
+        if not finite:
+            return None
+        idx = min(int(0.95 * len(finite)), len(finite) - 1)
+        return finite[idx]
+
+
+def format_axis_summary_lines(metrics: RunMetrics, *, tol: float = TOLERANCE) -> list[str]:
+    """Format the per-axis pass-rate, MAE, and MAPE summary lines."""
+    if metrics.total_rows <= 0:
+        return []
+    lines = [f"  pass rate by axis (within +/-{int(tol * 100)}% of ground truth):"]
+    for axis in AXES:
+        lines.append(
+            f"    {axis:8s}  {100 * metrics.axis_pass_rate(axis):5.1f}%   "
+            f"MAE={metrics.axis_mae(axis):.1f}   "
+            f"MAPE={100 * metrics.axis_mape(axis):.1f}%"
+        )
+    return lines
