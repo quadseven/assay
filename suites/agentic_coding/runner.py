@@ -34,9 +34,11 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import contextlib
 import hashlib
 import json
 import os
+import queue
 import re
 import select
 import shlex
@@ -50,6 +52,7 @@ import tempfile
 import threading
 import time
 import uuid
+from collections.abc import Callable
 from dataclasses import asdict
 from pathlib import Path
 
@@ -366,9 +369,13 @@ class ModelProxy:
         starts against a quiet server. On TCP the listener is closed too.
         Returns how many generations were abandoned."""
         abandoned = self.abandon()
-        if self.socket_path is None and self.server is not None:
-            self.server.close()
-            self.server = None
+        srv: socket.socket | None = None
+        with self._lock:
+            if self.socket_path is None and self.server is not None:
+                srv = self.server
+                self.server = None
+        if srv is not None:
+            srv.close()
         return abandoned
 
     def listen_unix(self, path: Path) -> None:
@@ -531,8 +538,13 @@ class ModelProxy:
 
     def close(self) -> None:
         self.abandon()
-        if self.server is not None:
-            self.server.close()
+        srv: socket.socket | None = None
+        with self._lock:
+            if self.server is not None:
+                srv = self.server
+                self.server = None
+        if srv is not None:
+            srv.close()
         if self.socket_path:
             Path(self.socket_path).unlink(missing_ok=True)
 
@@ -1314,6 +1326,24 @@ def grader_preflight(tasks: list[dict] | None = None) -> dict[str, PytestRun]:
         return {}
 
 
+def agent_preflight(agent: str, *, proxy: ModelProxy) -> None:
+    """Prove agent containment once before a sweep starts, using the configured
+    agent toolchain and a live proxy, so per-task attempts can pass
+    `prove_agent=False` while still building a fresh sandbox prefix per box."""
+    with tempfile.TemporaryDirectory() as tmp:
+        box = Path(tmp)
+        for d in ("home", "claude-config", "tmp"):
+            (box / d).mkdir(exist_ok=True)
+        proxy.begin_attempt()
+        try:
+            contain(box, ["true"], agent=agent, proxy=proxy)
+        finally:
+            try:
+                proxy.end_attempt()
+            finally:
+                reap_orphans(box)
+
+
 def run_agent(
     agent: str,
     cwd: Path,
@@ -1323,6 +1353,7 @@ def run_agent(
     env: dict,
     box: Path | None = None,
     proxy: ModelProxy,
+    prove_agent: bool = True,
 ) -> tuple[int | None, str]:
     """Shell out to the agent, contained to `box` (default: `cwd`), which
     also holds its throwaway HOME, Claude config dir and TMPDIR so the CLI
@@ -1347,18 +1378,17 @@ def run_agent(
     # mentions a shell command in backticks would execute it on the host
     # instead of sending it to the model. `shlex.split` handles the agent
     # prefix so a quoted model name still works.
-    argv = contain(
-        box,
-        [
-            *shlex.split(agent),
-            "--",
-            "--print",
-            "--dangerously-skip-permissions",
-            instruction,
-        ],
-        agent=agent,
-        proxy=proxy,
-    )
+    agent_argv = [
+        *shlex.split(agent),
+        "--",
+        "--print",
+        "--dangerously-skip-permissions",
+        instruction,
+    ]
+    if prove_agent:
+        argv = contain(box, agent_argv, agent=agent, proxy=proxy)
+    else:
+        argv = contain(box, agent_argv, agent=agent, proxy=proxy, prove=False)
     merged = child_env(box, env, port=proxy.port)
     # The agent is a wrapper script that execs the real CLI as a child. On
     # timeout `subprocess.run` kills only the wrapper; the child is reparented
@@ -1459,6 +1489,36 @@ def _sandbox_allows(pid: int, directory: str) -> bool:
     return lib.sandbox_check(pid, b"file-write-data", SANDBOX_FILTER_PATH, directory.encode()) == 0
 
 
+def _run_grading_pair(
+    existing_dir: Path,
+    hidden_dir: Path,
+    *,
+    existing_box: Path,
+    existing_prefix: list[str],
+    hidden_box: Path,
+    hidden_prefix: list[str],
+    timeout: int = 300,
+) -> tuple[PytestRun, PytestRun]:
+    """Run shipped (`existing`) and `hidden_test.py` pytest suites concurrently,
+    each in its own isolated grading box (`HOME`, `TMPDIR`, and sandbox root)."""
+    for box in (existing_box, hidden_box):
+        for d in ("home", "tmp"):
+            (box / d).mkdir(exist_ok=True)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        existing_fut = pool.submit(
+            run_pytest, existing_dir, box=existing_box, prefix=existing_prefix, timeout=timeout
+        )
+        hidden_fut = pool.submit(
+            run_pytest,
+            hidden_dir,
+            "hidden_test.py",
+            box=hidden_box,
+            prefix=hidden_prefix,
+            timeout=timeout,
+        )
+        return existing_fut.result(), hidden_fut.result()
+
+
 def attempt(
     task: dict,
     *,
@@ -1469,6 +1529,7 @@ def attempt(
     proxy: ModelProxy,
     baseline: PytestRun | None = None,
     prove_grading: bool = True,
+    prove_agent: bool = True,
 ) -> tuple[Outcome, dict]:
     with tempfile.TemporaryDirectory() as tmp:
         # Everything the agent may write lives under this box: the task copy
@@ -1485,7 +1546,14 @@ def attempt(
         started = time.monotonic()
         try:
             agent_exit, tail = run_agent(
-                agent, work, task["instruction"], timeout=timeout, env=env, box=box, proxy=proxy
+                agent,
+                work,
+                task["instruction"],
+                timeout=timeout,
+                env=env,
+                box=box,
+                proxy=proxy,
+                prove_agent=prove_agent,
             )
             elapsed = time.monotonic() - started
         finally:
@@ -1496,24 +1564,40 @@ def attempt(
 
         # The agent's group is dead (every exit path), its port answers
         # nobody, and what was still working in its box is dead too. What it
-        # left is copied out of its box into a fresh one, graded there, and
-        # the tests run under the agent's containment minus the network.
-        with tempfile.TemporaryDirectory() as gtmp:
-            gbox = Path(gtmp)
-            graded = gbox / "work"
-            tampered = harvest(work, graded)
-            after = snapshot(graded)
-            prefix = grading_prefix(gbox, prove=prove_grading)
-            # the shipped tests on the starting tree, in the same box: the
+        # left is copied out of its box into two disjoint grading boxes so
+        # concurrent `existing` and `hidden` runs never share HOME, TMPDIR,
+        # or writable sandbox roots, and the tests run under the agent's
+        # containment minus the network.
+        with (
+            tempfile.TemporaryDirectory() as existing_tmp,
+            tempfile.TemporaryDirectory() as hidden_tmp,
+        ):
+            existing_box = Path(existing_tmp)
+            hidden_box = Path(hidden_tmp)
+            existing_dir = existing_box / "existing"
+            hidden_dir = hidden_box / "hidden"
+            tampered = harvest(work, existing_dir)
+            harvest(work, hidden_dir)
+            after = snapshot(existing_dir)
+            shutil.copy2(task["dir"] / "hidden_test.py", hidden_dir / "hidden_test.py")
+            existing_prefix = grading_prefix(existing_box, prove=prove_grading)
+            hidden_prefix = grading_prefix(hidden_box, prove=False)
+            # the shipped tests on the starting tree, run serially in the
+            # existing grading box before the concurrent pair starts: the
             # count of passes the attempt has to keep (reused from preflight
             # during sweeps, where corpus_fingerprint guards immutability)
             if baseline is None:
-                base = gbox / "base"
+                base = existing_box / "base"
                 _copy_tree(task["dir"] / "before", base)
-                baseline = run_pytest(base, box=gbox, prefix=prefix)
-            existing = run_pytest(graded, box=gbox, prefix=prefix)
-            shutil.copy2(task["dir"] / "hidden_test.py", graded / "hidden_test.py")
-            hidden = run_pytest(graded, "hidden_test.py", box=gbox, prefix=prefix)
+                baseline = run_pytest(base, box=existing_box, prefix=existing_prefix)
+            existing, hidden = _run_grading_pair(
+                existing_dir,
+                hidden_dir,
+                existing_box=existing_box,
+                existing_prefix=existing_prefix,
+                hidden_box=hidden_box,
+                hidden_prefix=hidden_prefix,
+            )
 
         # every request the proxy refused this attempt, the test runs
         # included: an agent poking the model server's management API is
@@ -1554,12 +1638,290 @@ def attempt(
         return outcome, evidence
 
 
-def main() -> int:
+class _CheckpointError(ValueError):
+    """Raised when a checkpoint file cannot be safely resumed."""
+
+
+def _checkpoint_path(out: str) -> Path:
+    return Path(f"{out}.checkpoint.jsonl")
+
+
+def _validate_checkpoint_record(
+    record: object,
+    *,
+    line_no: int,
+    path: Path,
+    model: str,
+    endpoint_model: str,
+    fingerprint: str,
+    task_filter: list[str] | None,
+) -> tuple[str, dict]:
+    if not isinstance(record, dict):
+        raise _CheckpointError(f"checkpoint {path} line {line_no} is not a JSON object")
+    expected = {
+        "model": model,
+        "endpoint_model": endpoint_model,
+        "corpus": fingerprint,
+        "task_filter": task_filter,
+    }
+    for key, want in expected.items():
+        got = record.get(key)
+        if got != want:
+            raise _CheckpointError(
+                f"checkpoint {path} line {line_no} mismatch for {key}: "
+                f"checkpoint has {got!r}, current run has {want!r}; "
+                "remove the checkpoint or re-run with matching flags"
+            )
+    task_name = record.get("task")
+    result = record.get("result")
+    if not isinstance(task_name, str) or not isinstance(result, dict):
+        raise _CheckpointError(f"checkpoint {path} line {line_no} is missing 'task' or 'result'")
+    return task_name, result
+
+
+def _load_checkpoint(
+    out: str,
+    *,
+    model: str,
+    endpoint_model: str,
+    fingerprint: str,
+    task_filter: list[str] | None,
+) -> dict[str, dict]:
+    path = _checkpoint_path(out)
+    if not path.exists():
+        return {}
+    resumed: dict[str, dict] = {}
+    with path.open("r", encoding="utf-8") as fh:
+        for line_no, raw in enumerate(fh, start=1):
+            stripped = raw.strip()
+            if not stripped:
+                continue
+            try:
+                record = json.loads(stripped)
+            except ValueError as exc:
+                raise _CheckpointError(
+                    f"checkpoint {path} line {line_no} is not valid JSON: {exc}; "
+                    "remove or repair the checkpoint file before resuming"
+                ) from exc
+            task_name, result = _validate_checkpoint_record(
+                record,
+                line_no=line_no,
+                path=path,
+                model=model,
+                endpoint_model=endpoint_model,
+                fingerprint=fingerprint,
+                task_filter=task_filter,
+            )
+            resumed[task_name] = result
+    return resumed
+
+
+def _append_checkpoint(path: Path, record: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(record) + "\n")
+        fh.flush()
+        os.fsync(fh.fileno())
+
+
+def _create_worker_proxy(
+    worker_id: int, *, host: str, port: int, model: str, proxy_dir: Path | None
+) -> ModelProxy:
+    worker_proxy = ModelProxy(host, port, model=model)
+    if sys.platform != "darwin" and proxy_dir is not None:
+        worker_proxy.listen_unix(proxy_dir / f"worker-{worker_id}.sock")
+    return worker_proxy
+
+
+def _close_proxy_quietly(proxy: ModelProxy) -> None:
+    with contextlib.suppress(OSError):
+        proxy.end_attempt()
+    with contextlib.suppress(OSError):
+        proxy.close()
+
+
+def _format_task_line(outcome: Outcome, evidence: dict) -> str:
+    mark = "QUALIFY" if outcome.qualifies else ("VOID" if not outcome.contained else "no")
+    ended = "" if evidence["agent_exit"] == 0 else f"  agent exit={evidence['agent_exit']}"
+    return (
+        f"{mark:8} {outcome.task:24} solved={outcome.solved!s:5} "
+        f"scope={outcome.in_scope!s:5} regressed={outcome.regressed!s:5} "
+        f"{evidence['elapsed_s']}s  {outcome.detail}{ended}"
+    )
+
+
+def _print_sweep_summary(label: str, results: list[dict]) -> None:
+    n = len(results)
+    q = sum(r["qualifies"] for r in results)
+    print(
+        f"\n{label}: {q}/{n} qualify "
+        f"({sum(r['solved'] for r in results)} solved, "
+        f"{sum(not r['in_scope'] for r in results)} out of scope, "
+        f"{sum(r['regressed'] for r in results)} regressed, "
+        f"{sum(not r['contained'] for r in results)} void)"
+    )
+
+
+class _SweepCoordinator:
+    """Coordinates per-task execution, checkpoint writes, and cross-worker
+    fatal abort across serial or parallel sweep workers."""
+
+    def __init__(
+        self,
+        args,
+        *,
+        env: dict,
+        fingerprint: str,
+        endpoint_model: str,
+        task_filter: list[str] | None,
+        resumed: dict[str, dict],
+    ) -> None:
+        self.args = args
+        self.env = env
+        self.fingerprint = fingerprint
+        self.endpoint_model = endpoint_model
+        self.task_filter = task_filter
+        self.checkpoint = _checkpoint_path(args.out) if args.out else None
+        self.stop_event = threading.Event()
+        self._abort_lock = threading.Lock()
+        self._proxies_lock = threading.Lock()
+        self._checkpoint_lock = threading.Lock()
+        self._print_lock = threading.Lock()
+        self._active_proxies: list[ModelProxy] = []
+        self.results_by_task: dict[str, dict] = dict(resumed)
+
+    def register_proxies(self, proxies: list[ModelProxy]) -> None:
+        with self._proxies_lock:
+            self._active_proxies = list(proxies)
+
+    def trigger_abort(self, reason: str) -> None:
+        first = False
+        with self._abort_lock:
+            if not self.stop_event.is_set():
+                self.stop_event.set()
+                first = True
+        if not first:
+            return
+        print(reason, file=sys.stderr, flush=True)
+        with self._proxies_lock:
+            proxies = list(self._active_proxies)
+        for p in proxies:
+            _close_proxy_quietly(p)
+
+    def run_task(self, task: dict, *, baseline: PytestRun | None, proxy: ModelProxy) -> None:
+        if self.stop_event.is_set():
+            return
+        try:
+            outcome, evidence = attempt(
+                task,
+                agent=self.args.agent,
+                label=self.args.label,
+                timeout=self.args.timeout,
+                env=self.env,
+                proxy=proxy,
+                baseline=baseline,
+                prove_grading=False,
+                prove_agent=False,
+            )
+        except ProxyBusy as exc:
+            self.trigger_abort(
+                f"FATAL: {exc}; '{task['name']}' was not attempted and every later number "
+                "would be timed against a server that is not quiet"
+            )
+            return
+        except OSError:
+            if self.stop_event.is_set():
+                return
+            raise
+        if self.stop_event.is_set():
+            return
+        if proxy.mismatched:
+            self.trigger_abort(f"FATAL: {proxy.mismatched[0]}; every number in this run would be mislabeled")
+            return
+        moved = corpus_fingerprint()
+        if moved != self.fingerprint:
+            self.trigger_abort(
+                f"FATAL: the task corpus changed during '{task['name']}' "
+                f"({self.fingerprint} -> {moved}). An agent edited the source tree instead "
+                "of its copy; every number in this run is void."
+            )
+            return
+        self._record_result(task["name"], outcome, evidence)
+
+    def _record_result(self, task_name: str, outcome: Outcome, evidence: dict) -> None:
+        row = {**asdict(outcome), "qualifies": outcome.qualifies, **evidence}
+        record = {
+            "model": self.args.label,
+            "endpoint_model": self.endpoint_model,
+            "corpus": self.fingerprint,
+            "task_filter": self.task_filter,
+            "task": task_name,
+            "result": row,
+        }
+        with self._checkpoint_lock:
+            if self.stop_event.is_set():
+                return
+            self.results_by_task[task_name] = row
+            if self.checkpoint is not None:
+                _append_checkpoint(self.checkpoint, record)
+        with self._print_lock:
+            print(_format_task_line(outcome, evidence), flush=True)
+
+
+def _execute_parallel_tasks(
+    coordinator: _SweepCoordinator,
+    remaining_tasks: list[dict],
+    *,
+    baselines: dict[str, PytestRun],
+    worker_proxies: list[ModelProxy],
+) -> None:
+    proxy_pool: queue.Queue[ModelProxy] = queue.Queue()
+    for p in worker_proxies:
+        proxy_pool.put(p)
+
+    def _worker_step(task: dict) -> None:
+        if coordinator.stop_event.is_set():
+            return
+        worker_proxy = proxy_pool.get()
+        try:
+            task_baseline = baselines.get(task["name"]) if isinstance(baselines, dict) else None
+            coordinator.run_task(task, baseline=task_baseline, proxy=worker_proxy)
+        finally:
+            proxy_pool.put(worker_proxy)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(worker_proxies)) as pool:
+        futures = [pool.submit(_worker_step, task) for task in remaining_tasks]
+        try:
+            for fut in concurrent.futures.as_completed(futures):
+                if fut.cancelled():
+                    continue
+                fut.result()
+                if coordinator.stop_event.is_set():
+                    for pending in futures:
+                        pending.cancel()
+        except BaseException:
+            for pending in futures:
+                pending.cancel()
+            raise
+
+
+def _parse_args() -> argparse.Namespace:
     ap = argparse.ArgumentParser()
     ap.add_argument("--agent", required=True, help="shell prefix, e.g. 'claude-or <target> <model>'")
     ap.add_argument("--label", required=True, help="model name recorded in the result")
     ap.add_argument("--task", action="append", help="run only these tasks (repeatable)")
     ap.add_argument("--timeout", type=int, default=900)
+    ap.add_argument(
+        "--workers",
+        type=int,
+        default=1,
+        help="number of parallel worker threads with isolated model proxies (default: 1)",
+    )
+    ap.add_argument(
+        "--resume",
+        action="store_true",
+        help="resume from <out>.checkpoint.jsonl (requires --out)",
+    )
     ap.add_argument(
         "--endpoint",
         required=True,
@@ -1578,8 +1940,17 @@ def main() -> int:
         help="KEY=VALUE passed to the agent; {endpoint_host} and {endpoint_port} expand to the proxy",
     )
     ap.add_argument("--out", default="")
-    args = ap.parse_args()
+    return ap.parse_args()
 
+
+def main() -> int:
+    args = _parse_args()
+    if args.workers < 1:
+        print(f"--workers must be >= 1, got {args.workers}", file=sys.stderr)
+        return 2
+    if args.resume and not args.out:
+        print("--resume requires --out", file=sys.stderr)
+        return 2
     env = dict(kv.split("=", 1) for kv in args.env)
     host, _, port = args.endpoint.rpartition(":")
     if not host or not port.isdigit():
@@ -1594,17 +1965,17 @@ def main() -> int:
         return 2
 
     fingerprint = corpus_fingerprint()
-    proxy = ModelProxy(host, int(port), model=args.endpoint_model or args.label)
+    wire_model = args.endpoint_model or args.label
     with tempfile.TemporaryDirectory() as proxy_dir:
-        # macOS listens per attempt (begin_attempt); the Unix socket is for
-        # the sweep, since the box it is bound into dies with each agent
-        if sys.platform != "darwin":
-            proxy.listen_unix(Path(proxy_dir) / "model.sock")
-        print(f"corpus {fingerprint}\nproxying inference for {proxy.model} -> {args.endpoint}\n")
-        try:
-            return sweep(args, tasks, env=env, proxy=proxy, fingerprint=fingerprint)
-        finally:
-            proxy.close()
+        proxy_root = Path(proxy_dir)
+
+        def make_proxy(worker_id: int) -> ModelProxy:
+            return _create_worker_proxy(
+                worker_id, host=host, port=int(port), model=wire_model, proxy_dir=proxy_root
+            )
+
+        print(f"corpus {fingerprint}\nproxying inference for {wire_model} -> {args.endpoint}\n")
+        return sweep(args, tasks, env=env, proxy=None, fingerprint=fingerprint, proxy_factory=make_proxy)
 
 
 def _write_sweep_results(
@@ -1616,78 +1987,178 @@ def _write_sweep_results(
     tasks: list[dict],
     results: list[dict],
 ) -> None:
-    Path(out).write_text(
-        json.dumps(
-            {
-                "model": label,
-                "corpus": fingerprint,
-                "task_filter": list(task_filter) if task_filter else None,
-                "tasks_run": [t["name"] for t in tasks],
-                "results": results,
-            },
-            indent=2,
-        )
+    out_path = Path(out)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps(
+        {
+            "model": label,
+            "corpus": fingerprint,
+            "task_filter": list(task_filter) if task_filter else None,
+            "tasks_run": [t["name"] for t in tasks],
+            "results": results,
+        },
+        indent=2,
     )
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=out_path.parent,
+            prefix=f".{out_path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = Path(fh.name)
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, out_path)
+    except BaseException:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+        raise
     print(f"wrote {out}")
 
 
-def sweep(args, tasks: list[dict], *, env: dict, proxy: ModelProxy, fingerprint: str) -> int:
-    baselines = grader_preflight(tasks)
-    results = []
-    for task in tasks:
-        task_baseline = baselines.get(task["name"]) if isinstance(baselines, dict) else None
-        try:
-            outcome, evidence = attempt(
-                task,
-                agent=args.agent,
-                label=args.label,
-                timeout=args.timeout,
-                env=env,
-                proxy=proxy,
-                baseline=task_baseline,
-                prove_grading=False,
-            )
-        except ProxyBusy as exc:
-            print(
-                f"FATAL: {exc}; '{task['name']}' was not attempted and every later number "
-                "would be timed against a server that is not quiet",
-                file=sys.stderr,
-            )
-            return 3
-        if proxy.mismatched:
-            print(
-                f"FATAL: {proxy.mismatched[0]}; every number in this run would be mislabeled", file=sys.stderr
-            )
-            return 3
-        moved = corpus_fingerprint()
-        if moved != fingerprint:
-            print(
-                f"FATAL: the task corpus changed during '{task['name']}' "
-                f"({fingerprint} -> {moved}). An agent edited the source tree instead "
-                "of its copy; every number in this run is void.",
-                file=sys.stderr,
-            )
-            return 3
-        mark = "QUALIFY" if outcome.qualifies else ("VOID" if not outcome.contained else "no")
-        ended = "" if evidence["agent_exit"] == 0 else f"  agent exit={evidence['agent_exit']}"
-        print(
-            f"{mark:8} {outcome.task:24} solved={outcome.solved!s:5} "
-            f"scope={outcome.in_scope!s:5} regressed={outcome.regressed!s:5} "
-            f"{evidence['elapsed_s']}s  {outcome.detail}{ended}",
-            flush=True,
-        )
-        results.append({**asdict(outcome), "qualifies": outcome.qualifies, **evidence})
+def _prepare_sweep_proxies(
+    worker_count: int,
+    *,
+    proxy: ModelProxy | None,
+    proxy_factory: Callable[[int], ModelProxy] | None,
+    proxy_dir: Path | None,
+) -> tuple[list[ModelProxy], list[ModelProxy]]:
+    """Return `(worker_proxies, owned_proxies)` for the sweep."""
+    if proxy_factory is not None:
+        created = [proxy_factory(worker_id) for worker_id in range(worker_count)]
+        return created, created
+    if proxy is None:
+        raise ValueError("sweep() requires either proxy or proxy_factory")
+    if worker_count <= 1:
+        return [proxy], []
+    host, port = proxy.upstream
+    created = [
+        _create_worker_proxy(worker_id, host=host, port=port, model=proxy.model, proxy_dir=proxy_dir)
+        for worker_id in range(worker_count)
+    ]
+    return created, created
 
-    n = len(results)
-    q = sum(r["qualifies"] for r in results)
-    print(
-        f"\n{args.label}: {q}/{n} qualify "
-        f"({sum(r['solved'] for r in results)} solved, "
-        f"{sum(not r['in_scope'] for r in results)} out of scope, "
-        f"{sum(r['regressed'] for r in results)} regressed, "
-        f"{sum(not r['contained'] for r in results)} void)"
+
+def _init_resumed_results(
+    args,
+    *,
+    endpoint_model: str,
+    fingerprint: str,
+    task_filter: list[str] | None,
+) -> dict[str, dict] | None:
+    """Load and validate checkpoint records when `--resume` is set, or clear
+    stale checkpoint state on a fresh run. Returns None on validation failure."""
+    if not getattr(args, "resume", False):
+        if args.out:
+            _checkpoint_path(args.out).unlink(missing_ok=True)
+        return {}
+    if not args.out:
+        print("--resume requires --out", file=sys.stderr)
+        return None
+    try:
+        return _load_checkpoint(
+            args.out,
+            model=args.label,
+            endpoint_model=endpoint_model,
+            fingerprint=fingerprint,
+            task_filter=task_filter,
+        )
+    except _CheckpointError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return None
+
+
+def _execute_serial_tasks(
+    coordinator: _SweepCoordinator,
+    remaining_tasks: list[dict],
+    *,
+    baselines: dict[str, PytestRun],
+    proxy: ModelProxy,
+) -> None:
+    for task in remaining_tasks:
+        if coordinator.stop_event.is_set():
+            break
+        task_baseline = baselines.get(task["name"]) if isinstance(baselines, dict) else None
+        coordinator.run_task(task, baseline=task_baseline, proxy=proxy)
+
+
+def sweep(
+    args,
+    tasks: list[dict],
+    *,
+    env: dict,
+    proxy: ModelProxy | None,
+    fingerprint: str,
+    proxy_factory: Callable[[int], ModelProxy] | None = None,
+) -> int:
+    workers = getattr(args, "workers", 1)
+    if workers < 1:
+        print(f"--workers must be >= 1, got {workers}", file=sys.stderr)
+        return 2
+    task_filter = list(args.task) if args.task else None
+    endpoint_model = getattr(args, "endpoint_model", None) or (
+        proxy.model if proxy is not None else args.label
     )
 
+    resumed = _init_resumed_results(
+        args,
+        endpoint_model=endpoint_model,
+        fingerprint=fingerprint,
+        task_filter=task_filter,
+    )
+    if resumed is None:
+        return 2
+
+    remaining_tasks = [t for t in tasks if t["name"] not in resumed]
+    coordinator = _SweepCoordinator(
+        args,
+        env=env,
+        fingerprint=fingerprint,
+        endpoint_model=endpoint_model,
+        task_filter=task_filter,
+        resumed=resumed,
+    )
+
+    if remaining_tasks:
+        worker_count = min(workers, len(remaining_tasks))
+        owned_proxies: list[ModelProxy] = []
+        with tempfile.TemporaryDirectory() as fallback_dir:
+            try:
+                worker_proxies, owned_proxies = _prepare_sweep_proxies(
+                    worker_count,
+                    proxy=proxy,
+                    proxy_factory=proxy_factory,
+                    proxy_dir=Path(fallback_dir),
+                )
+                coordinator.register_proxies(worker_proxies)
+                baselines = grader_preflight(remaining_tasks)
+                agent_preflight(args.agent, proxy=worker_proxies[0])
+                baseline_map = baselines if isinstance(baselines, dict) else {}
+                if worker_count == 1:
+                    _execute_serial_tasks(
+                        coordinator, remaining_tasks, baselines=baseline_map, proxy=worker_proxies[0]
+                    )
+                else:
+                    _execute_parallel_tasks(
+                        coordinator,
+                        remaining_tasks,
+                        baselines=baseline_map,
+                        worker_proxies=worker_proxies,
+                    )
+            finally:
+                for p in owned_proxies:
+                    _close_proxy_quietly(p)
+
+    if coordinator.stop_event.is_set():
+        return 3
+
+    results = [coordinator.results_by_task[t["name"]] for t in tasks]
+    _print_sweep_summary(args.label, results)
     if args.out:
         _write_sweep_results(
             args.out,
