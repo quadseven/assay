@@ -12,7 +12,9 @@ from __future__ import annotations
 
 import hashlib
 import random
+from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import TypeVar
 
 CHARS_PER_TOKEN = 3.6
 SIZES = {"10k": 10_000, "40k": 40_000}
@@ -188,3 +190,134 @@ def corpus_digest(cases: list[Case]) -> str:
     for c in cases:
         h.update(c.case_id.encode() + b"\0" + c.diff.encode() + b"\0")
     return h.hexdigest()
+
+
+T = TypeVar("T")
+V2_SEED = 20261215
+DEFAULT_CLEAN_VARIANTS_V2 = 10
+
+_V2_QUALIFIERS = ("", "batch", "sync", "audit", "ops", "core", "rules", "views")
+_V2_DOMAINS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
+    (
+        "billing",
+        ("ledger", "invoices", "proration", "discounts"),
+        (
+            'def prorate_cents(amount_cents: int, active_days: int, period_days: int) -> int:\n    """Prorate an integer cent amount across a billing period."""\n    if period_days <= 0:\n        raise ValueError("period_days must be positive")\n    clamped = max(0, min(active_days, period_days))\n    return (amount_cents * clamped) // period_days\n',
+            'def summarize_ledger(entries: list[tuple[str, int]]) -> dict[str, int]:\n    """Accumulate signed cent amounts by ledger account code."""\n    totals: dict[str, int] = {}\n    for account, delta in entries:\n        totals[account] = totals.get(account, 0) + delta\n    return totals\n',
+            'def apply_volume_discount(subtotal_cents: int, rate_bps: int) -> int:\n    """Apply a basis-point discount bounded to [0, 10000]."""\n    if not 0 <= rate_bps <= 10_000:\n        raise ValueError("rate_bps out of range")\n    return subtotal_cents - (subtotal_cents * rate_bps) // 10_000\n',
+            'def format_invoice_line(sku: str, quantity: int, unit_cents: int) -> str:\n    """Render a deterministic invoice line summary."""\n    if quantity < 0:\n        raise ValueError("quantity must be non-negative")\n    return f"{sku.strip().upper()} x{quantity} = {quantity * unit_cents}"\n',
+            'def split_installments(total_cents: int, count: int) -> list[int]:\n    """Split total_cents into count balanced installments."""\n    if count <= 0:\n        raise ValueError("count must be positive")\n    base, rem = divmod(total_cents, count)\n    return [base + (1 if idx < rem else 0) for idx in range(count)]\n',
+        ),
+    ),
+    (
+        "inventory",
+        ("stock", "allocations", "warehouse", "replenish"),
+        (
+            'def available_units(on_hand: int, reserved: int) -> int:\n    """Return non-negative units available for new orders."""\n    return max(0, on_hand - reserved)\n',
+            'def allocate_lots(lots: list[tuple[str, int]], requested: int) -> list[tuple[str, int]]:\n    """Allocate requested units across lots in FIFO order."""\n    if requested < 0:\n        raise ValueError("requested must be non-negative")\n    picked: list[tuple[str, int]] = []\n    remaining = requested\n    for lot_id, qty in lots:\n        if remaining == 0:\n            break\n        take = min(max(0, qty), remaining)\n        if take > 0:\n            picked.append((lot_id, take))\n            remaining -= take\n    return picked\n',
+            'def reorder_deficit(on_hand: int, safety_stock: int, incoming: int) -> int:\n    """Compute units needed to reach the safety stock floor."""\n    return max(0, safety_stock - (on_hand + incoming))\n',
+            'def merge_bin_counts(primary: dict[str, int], secondary: dict[str, int]) -> dict[str, int]:\n    """Combine two warehouse bin count maps without mutating inputs."""\n    merged = dict(primary)\n    for bin_id, count in secondary.items():\n        merged[bin_id] = merged.get(bin_id, 0) + count\n    return merged\n',
+            'def normalize_sku(raw: str) -> str:\n    """Normalize a catalog SKU for case-insensitive lookup."""\n    return "-".join(raw.strip().upper().split())\n',
+        ),
+    ),
+    (
+        "webhooks",
+        ("dispatch", "signing", "retry", "endpoints"),
+        (
+            'def compute_backoff_seconds(attempt: int, base_seconds: float, cap_seconds: float) -> float:\n    """Compute capped exponential backoff for webhook retries."""\n    if attempt < 0 or base_seconds <= 0 or cap_seconds <= 0:\n        raise ValueError("invalid backoff parameters")\n    return min(cap_seconds, base_seconds * (2**attempt))\n',
+            'def parse_signature_header(header: str) -> dict[str, str]:\n    """Parse comma-separated key=value signature directives."""\n    parsed: dict[str, str] = {}\n    for part in header.split(","):\n        key, sep, value = part.strip().partition("=")\n        if sep and key:\n            parsed[key.strip()] = value.strip()\n    return parsed\n',
+            'def filter_subscribed_events(events: list[str], allowed: set[str]) -> list[str]:\n    """Keep subscribed event names in original delivery order."""\n    return [name for name in events if name in allowed]\n',
+            'def redact_delivery_headers(headers: dict[str, str], hidden: set[str]) -> dict[str, str]:\n    """Return a copy of headers with sensitive keys masked."""\n    masked = {name.lower() for name in hidden}\n    return {k: "[redacted]" if k.lower() in masked else v for k, v in headers.items()}\n',
+            'def should_retry_status(status_code: int) -> bool:\n    """Return True for rate-limit and 5xx delivery responses."""\n    return status_code == 429 or 500 <= status_code < 600\n',
+        ),
+    ),
+    (
+        "permissions",
+        ("policy", "grants", "scopes", "roles"),
+        (
+            'def effective_scopes(role_scopes: dict[str, set[str]], assigned_roles: list[str]) -> set[str]:\n    """Resolve the union of scopes granted by assigned roles."""\n    resolved: set[str] = set()\n    for role in assigned_roles:\n        resolved.update(role_scopes.get(role, ()))\n    return resolved\n',
+            'def is_action_permitted(granted: set[str], required: set[str]) -> bool:\n    """Return True when every required scope is granted."""\n    return required.issubset(granted)\n',
+            'def narrow_grants(granted: set[str], ceiling: set[str]) -> set[str]:\n    """Intersect granted scopes with a maximum ceiling set."""\n    return granted & ceiling\n',
+            'def format_audit_subject(tenant: str, actor: str) -> str:\n    """Format a canonical tenant:actor identifier for audit logs."""\n    return f"{tenant.strip().lower()}:{actor.strip().lower()}"\n',
+            'def partition_principals(principals: list[str], batch_size: int) -> list[list[str]]:\n    """Split principals into non-empty batches of at most batch_size."""\n    if batch_size <= 0:\n        raise ValueError("batch_size must be positive")\n    return [principals[i : i + batch_size] for i in range(0, len(principals), batch_size)]\n',
+        ),
+    ),
+    (
+        "scheduling",
+        ("windows", "calendar", "slots", "shifts"),
+        (
+            'def merge_time_windows(windows: list[tuple[int, int]]) -> list[tuple[int, int]]:\n    """Sort and merge overlapping [start, end] minute intervals."""\n    if not windows:\n        return []\n    merged: list[tuple[int, int]] = []\n    for start, end in sorted(windows):\n        if not merged or start > merged[-1][1]:\n            merged.append((start, end))\n        else:\n            merged[-1] = (merged[-1][0], max(merged[-1][1], end))\n    return merged\n',
+            'def window_duration_minutes(start_min: int, end_min: int) -> int:\n    """Return duration in minutes for a valid [start, end] window."""\n    if end_min < start_min:\n        raise ValueError("end_min must not precede start_min")\n    return end_min - start_min\n',
+            'def next_aligned_slot(minute: int, step: int) -> int:\n    """Round a minute offset up to the next step boundary."""\n    if step <= 0:\n        raise ValueError("step must be positive")\n    rem = minute % step\n    return minute if rem == 0 else minute + (step - rem)\n',
+            'def count_overlapping_shifts(shifts: list[tuple[int, int]], point: int) -> int:\n    """Count shifts active at a given minute point."""\n    return sum(1 for start, end in shifts if start <= point < end)\n',
+            'def slice_schedule(entries: list[str], page_limit: int) -> list[list[str]]:\n    """Paginate schedule entries into slices of at most page_limit."""\n    if page_limit <= 0:\n        raise ValueError("page_limit must be positive")\n    return [entries[i : i + page_limit] for i in range(0, len(entries), page_limit)]\n',
+        ),
+    ),
+)
+
+
+def _chunk_v2(items: Sequence[T], size: int) -> list[list[T]]:
+    """Split items into consecutive lists of at most size; fail loudly on size <= 0."""
+    if isinstance(size, bool) or size <= 0:
+        raise ValueError("size must be a positive integer")
+    return [list(items[i : i + size]) for i in range(0, len(items), size)]
+
+
+def _v2_module_path(domain: str, stems: tuple[str, ...], cycle: int) -> str:
+    stem = stems[cycle % len(stems)]
+    qual_idx = cycle // len(stems)
+    if qual_idx == 0:
+        filename = f"{stem}.py"
+    elif qual_idx < len(_V2_QUALIFIERS):
+        filename = f"{stem}_{_V2_QUALIFIERS[qual_idx]}.py"
+    else:
+        filename = f"{stem}_{qual_idx}.py"
+    return f"services/{domain}/{filename}"
+
+
+def build_filler_module_v2(rng: random.Random, index: int) -> tuple[str, str]:
+    """Build one deterministic, domain-matched, syntactically valid v2 Python module."""
+    if isinstance(index, bool) or index < 0:
+        raise ValueError("index must be a non-negative integer")
+    domain, stems, templates = _V2_DOMAINS[index % len(_V2_DOMAINS)]
+    path = _v2_module_path(domain, stems, index // len(_V2_DOMAINS))
+    chosen = list(rng.sample(templates, k=rng.randint(4, len(templates))))
+    limit = rng.choice((25, 50, 100, 200))
+    header = f'"""Domain utilities for {domain} ({path})."""\n\nDEFAULT_BATCH_LIMIT = {limit}\n\n\n'
+    return path, header + "\n\n".join(chosen)
+
+
+def build_clean_case_v2(size: str, seed: int = V2_SEED, variant: int = 0) -> Case:
+    """Build one deterministic v2 clean diff scaled to the requested target size."""
+    if size not in SIZES:
+        raise ValueError(f"unknown size: {size!r}")
+    if isinstance(variant, bool) or variant < 0:
+        raise ValueError("variant must be a non-negative integer")
+    rng = random.Random(f"v2:{seed}:clean:{size}:{variant}")  # noqa: S311 - seeded corpus layout, not security
+    target = SIZES[size] * CHARS_PER_TOKEN
+    chunks: list[str] = []
+    paths: list[str] = []
+    total, index = 0, 0
+    while total < target:
+        fpath, source = build_filler_module_v2(rng, index)
+        chunk = _as_new_file(fpath, source)
+        chunks.append(chunk)
+        paths.append(fpath)
+        total += len(chunk)
+        index += 1
+    order = list(range(len(chunks)))
+    rng.shuffle(order)
+    ordered_chunks = [chunks[i] for i in order]
+    primary_path = paths[order[0]]
+    return Case(f"v2-clean-{size}-{variant:02d}", "clean", size, "".join(ordered_chunks), primary_path, 0, ())
+
+
+def build_clean_items_v2(
+    clean_variants: int = DEFAULT_CLEAN_VARIANTS_V2,
+    seed: int = V2_SEED,
+    sizes: tuple[str, ...] = tuple(SIZES),
+) -> list[Case]:
+    """Build deterministic v2 clean-variant diffs for every requested size."""
+    if isinstance(clean_variants, bool) or clean_variants <= 0:
+        raise ValueError("clean_variants must be a positive integer")
+    return [build_clean_case_v2(size, seed=seed, variant=v) for size in sizes for v in range(clean_variants)]
