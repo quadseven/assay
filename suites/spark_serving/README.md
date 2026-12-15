@@ -83,30 +83,45 @@ uv run python suites/spark_serving/probe.py --url http://192.0.2.1:8000 --model 
   request.
 - `--trials` (optional, default `3`, minimum `1`): number of repeated trials
   run for each contract. Qualification is strict across trials: a contract
-  holds only if every trial passes. By default, the probe runs 12 contract
-  calls (3 trials across 4 contracts) plus 1 decode-throughput call.
+  holds only if every trial passes. When every contract passes, the probe runs
+  up to 12 contract calls (3 trials across 4 contracts) plus 1 decode-throughput
+  call over a shared `httpx.Client` connection pool.
 - `--context-tokens` (optional, default `8192`, minimum `1`): approximate
   prompt token target for the `context` sentinel-recall probe.
+- `--fail-fast` / `--no-fail-fast` (optional, default `--fail-fast`):
+  contracts run sequentially in order (`json_object`, `tool_calling`, `vision`,
+  `context`). With `--fail-fast`, the probe stops remaining trials after any
+  failure, skips unrun contracts, and skips the decode call (emitting
+  `decode_tok_s: null` and `decode_tokens: 0`). Pass `--no-fail-fast` to run
+  all trials, all selected contracts, and the decode call for full diagnostics.
+- `--contracts` (optional, default all four): comma-separated subset of
+  contracts to run (`json_object`, `tool_calling`, `vision`, `context`).
+  Unselected contracts are skipped (including Pillow image generation when
+  `vision` is omitted and long prompt construction when `context` is omitted).
+  Partial runs always set `qualifies` to `false`, even when every selected
+  contract holds, because qualification requires all four contracts.
 - Run with `uv run python` (after `uv sync --locked`) rather than bare
   `python3`: `probe.py` lazily imports `PIL.Image` (`pillow>=10.0` in
   `pyproject.toml`) to generate the red test PNG for the vision probe outside
   the vision request's error handler. Without Pillow installed, `--help`
-  succeeds, but running the probe aborts at runtime instead of recording
-  `vision: held=False` against the model.
+  succeeds (and `--contracts` runs without `vision` succeed), but reaching the
+  vision probe aborts at runtime instead of recording `vision: held=False`
+  against the model.
 
 The probe prints a JSON object to stdout with the following 8 top-level fields:
 
 - `contract_version`: integer contract schema version (`CONTRACT_VERSION = 2`)
 - `model`: the `--model` value passed on the command line
 - `url`: the `--url` base URL passed on the command line
-- `trials`: the `--trials` count executed per contract
+- `trials`: the `--trials` count configured per contract
 - `context_tokens`: the `--context-tokens` target used for the `context` probe
-- `qualifies`: boolean (`true` only when every contract holds across all trials)
+- `qualifies`: boolean (`true` only when all four contracts run and hold across
+  all trials; `false` on partial `--contracts` runs or any failure)
 - `contracts`: list of aggregated verdict objects (`name`, `held`, `detail`) for
-  `json_object`, `tool_calling`, `vision`, and `context`
-- `timings`: mean wall-clock seconds per contract averaged across `--trials`
-  (`json_object_s`, `tool_calling_s`, `vision_s`, `context_s`) plus decode
-  throughput (`decode_tok_s`, `decode_tokens`)
+  each executed contract (`json_object`, `tool_calling`, `vision`, `context`)
+- `timings`: mean wall-clock seconds per executed contract averaged across its
+  executed trials (`json_object_s`, `tool_calling_s`, `vision_s`, `context_s`)
+  plus decode throughput (`decode_tok_s`, `decode_tokens`)
 
 ## Results
 
