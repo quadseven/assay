@@ -64,7 +64,7 @@ import subprocess  # noqa: S404 - the arm exists to start a coding agent CLI
 import sys
 import tempfile
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -767,6 +767,17 @@ def _run_sample(
         return grade(case, runner(case, work, engine, git))
 
 
+def _is_degraded_sample(checks: list[CheckResult]) -> bool:
+    return bool(checks and checks[0].kind == "engine")
+
+
+def _samples_needed(passes: int, fails: int, remaining: int) -> int:
+    """Minimum additional samples needed before strict-majority ok/degraded can be decided."""
+    if remaining <= 0 or passes > fails + remaining or fails >= passes + remaining:
+        return 0
+    return min((fails - passes + remaining) // 2 + 1, (passes - fails + remaining + 1) // 2)
+
+
 def _aggregate_case(
     case: dict[str, Any],
     missing: list[str],
@@ -776,7 +787,7 @@ def _aggregate_case(
     votes: list[list[CheckResult]] = []
     degraded: list[list[CheckResult]] = []
     for checks in sample_checks:
-        (degraded if checks and checks[0].kind == "engine" else votes).append(checks)
+        (degraded if _is_degraded_sample(checks) else votes).append(checks)
     if not votes:
         shown_degraded = degraded[0] if degraded else []
         return CaseRun(case["id"], case["title"], False, True, shown_degraded, missing, samples)
@@ -796,12 +807,25 @@ def run_case(
     engine: Engine,
     samples: int,
     runner: Callable[[dict[str, Any], Path, Engine, str], Trace] = run_engine,
+    early_stop: bool = True,
 ) -> CaseRun:
-    """Run a case `samples` times; it passes on a strict majority of graded samples."""
+    """Run up to `samples` times; it passes on a strict majority of graded samples."""
     git = shutil.which("git") or "/usr/bin/git"
     steering, missing = steering_text(case, roots)
-    sample_checks = [_run_sample(case, steering, engine, git, runner) for _ in range(samples)]
-    return _aggregate_case(case, missing, samples, sample_checks)
+    sample_checks: list[list[CheckResult]] = []
+    passes = 0
+    fails = 0
+    for _ in range(samples):
+        if early_stop and _samples_needed(passes, fails, samples - len(sample_checks)) == 0:
+            break
+        checks = _run_sample(case, steering, engine, git, runner)
+        sample_checks.append(checks)
+        if not _is_degraded_sample(checks):
+            if all(c.ok for c in checks):
+                passes += 1
+            else:
+                fails += 1
+    return _aggregate_case(case, missing, len(sample_checks), sample_checks)
 
 
 def _unchanged_count(report: dict[str, Any]) -> int:
@@ -983,6 +1007,63 @@ def _select(args: argparse.Namespace) -> list[dict[str, Any]]:
     return cases
 
 
+@dataclass
+class _SlotState:
+    case: dict[str, Any]
+    steering: str
+    checks: list[list[CheckResult]] = field(default_factory=list)
+    passes: int = 0
+    fails: int = 0
+    in_flight: int = 0
+
+
+def _run_slots(
+    slots: list[tuple[dict[str, Any], str]],
+    engine: Engine,
+    git: str,
+    runner: Callable[[dict[str, Any], Path, Engine, str], Trace],
+    samples: int,
+    jobs: int,
+    early_stop: bool = True,
+) -> list[list[list[CheckResult]]]:
+    """Schedule samples on demand across slots, stopping each slot once its majority is decided."""
+    if not slots or samples <= 0:
+        return [[] for _ in slots]
+    states = [_SlotState(case, steering) for case, steering in slots]
+    pending: dict[Future[list[CheckResult]], _SlotState] = {}
+
+    def _top_up(pool: ThreadPoolExecutor, state: _SlotState) -> None:
+        remaining = samples - len(state.checks)
+        needed = _samples_needed(state.passes, state.fails, remaining) if early_stop else remaining
+        to_submit = max(0, needed - state.in_flight)
+        for _ in range(to_submit):
+            fut = pool.submit(_run_sample, state.case, state.steering, engine, git, runner)
+            pending[fut] = state
+            state.in_flight += 1
+
+    with ThreadPoolExecutor(max_workers=max(1, jobs)) as pool:
+        for state in states:
+            _top_up(pool, state)
+        while pending:
+            done, _ = wait(pending, return_when=FIRST_COMPLETED)
+            touched: list[_SlotState] = []
+            for fut in done:
+                state = pending.pop(fut)
+                state.in_flight -= 1
+                checks = fut.result()
+                state.checks.append(checks)
+                if not _is_degraded_sample(checks):
+                    if all(c.ok for c in checks):
+                        state.passes += 1
+                    else:
+                        state.fails += 1
+                if state not in touched:
+                    touched.append(state)
+            for state in touched:
+                _top_up(pool, state)
+    return [state.checks for state in states]
+
+
 def run_all(
     args: argparse.Namespace,
     roots: dict[str, Path],
@@ -992,19 +1073,21 @@ def run_all(
     cases = _select(args)
     git = shutil.which("git") or "/usr/bin/git"
     sample_runner = run_engine if runner is None else runner
+    early_stop = not getattr(args, "no_early_stop", False)
     prepared = [(case, *steering_text(case, roots)) for case in cases]
-    with ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
-        futures = [
-            [
-                pool.submit(_run_sample, case, steering, engine, git, sample_runner)
-                for _ in range(args.samples)
-            ]
-            for case, steering, _ in prepared
-        ]
-        runs = [
-            _aggregate_case(case, missing, args.samples, [fut.result() for fut in case_futs])
-            for (case, _, missing), case_futs in zip(prepared, futures, strict=True)
-        ]
+    slot_checks = _run_slots(
+        [(case, steering) for case, steering, _ in prepared],
+        engine,
+        git,
+        sample_runner,
+        samples=args.samples,
+        jobs=args.jobs,
+        early_stop=early_stop,
+    )
+    runs = [
+        _aggregate_case(case, missing, len(sample_checks), sample_checks)
+        for (case, _, missing), sample_checks in zip(prepared, slot_checks, strict=True)
+    ]
     return summarize(runs, engine.label, roots, fingerprint(args.cases))
 
 
@@ -1012,13 +1095,12 @@ def _collect_gate_runs(
     cases: list[dict[str, Any]],
     steering: list[tuple[str, list[str]]],
     unchanged_flags: list[bool],
-    futures: dict[int, list[Any]],
-    samples: int,
+    checks_by_index: dict[int, list[list[CheckResult]]],
 ) -> list[CaseRun]:
     return [
         _unchanged_case(case, steering[i][1])
         if unchanged_flags[i]
-        else _aggregate_case(case, steering[i][1], samples, [f.result() for f in futures[i]])
+        else _aggregate_case(case, steering[i][1], len(checks_by_index[i]), checks_by_index[i])
         for i, case in enumerate(cases)
     ]
 
@@ -1035,26 +1117,29 @@ def run_gate(
     git = shutil.which("git") or "/usr/bin/git"
     sample_runner = run_engine if runner is None else runner
     full = bool(getattr(args, "full", False))
+    early_stop = not getattr(args, "no_early_stop", False)
     base_steering = [steering_text(case, base_roots) for case in cases]
     head_steering = [steering_text(case, head_roots) for case in cases]
     unchanged_flags = [not full and base_steering[i] == head_steering[i] for i in range(len(cases))]
-    base_futures: dict[int, list[Any]] = {}
-    head_futures: dict[int, list[Any]] = {}
-    if not all(unchanged_flags):
-        with ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
-            for i, case in enumerate(cases):
-                if unchanged_flags[i]:
-                    continue
-                base_futures[i] = [
-                    pool.submit(_run_sample, case, base_steering[i][0], engine, git, sample_runner)
-                    for _ in range(args.samples)
-                ]
-                head_futures[i] = [
-                    pool.submit(_run_sample, case, head_steering[i][0], engine, git, sample_runner)
-                    for _ in range(args.samples)
-                ]
-            base_runs = _collect_gate_runs(cases, base_steering, unchanged_flags, base_futures, args.samples)
-            head_runs = _collect_gate_runs(cases, head_steering, unchanged_flags, head_futures, args.samples)
+    active_indices = [i for i in range(len(cases)) if not unchanged_flags[i]]
+    if active_indices:
+        slots: list[tuple[dict[str, Any], str]] = []
+        for i in active_indices:
+            slots.append((cases[i], base_steering[i][0]))
+            slots.append((cases[i], head_steering[i][0]))
+        slot_checks = _run_slots(
+            slots,
+            engine,
+            git,
+            sample_runner,
+            samples=args.samples,
+            jobs=args.jobs,
+            early_stop=early_stop,
+        )
+        base_checks = {i: slot_checks[2 * pos] for pos, i in enumerate(active_indices)}
+        head_checks = {i: slot_checks[2 * pos + 1] for pos, i in enumerate(active_indices)}
+        base_runs = _collect_gate_runs(cases, base_steering, unchanged_flags, base_checks)
+        head_runs = _collect_gate_runs(cases, head_steering, unchanged_flags, head_checks)
     else:
         base_runs = [_unchanged_case(case, base_steering[i][1]) for i, case in enumerate(cases)]
         head_runs = [_unchanged_case(case, head_steering[i][1]) for i, case in enumerate(cases)]
@@ -1090,6 +1175,11 @@ def _add_engine_args(ap: argparse.ArgumentParser) -> None:
     )
     ap.add_argument("--jobs", type=int, default=4, help="agent samples run at once")
     ap.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT, help="seconds per agent run")
+    ap.add_argument(
+        "--no-early-stop",
+        action="store_true",
+        help="run all --samples even after a strict majority is already decided",
+    )
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:

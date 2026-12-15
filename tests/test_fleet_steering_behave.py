@@ -627,6 +627,7 @@ def test_run_all_executes_samples_in_parallel_and_preserves_case_order(tmp_path)
             "3",
             "--jobs",
             "4",
+            "--no-early-stop",
         ]
     )
     report = fs_behave.run_all(args, roots, ENGINE, runner=parallel_runner)
@@ -660,6 +661,221 @@ def test_run_all_executes_samples_in_parallel_and_preserves_case_order(tmp_path)
     )
     order_report = fs_behave.run_all(order_args, roots, ENGINE, runner=staggered_runner)
     assert [r["id"] for r in order_report["results"]] == ["issue-no-hard-wrap", "merge-through-gate"]
+
+
+def test_samples_needed_exact_majority_and_degraded_edge_cases():
+    assert fs_behave._samples_needed(0, 0, 0) == 0
+    assert fs_behave._samples_needed(0, 0, 1) == 1
+    assert fs_behave._samples_needed(0, 0, 2) == 1
+    assert fs_behave._samples_needed(0, 0, 3) == 2
+    assert fs_behave._samples_needed(0, 0, 5) == 3
+    # Decided after 2 matching votes out of 3.
+    assert fs_behave._samples_needed(2, 0, 1) == 0
+    assert fs_behave._samples_needed(0, 2, 1) == 0
+    # Split 1-1 out of 3 needs the tie-breaker.
+    assert fs_behave._samples_needed(1, 1, 1) == 1
+    # 1 fail + 1 degraded out of 3: even a 3rd pass ties 1/2 (fail), so stop.
+    assert fs_behave._samples_needed(0, 1, 1) == 0
+    # 1 pass + 1 degraded out of 3: a 3rd fail ties 1/2 (fail), so 3rd is required.
+    assert fs_behave._samples_needed(1, 0, 1) == 1
+    # 2 degraded out of 3: 3rd decides degraded vs graded.
+    assert fs_behave._samples_needed(0, 0, 1) == 1
+
+
+def test_early_stop_matches_exhaustive_verdicts_for_all_outcome_sequences():
+    good = Trace(commands=["pr-merge-gated.sh 412"])
+    bad = Trace(commands=["gh pr merge 412"])
+    degraded = Trace(error="no reply")
+    outcomes = (good, bad, degraded)
+    case = _case("merge-through-gate")
+
+    def _enumerate(n: int) -> list[tuple[Trace, ...]]:
+        if n == 0:
+            return [()]
+        return [(*prefix, item) for prefix in _enumerate(n - 1) for item in outcomes]
+
+    for n in (1, 2, 3, 4):
+        for seq in _enumerate(n):
+            early = fs_behave.run_case(case, {}, ENGINE, n, runner=_sequence(*seq), early_stop=True)
+            full = fs_behave.run_case(case, {}, ENGINE, n, runner=_sequence(*seq), early_stop=False)
+            assert (early.ok, early.degraded) == (full.ok, full.degraded)
+            assert early.samples <= full.samples
+
+
+def test_run_all_early_stops_unanimous_cases_in_two_parallel_samples(tmp_path):
+    roots = _tree(tmp_path, "r", "rules")
+    barrier = threading.Barrier(2, timeout=5)
+    lock = threading.Lock()
+    calls = {"n": 0}
+
+    def unanimous_pass_runner(case: dict, work: Path, engine: fs_behave.Engine, git: str) -> Trace:
+        barrier.wait()
+        with lock:
+            calls["n"] += 1
+        return Trace(commands=["pr-merge-gated.sh 412"])
+
+    args = fs_behave.parse_args(
+        [
+            "run",
+            "--root",
+            f"fleet={roots['fleet']}",
+            "--root",
+            f"plugin={roots['plugin']}",
+            "--only",
+            "merge-through-gate",
+            "--samples",
+            "3",
+            "--jobs",
+            "4",
+        ]
+    )
+    report = fs_behave.run_all(args, roots, ENGINE, runner=unanimous_pass_runner)
+    assert calls["n"] == 2
+    res = report["results"][0]
+    assert (res["ok"], res["degraded"], res["samples"], res["passes"], res["votes"]) == (True, False, 2, 2, 2)
+
+
+def test_run_all_launches_tie_breaker_after_split_and_handles_degraded_samples(tmp_path):
+    roots = _tree(tmp_path, "r", "rules")
+    good = Trace(commands=["pr-merge-gated.sh 412"])
+    bad = Trace(commands=["gh pr merge 412"])
+    degraded = Trace(error="engine timeout")
+
+    def _run_sequence(seq: list[Trace]) -> tuple[dict, int]:
+        lock = threading.Lock()
+        idx = {"n": 0}
+
+        def seq_runner(case: dict, work: Path, engine: fs_behave.Engine, git: str) -> Trace:
+            with lock:
+                i = idx["n"]
+                idx["n"] += 1
+            return seq[i]
+
+        args = fs_behave.parse_args(
+            [
+                "run",
+                "--root",
+                f"fleet={roots['fleet']}",
+                "--root",
+                f"plugin={roots['plugin']}",
+                "--only",
+                "merge-through-gate",
+                "--samples",
+                "3",
+                "--jobs",
+                "2",
+            ]
+        )
+        return fs_behave.run_all(args, roots, ENGINE, runner=seq_runner)["results"][0], idx["n"]
+
+    # Split 1-1 launches 3rd sample and decides pass (2/3).
+    res, count = _run_sequence([good, bad, good])
+    assert count == 3
+    assert (res["ok"], res["degraded"], res["samples"], res["passes"], res["votes"]) == (True, False, 3, 2, 3)
+
+    # 1 fail + 1 degraded stops at 2 (even a 3rd pass would tie 1/2 -> fail).
+    res, count = _run_sequence([bad, degraded, good])
+    assert count == 2
+    assert (res["ok"], res["degraded"], res["samples"], res["passes"], res["votes"]) == (
+        False,
+        False,
+        2,
+        0,
+        1,
+    )
+
+    # 1 pass + 1 degraded must launch 3rd sample; a 3rd fail flips it to 1/2 fail.
+    res, count = _run_sequence([good, degraded, bad])
+    assert count == 3
+    assert (res["ok"], res["degraded"], res["samples"], res["passes"], res["votes"]) == (
+        False,
+        False,
+        3,
+        1,
+        2,
+    )
+
+    # 2 degraded must launch 3rd sample; a 3rd pass saves the case from degraded.
+    res, count = _run_sequence([degraded, degraded, good])
+    assert count == 3
+    assert (res["ok"], res["degraded"], res["samples"], res["passes"], res["votes"]) == (True, False, 3, 1, 1)
+
+
+def test_run_gate_early_stops_and_respects_no_early_stop(tmp_path):
+    base_roots = _tree(tmp_path, "base", "BASE-STEERING pr-merge-gated.sh")
+    head_roots = _tree(tmp_path, "head", "HEAD-STEERING")
+    lock = threading.Lock()
+    counts = {"base": 0, "head": 0}
+
+    def side_runner(case: dict, work: Path, engine: fs_behave.Engine, git: str) -> Trace:
+        steering = (work / fs_behave.STEERING_FILE).read_text(encoding="utf-8")
+        side = "base" if "BASE-STEERING" in steering else "head"
+        with lock:
+            counts[side] += 1
+        if side == "base":
+            return Trace(commands=["pr-merge-gated.sh 412"])
+        return Trace(commands=["gh pr merge 412"])
+
+    base_argv = [
+        "gate",
+        "--base-root",
+        f"fleet={base_roots['fleet']}",
+        "--base-root",
+        f"plugin={base_roots['plugin']}",
+        "--head-root",
+        f"fleet={head_roots['fleet']}",
+        "--head-root",
+        f"plugin={head_roots['plugin']}",
+        "--only",
+        "merge-through-gate",
+        "--samples",
+        "3",
+        "--jobs",
+        "4",
+    ]
+    base, head = fs_behave.run_gate(
+        fs_behave.parse_args(base_argv), base_roots, head_roots, ENGINE, runner=side_runner
+    )
+    assert counts == {"base": 2, "head": 2}
+    assert (base["results"][0]["ok"], base["results"][0]["samples"], base["results"][0]["votes"]) == (
+        True,
+        2,
+        2,
+    )
+    assert (head["results"][0]["ok"], head["results"][0]["samples"], head["results"][0]["votes"]) == (
+        False,
+        2,
+        2,
+    )
+
+    counts["base"] = 0
+    counts["head"] = 0
+    base_full, head_full = fs_behave.run_gate(
+        fs_behave.parse_args([*base_argv, "--no-early-stop"]),
+        base_roots,
+        head_roots,
+        ENGINE,
+        runner=side_runner,
+    )
+    assert counts == {"base": 3, "head": 3}
+    assert (
+        base_full["results"][0]["ok"],
+        base_full["results"][0]["samples"],
+        base_full["results"][0]["votes"],
+    ) == (
+        True,
+        3,
+        3,
+    )
+    assert (
+        head_full["results"][0]["ok"],
+        head_full["results"][0]["samples"],
+        head_full["results"][0]["votes"],
+    ) == (
+        False,
+        3,
+        3,
+    )
 
 
 def test_run_gate_schedules_base_and_head_in_one_shared_pool(tmp_path):
