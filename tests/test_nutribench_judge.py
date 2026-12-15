@@ -8,6 +8,12 @@ pure (no IO, no model call), so it can and should be pinned exactly.
 from __future__ import annotations
 
 import pytest
+from nutribench_core import (
+    format_axis_value,
+    parse_axis_value,
+    strip_fences,
+    strip_thought_blocks,
+)
 from nutribench_judge import _parse_json, _within_tol, get_assert
 
 CTX = {
@@ -88,3 +94,141 @@ def test_reason_is_ascii():
     # the promptfoo HTML report. Keep it ASCII.
     r = get_assert('{"energy": 400, "protein": 1, "carb": 50, "fat": 10}', CTX)
     r["reason"].encode("ascii")
+
+
+def test_zero_ground_truth_rejects_negative_predictions():
+    assert _within_tol(0.0, 0.0) is True
+    assert _within_tol(0.0, 2.5) is True
+    assert _within_tol(0.0, 5.0) is True
+    assert _within_tol(0.0, -0.01) is False
+    assert _within_tol(0.0, -5.0) is False
+    assert _within_tol(0.0, float("nan")) is False
+    assert _within_tol(0.0, float("inf")) is False
+    assert _within_tol(0.0, float("-inf")) is False
+
+    zero_ctx = {
+        "vars": {
+            "expected_energy": 0.0,
+            "expected_protein": 0.0,
+            "expected_carb": 0.0,
+            "expected_fat": 0.0,
+        }
+    }
+    r = get_assert('{"energy": -5.0, "protein": 0.0, "carb": 5.0, "fat": -0.01}', zero_ctx)
+    assert r["pass"] is False
+    assert r["score"] == pytest.approx(0.5)
+    assert "e=X(-5vs0)" in r["reason"]
+    assert "f=X(-0vs0)" in r["reason"]
+
+
+@pytest.mark.parametrize(
+    ("raw_json", "expected_token"),
+    [
+        ('{"energy": 400, "protein": 20, "carb": 50}', "f=X(N/Avs0)"),
+        ('{"energy": 400, "protein": 20, "carb": 50, "fat": null}', "f=X(N/Avs0)"),
+        ('{"energy": 400, "protein": 20, "carb": 50, "fat": "0"}', "f=X(N/Avs0)"),
+        ('{"energy": 400, "protein": 20, "carb": 50, "fat": true}', "f=X(N/Avs0)"),
+        ('{"energy": 400, "protein": 20, "carb": 50, "fat": false}', "f=X(N/Avs0)"),
+        ('{"energy": 400, "protein": 20, "carb": 50, "fat": NaN}', "f=X(N/Avs0)"),
+        ('{"energy": 400, "protein": 20, "carb": 50, "fat": Infinity}', "f=X(N/Avs0)"),
+        ('{"energy": 400, "protein": 20, "carb": 50, "fat": -Infinity}', "f=X(N/Avs0)"),
+    ],
+)
+def test_invalid_axis_values_fail_even_at_zero_ground_truth_and_format_as_na(raw_json, expected_token):
+    zero_fat_ctx = {
+        "vars": {
+            "expected_energy": 400.0,
+            "expected_protein": 20.0,
+            "expected_carb": 50.0,
+            "expected_fat": 0.0,
+        }
+    }
+    r = get_assert(raw_json, zero_fat_ctx)
+    assert r["pass"] is False
+    assert r["score"] == pytest.approx(0.75)
+    assert expected_token in r["reason"]
+    r["reason"].encode("ascii")
+
+
+def test_parse_axis_value_and_format_axis_value():
+    assert parse_axis_value(0) == 0.0
+    assert parse_axis_value(12.5) == 12.5
+    for bad in (None, True, False, "10", [], {}, float("nan"), float("inf"), float("-inf")):
+        assert parse_axis_value(bad) is None
+        assert format_axis_value(bad) == "N/A"
+    assert format_axis_value(12.4) == "12"
+    assert format_axis_value(12.4, ".1f") == "12.4"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        '{"energy": 400, "protein": 20, "carb": 50, "fat": 10}',
+        "plain meal summary with no fences",
+        "protein | fat",
+        "pipes | stay | intact",
+        "angle brackets <100 and >50 stay intact",
+        "single `backtick` and double ``backticks`` stay intact",
+        "prefix ```not-a-fence``` suffix",
+        '<thinking>not a thought tag</thinking> {"energy": 400}',
+        "<div>non-thought html</div>",
+    ],
+)
+def test_strip_fences_leaves_plain_text_and_json_unchanged(text):
+    assert strip_fences(text) == text
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("", ""),
+        ("   \n  ", "   \n  "),
+        ('```json\n{"energy": 100}', '{"energy": 100}'),
+        ("```", ""),
+        ('```{"energy": 100}```', '{"energy": 100}'),
+        ("prefix ```not-a-fence``` suffix", "prefix ```not-a-fence``` suffix"),
+    ],
+)
+def test_strip_fences_handles_malformed_and_negative_inputs(raw, expected):
+    assert strip_fences(raw) == expected
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        '{"energy": 400, "protein": 20, "carb": 50, "fat": 10}',
+        "plain meal summary with no tags",
+        "protein | fat",
+        "pipes | stay | intact",
+        "angle brackets <100 and >50 stay intact",
+        "single `backtick` and double ``backticks`` stay intact",
+        '<think>keep non-thought tag</think> {"energy": 400}',
+        '<thinking>non-thought tag</thinking> {"energy": 400}',
+        "<note>keep me</note>",
+    ],
+)
+def test_strip_thought_blocks_leaves_plain_text_and_json_unchanged(text):
+    assert strip_thought_blocks(text) == text
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("", ""),
+        ("<thought>dangling reasoning", "<thought>dangling reasoning"),
+        ("prefix </thought> suffix", "prefix </thought> suffix"),
+        ("<thought></thought>", ""),
+        ('<thought></thought>{"energy": 100}', '{"energy": 100}'),
+        ("<think>reasoning</think>", "<think>reasoning</think>"),
+        ("<note>keep me</note>", "<note>keep me</note>"),
+    ],
+)
+def test_strip_thought_blocks_handles_malformed_and_negative_inputs(raw, expected):
+    assert strip_thought_blocks(raw) == expected
+
+
+def test_thought_blocks_and_fences_stripped_during_parse():
+    out = '<thought>estimate 400 kcal</thought>\n```json\n{"energy": 400, "protein": 20, "carb": 50, "fat": 10}\n```'
+    r = get_assert(out, CTX)
+    assert r["pass"] is True
+    assert r["score"] == 1.0
