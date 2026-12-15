@@ -155,7 +155,7 @@ def test_observe_history_marks_degraded_verdict_as_error_and_runner_exits_1(tmp_
         "degraded": False,
     }
 
-    def fake_collect(repo, pr, head_sha, merged_at, *, cache=None, no_cache=False):
+    def fake_collect(repo, pr, head_sha, merged_at, *, cache=None, no_cache=False, semaphore=None):
         if pr == 1:
             return {
                 "findings": [{"path": "a.py", "line": 10, "severity": "high", "rule": "r"}],
@@ -248,7 +248,7 @@ def test_historical_runner_scores_non_degraded_cases_and_exits_0(tmp_path, monke
     monkeypatch.setattr(
         h,
         "collect",
-        lambda repo, pr, head_sha, merged_at, *, cache=None, no_cache=False: collected[pr],
+        lambda repo, pr, head_sha, merged_at, *, cache=None, no_cache=False, semaphore=None: collected[pr],
     )
     case_bug = {
         "id": "x-1",
@@ -295,3 +295,335 @@ def test_historical_runner_scores_non_degraded_cases_and_exits_0(tmp_path, monke
     by_id = {c["id"]: c for c in stored["cases"]}
     assert by_id["x-1"]["status"] == "scored"
     assert by_id["x-2"]["status"] == "scored"
+
+
+def _clean_case(pr: int, head_char: str) -> dict:
+    return {
+        "id": f"x-{pr}",
+        "repo": "quadseven/x",
+        "pr": pr,
+        "kind": "clean",
+        "base_sha": "b" * 40,
+        "head_sha": head_char * 40,
+        "merged_at": "2026-11-02T00:00:00Z",
+        "defects": [],
+    }
+
+
+def test_collect_skips_commit_fetch_when_check_suites_has_created_at(tmp_path, monkeypatch):
+    import gh_client
+
+    head_sha = "1" * 40
+    endpoints: list[str] = []
+
+    def fake_gh(*args: str, **kwargs):
+        endpoints.append("comments")
+        return ""
+
+    def fake_gh_json(*args: str, **kwargs):
+        endpoint = args[1].split("?")[0]
+        endpoints.append(endpoint)
+        if endpoint.endswith("/check-runs"):
+            return {"check_runs": [_run()]}
+        if endpoint.endswith("/check-suites"):
+            return {"check_suites": [{"created_at": "2026-11-01T00:01:00Z"}]}
+        raise AssertionError(f"commit endpoint should not be called: {endpoint}")
+
+    monkeypatch.setattr(h, "gh", fake_gh)
+    monkeypatch.setattr(h, "gh_json", fake_gh_json)
+    cache = gh_client.DiskCache(tmp_path / "cache")
+    got = h.collect("quadseven/x", 10, head_sha, "2026-11-02T00:00:00Z", cache=cache)
+    assert got["pushed_at"] == "2026-11-01T00:01:00Z"
+    assert len(endpoints) == 3
+    hit, cached = cache.read(("prr_history", "quadseven/x", "10", head_sha))
+    assert hit and cached["commit"] is None
+
+
+def test_collect_fetches_commit_fallback_when_check_suites_lacks_created_at(tmp_path, monkeypatch):
+    import gh_client
+
+    head_sha = "2" * 40
+    suite_payloads = [
+        {"check_suites": []},
+        {"check_suites": [{"created_at": None}, {"created_at": ""}]},
+    ]
+    commit_calls = 0
+
+    def fake_gh(*args: str, **kwargs):
+        return ""
+
+    def fake_gh_json(*args: str, **kwargs):
+        nonlocal commit_calls
+        endpoint = args[1].split("?")[0]
+        if endpoint.endswith("/check-runs"):
+            return {"check_runs": [_run()]}
+        if endpoint.endswith("/check-suites"):
+            return suite_payloads.pop(0)
+        commit_calls += 1
+        return {"commit": {"committer": {"date": "2026-10-31T23:59:00Z"}}}
+
+    monkeypatch.setattr(h, "gh", fake_gh)
+    monkeypatch.setattr(h, "gh_json", fake_gh_json)
+    cache = gh_client.DiskCache(tmp_path / "cache")
+    for pr in (21, 22):
+        got = h.collect("quadseven/x", pr, head_sha, "2026-11-02T00:00:00Z", cache=cache)
+        assert got["pushed_at"] == "2026-10-31T23:59:00Z"
+    assert commit_calls == 2
+
+
+def test_collect_fallback_commit_non_dict_raises_github_error_without_caching(tmp_path, monkeypatch):
+    import gh_client
+    import pytest
+
+    head_sha = "3" * 40
+
+    def fake_gh(*args: str, **kwargs):
+        return ""
+
+    def fake_gh_json(*args: str, **kwargs):
+        endpoint = args[1].split("?")[0]
+        if endpoint.endswith("/check-runs"):
+            return {"check_runs": [_run()]}
+        if endpoint.endswith("/check-suites"):
+            return {"check_suites": []}
+        return ["not-a-dict"]
+
+    monkeypatch.setattr(h, "gh", fake_gh)
+    monkeypatch.setattr(h, "gh_json", fake_gh_json)
+    cache = gh_client.DiskCache(tmp_path / "cache")
+    with pytest.raises(h.GitHubError, match="unreadable check data"):
+        h.collect("quadseven/x", 30, head_sha, "2026-11-02T00:00:00Z", cache=cache)
+    assert cache.read(("prr_history", "quadseven/x", "30", head_sha)) == (False, None)
+
+
+def test_collect_reads_legacy_cached_payload_with_populated_commit(tmp_path, monkeypatch):
+    import gh_client
+
+    head_sha = "4" * 40
+    cache = gh_client.DiskCache(tmp_path / "cache")
+    cache.write(
+        ("prr_history", "quadseven/x", "40", head_sha),
+        {
+            "comments": [_comment(LIVE)],
+            "runs": {"check_runs": [_run()]},
+            "suites": {"check_suites": []},
+            "commit": {"commit": {"committer": {"date": "2026-10-31T23:59:00Z"}}},
+        },
+    )
+
+    def fail_if_called(*args: str, **kwargs):
+        raise AssertionError("network should not be called on warm cache")
+
+    monkeypatch.setattr(h, "gh", fail_if_called)
+    monkeypatch.setattr(h, "gh_json", fail_if_called)
+    got = h.collect("quadseven/x", 40, head_sha, "2026-11-02T00:00:00Z", cache=cache)
+    assert got["pushed_at"] == "2026-10-31T23:59:00Z"
+    assert len(got["findings"]) == 1
+    assert got["verdict"]["conclusion"] == "success"
+
+
+def test_collect_runs_independent_reads_concurrently_bounded_by_semaphore(tmp_path, monkeypatch):
+    import threading
+    import time
+
+    import gh_client
+
+    head_sha = "5" * 40
+    lock = threading.Lock()
+    active = 0
+    peak = 0
+    started = 0
+    barrier = threading.Barrier(2)
+
+    def _enter() -> None:
+        nonlocal active, peak, started
+        with lock:
+            active += 1
+            started += 1
+            peak = max(peak, active)
+            should_wait = started <= 2
+        if should_wait:
+            barrier.wait(timeout=1.0)
+        time.sleep(0.02)
+
+    def _exit() -> None:
+        nonlocal active
+        with lock:
+            active -= 1
+
+    def fake_gh(*args: str, **kwargs):
+        _enter()
+        try:
+            return ""
+        finally:
+            _exit()
+
+    def fake_gh_json(*args: str, **kwargs):
+        _enter()
+        try:
+            if args[1].split("?")[0].endswith("/check-runs"):
+                return {"check_runs": [_run()]}
+            return {"check_suites": [{"created_at": "2026-11-01T00:01:00Z"}]}
+        finally:
+            _exit()
+
+    monkeypatch.setattr(h, "gh", fake_gh)
+    monkeypatch.setattr(h, "gh_json", fake_gh_json)
+    cache = gh_client.DiskCache(tmp_path / "cache")
+    sem = threading.Semaphore(2)
+    got = h.collect("quadseven/x", 50, head_sha, "2026-11-02T00:00:00Z", cache=cache, semaphore=sem)
+    assert got["pushed_at"] == "2026-11-01T00:01:00Z"
+    assert peak == 2
+
+
+def test_collect_concurrent_error_propagates_without_caching(tmp_path, monkeypatch):
+    import threading
+
+    import gh_client
+    import pytest
+
+    head_sha = "6" * 40
+
+    def fake_gh(*args: str, **kwargs):
+        return ""
+
+    def fake_gh_json(*args: str, **kwargs):
+        if args[1].split("?")[0].endswith("/check-runs"):
+            raise h.GitHubError("rate limit")
+        return {"check_suites": [{"created_at": "2026-11-01T00:01:00Z"}]}
+
+    monkeypatch.setattr(h, "gh", fake_gh)
+    monkeypatch.setattr(h, "gh_json", fake_gh_json)
+    cache = gh_client.DiskCache(tmp_path / "cache")
+    with pytest.raises(h.GitHubError, match="rate limit"):
+        h.collect(
+            "quadseven/x",
+            60,
+            head_sha,
+            "2026-11-02T00:00:00Z",
+            cache=cache,
+            semaphore=threading.Semaphore(3),
+        )
+    assert cache.read(("prr_history", "quadseven/x", "60", head_sha)) == (False, None)
+
+
+def test_historical_runner_gh_workers_1_stays_sequential(tmp_path, monkeypatch):
+    import threading
+    import time
+
+    import gh_client
+    import prr_corpus as corpus
+    import prr_runner as runner
+
+    seen_semaphores: list[object] = []
+    lock = threading.Lock()
+    active = 0
+    peak = 0
+    real_collect = h.collect
+
+    def spy_collect(*args, **kwargs):
+        seen_semaphores.append(kwargs.get("semaphore"))
+        return real_collect(*args, **kwargs)
+
+    def _track(fn):
+        nonlocal active, peak
+        with lock:
+            active += 1
+            peak = max(peak, active)
+        try:
+            time.sleep(0.01)
+            return fn()
+        finally:
+            with lock:
+                active -= 1
+
+    cache = gh_client.DiskCache(tmp_path / "cache")
+    monkeypatch.setattr(h, "collect", spy_collect)
+    monkeypatch.setattr(h, "gh", lambda *a, **kw: _track(lambda: ""))
+    monkeypatch.setattr(
+        h,
+        "gh_json",
+        lambda *a, **kw: _track(
+            lambda: (
+                {"check_runs": [_run()]}
+                if a[1].split("?")[0].endswith("/check-runs")
+                else {"check_suites": [{"created_at": "2026-11-01T00:01:00Z"}]}
+            )
+        ),
+    )
+    monkeypatch.setattr(gh_client, "DiskCache", lambda: cache)
+    monkeypatch.setattr(corpus, "verify", lambda path=None: None)
+    monkeypatch.setattr(corpus, "load", lambda path=corpus.CASES: [_clean_case(1, "a"), _clean_case(2, "b")])
+    monkeypatch.setattr(corpus, "PRIVATE_CASES", tmp_path / "none.json")
+
+    out = tmp_path / "seq.json"
+    code = runner.main(
+        ["--historical", "--grug-sha", "abc1234", "--out", str(out), "--gh-workers", "1", "--no-cache"]
+    )
+    assert code == 0
+    assert seen_semaphores == [None, None]
+    assert peak == 1
+
+
+def test_historical_runner_shares_semaphore_when_gh_workers_gt_1(tmp_path, monkeypatch):
+    import threading
+    import time
+
+    import gh_client
+    import prr_corpus as corpus
+    import prr_runner as runner
+
+    seen_semaphores: list[object] = []
+    lock = threading.Lock()
+    active = 0
+    peak = 0
+    real_collect = h.collect
+
+    def spy_collect(*args, **kwargs):
+        seen_semaphores.append(kwargs.get("semaphore"))
+        return real_collect(*args, **kwargs)
+
+    def _track(fn):
+        nonlocal active, peak
+        with lock:
+            active += 1
+            peak = max(peak, active)
+        try:
+            time.sleep(0.02)
+            return fn()
+        finally:
+            with lock:
+                active -= 1
+
+    cache = gh_client.DiskCache(tmp_path / "cache")
+    monkeypatch.setattr(h, "collect", spy_collect)
+    monkeypatch.setattr(h, "gh", lambda *a, **kw: _track(lambda: ""))
+    monkeypatch.setattr(
+        h,
+        "gh_json",
+        lambda *a, **kw: _track(
+            lambda: (
+                {"check_runs": [_run()]}
+                if a[1].split("?")[0].endswith("/check-runs")
+                else {"check_suites": [{"created_at": "2026-11-01T00:01:00Z"}]}
+            )
+        ),
+    )
+    monkeypatch.setattr(gh_client, "DiskCache", lambda: cache)
+    monkeypatch.setattr(corpus, "verify", lambda path=None: None)
+    monkeypatch.setattr(
+        corpus,
+        "load",
+        lambda path=corpus.CASES: [_clean_case(1, "a"), _clean_case(2, "b"), _clean_case(3, "c")],
+    )
+    monkeypatch.setattr(corpus, "PRIVATE_CASES", tmp_path / "none.json")
+
+    out = tmp_path / "par.json"
+    code = runner.main(
+        ["--historical", "--grug-sha", "abc1234", "--out", str(out), "--gh-workers", "3", "--no-cache"]
+    )
+    assert code == 0
+    assert len(seen_semaphores) == 3
+    assert isinstance(seen_semaphores[0], threading.Semaphore)
+    assert seen_semaphores[0] is seen_semaphores[1] is seen_semaphores[2]
+    assert 2 <= peak <= 3

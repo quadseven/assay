@@ -41,6 +41,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import threading
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -102,6 +103,7 @@ def observe_history(
     *,
     cache: gh_client.DiskCache | None = None,
     no_cache: bool = False,
+    semaphore: threading.Semaphore | None = None,
 ) -> dict:
     import prr_history
 
@@ -112,6 +114,7 @@ def observe_history(
         raw_case["merged_at"],
         cache=cache,
         no_cache=no_cache,
+        semaphore=semaphore,
     )
     verdict = got["verdict"]
     if verdict is None and not got["findings"]:
@@ -230,6 +233,21 @@ def rescore(path: Path) -> int:
     return 0
 
 
+def _make_historical_observer(*, no_cache: bool, gh_workers: int):
+    disk_cache = gh_client.DiskCache()
+    gh_semaphore = threading.Semaphore(gh_workers) if gh_workers > 1 else None
+
+    def observe(raw: dict) -> dict:
+        return observe_history(
+            raw,
+            cache=disk_cache,
+            no_cache=no_cache,
+            semaphore=gh_semaphore,
+        )
+
+    return observe
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     mode = ap.add_mutually_exclusive_group(required=True)
@@ -271,11 +289,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.historical:
         corpus.verify()
-        disk_cache = gh_client.DiskCache()
-
-        def observe(raw: dict) -> dict:
-            return observe_history(raw, cache=disk_cache, no_cache=args.no_cache)
-
+        observe = _make_historical_observer(no_cache=args.no_cache, gh_workers=args.gh_workers)
         workers = args.gh_workers
     else:
         replay = json.loads(args.findings.read_text(encoding="utf-8"))["cases"]

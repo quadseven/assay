@@ -296,21 +296,21 @@ def test_prr_history_collect_caches_and_supports_no_cache(tmp_path, monkeypatch)
     monkeypatch.setattr(prr_history, "gh_json", fake_gh_json)
 
     first = prr_history.collect("example/widgets", 7, "a" * 40, "2026-11-02T00:00:00Z", cache=cache)
-    assert calls == 4
+    assert calls == 3
     assert first["verdict"]["conclusion"] == "success"
     assert first["pushed_at"] == "2026-11-01T00:01:00Z"
 
     # Warm rerun: zero GitHub calls.
     second = prr_history.collect("example/widgets", 7, "a" * 40, "2026-11-02T00:00:00Z", cache=cache)
     assert second == first
-    assert calls == 4
+    assert calls == 3
 
     # --no-cache bypasses read and refreshes cache.
     third = prr_history.collect(
         "example/widgets", 7, "a" * 40, "2026-11-02T00:00:00Z", cache=cache, no_cache=True
     )
     assert third == first
-    assert calls == 8
+    assert calls == 6
 
 
 def test_prr_runner_concurrent_ordering_and_error_isolation():
