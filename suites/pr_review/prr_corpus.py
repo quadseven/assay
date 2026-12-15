@@ -4,6 +4,8 @@
     python3 prr_corpus.py discover --repo quadseven/loom --out /tmp/candidates.json
     python3 prr_corpus.py build                    # seeds.json -> cases.json + corpus.sha256
     python3 prr_corpus.py build --private          # seeds.private.json -> cases.private.json
+    python3 prr_corpus.py digests                  # cases.json -> replay_digests.json (without changing cases.json)
+    python3 prr_corpus.py digests --check          # exit 1 when replay_digests.json is missing/incomplete
     python3 prr_corpus.py check                    # exit 1 when cases.json drifts from its sidecar
 
 `discover` lists candidate bug cases in a repository: merged pull requests a
@@ -35,12 +37,14 @@ if _TOOLS not in sys.path:
     sys.path.insert(0, _TOOLS)
 
 import gh_client  # noqa: E402
+import replay_digests  # noqa: E402
 from gh_client import GitHubError  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
 SEEDS = HERE / "seeds.json"
 CASES = HERE / "cases.json"
 SIDECAR = HERE / "corpus.sha256"
+REPLAY_DIGESTS = HERE / "replay_digests.json"
 PRIVATE_SEEDS = HERE / "seeds.private.json"
 PRIVATE_CASES = HERE / "cases.private.json"
 
@@ -121,35 +125,26 @@ def compare_diff(
     cache: gh_client.DiskCache | None = None,
     no_cache: bool = False,
 ) -> str:
-    disk = cache if cache is not None else gh_client.DiskCache()
-    return disk.get_or_fetch(
-        ("compare_diff", repo, base, head),
-        lambda: gh(
-            "api", f"repos/{repo}/compare/{base}...{head}", "-H", "Accept: application/vnd.github.diff"
-        ),
+    return replay_digests.fetch_compare_diff(
+        repo,
+        base,
+        head,
+        cache=cache,
         no_cache=no_cache,
+        gh_fn=gh,
     )
 
 
 def normalize_pr_text(title: str | None, body: str | None) -> dict[str, str]:
-    return {
-        "title": (title or "").replace("\r\n", "\n").strip(),
-        "body": (body or "").replace("\r\n", "\n").strip(),
-    }
+    return replay_digests.normalize_pr_text(title, body)
 
 
 def diff_digest(diff: str) -> str:
-    return hashlib.sha256(diff.encode("utf-8")).hexdigest()
+    return replay_digests.diff_digest(diff)
 
 
 def pr_text_digest(title: str | None, body: str | None) -> str:
-    canonical = json.dumps(
-        normalize_pr_text(title, body),
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=True,
-    )
-    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    return replay_digests.pr_text_digest(title, body)
 
 
 def pr_meta(
@@ -489,6 +484,76 @@ def build(
     return 0
 
 
+def _compute_case_digests(
+    case: dict,
+    *,
+    cache: gh_client.DiskCache,
+    no_cache: bool,
+) -> tuple[str, dict[str, str]]:
+    repo = case["repo"]
+    diff = compare_diff(repo, case["base_sha"], case["head_sha"], cache=cache, no_cache=no_cache)
+    if not diff.strip():
+        raise GitHubError(f"{case['id']}: empty compare diff")
+    meta = pr_meta(repo, int(case["pr"]), cache=cache, no_cache=no_cache)
+    return case["id"], {
+        "diff_sha256": diff_digest(diff),
+        "pr_text_sha256": pr_text_digest(meta.get("title", ""), meta.get("body", "")),
+    }
+
+
+def generate_replay_digests(
+    *,
+    gh_workers: int = gh_client.DEFAULT_WORKERS,
+    cache: gh_client.DiskCache | None = None,
+    no_cache: bool = False,
+    out_path: Path | None = None,
+) -> int:
+    """Generate replay_digests.json for all public cases without touching cases.json or corpus.sha256."""
+    if gh_workers < 1:
+        raise ValueError("gh_workers must be >= 1")
+    verify()
+    cases = load(CASES)
+    repos = list(dict.fromkeys(c["repo"] for c in cases))
+    vis_results = gh_client.map_bounded(repos, is_private, max_workers=gh_workers)
+    private_repos = [repo for repo, priv in zip(repos, vis_results, strict=True) if priv]
+    if private_repos:
+        for repo in private_repos:
+            print(f"FAILED {repo}: private repository cannot enter replay_digests.json", file=sys.stderr)
+        return 1
+    disk_cache = cache if cache is not None else gh_client.DiskCache()
+    pairs = gh_client.map_bounded(
+        cases,
+        lambda c: _compute_case_digests(c, cache=disk_cache, no_cache=no_cache),
+        max_workers=gh_workers,
+    )
+    target = REPLAY_DIGESTS if out_path is None else out_path
+    replay_digests.write_sidecar(dict(pairs), target)
+    print(f"wrote {target.name}: {len(pairs)} public case digests")
+    return 0
+
+
+def check_replay_digests(
+    *,
+    cases_path: Path | None = None,
+    digests_path: Path | None = None,
+) -> int:
+    """Verify replay_digests.json covers every public case with valid SHA-256 digests."""
+    cases = load(CASES if cases_path is None else cases_path)
+    target = REPLAY_DIGESTS if digests_path is None else digests_path
+    try:
+        digests = replay_digests.load_sidecar(target)
+    except replay_digests.ReplayDigestError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    errors = replay_digests.check_sidecar_coverage(cases, digests)
+    if errors:
+        for err in errors:
+            print(f"FAILED {err}", file=sys.stderr)
+        return 1
+    print(f"replay digests sidecar covers all {len(cases)} public cases")
+    return 0
+
+
 def _add_gh_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--gh-workers",
@@ -520,6 +585,13 @@ def _parser() -> argparse.ArgumentParser:
     b.add_argument("--private", action="store_true")
     b.add_argument("--keep-going", action="store_true", help="write the cases that built and list the rest")
     _add_gh_args(b)
+    dg = sub.add_parser("digests")
+    dg.add_argument(
+        "--check",
+        action="store_true",
+        help="verify replay_digests.json covers all public cases without fetching",
+    )
+    _add_gh_args(dg)
     sub.add_parser("check")
     return ap
 
@@ -564,6 +636,14 @@ def main(argv: list[str] | None = None) -> int:
         return build(
             args.private,
             args.keep_going,
+            gh_workers=args.gh_workers,
+            cache=gh_client.DiskCache(),
+            no_cache=args.no_cache,
+        )
+    if args.cmd == "digests":
+        if args.check:
+            return check_replay_digests()
+        return generate_replay_digests(
             gh_workers=args.gh_workers,
             cache=gh_client.DiskCache(),
             no_cache=args.no_cache,

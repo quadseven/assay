@@ -46,6 +46,8 @@ uv run python prr_corpus.py discover --repo quadseven/<name> --out /tmp/candidat
 uv run python prr_corpus.py controls --repo quadseven/<name> --after 2026-08-20 --before 2026-10-01 --out /tmp/controls.json
 $EDITOR seeds.json                 # curate: keep real defects, write the one-line description
 uv run python prr_corpus.py build        # cases.json + corpus.sha256
+uv run python prr_corpus.py digests      # replay_digests.json (without changing cases.json)
+uv run python prr_corpus.py digests --check
 ```
 
 ### Private repositories
@@ -114,7 +116,7 @@ review logic lives here and no diff is committed.
 
 ```
 cd suites/pr_review
-LR_GATEWAY_URL=<gateway base url> uv run python prr_replay.py --grug ../../../grug --live --out replay.json [--only <id1,id2>] [--workers 2] [--seed 0] [--cache .cache/pr_review] [--gh-workers 6] [--no-cache]
+LR_GATEWAY_URL=<gateway base url> uv run python prr_replay.py --grug ../../../grug --live --out replay.json [--only <id1,id2>] [--workers 2] [--seed 0] [--cache .cache/pr_review] [--gh-workers 6] [--no-cache] [--allow-unverified]
 uv run python prr_runner.py --findings replay.json --grug-sha <grug sha> --out results/<date>-<sha7>.json [--allow-partial]
 ```
 
@@ -132,10 +134,11 @@ uv run python prr_runner.py --findings replay.json --grug-sha <grug sha> --out r
   replies are cached under `--cache` (default `.cache/pr_review`), so a rerun
   calls no model.
 - Input drift protection: before calling the reviewer, `_verify_replay_digests`
-  compares each fetched diff and pull request title/body against the case's
-  `replay_digests` (`diff_sha256` and `pr_text_sha256`). If either digest
-  mismatches, `prr_replay.py` writes `status: error` with an `input drift:`
-  message without calling the reviewer.
+  loads `suites/pr_review/replay_digests.json` by default and compares each
+  fetched diff and pull request title/body against the pinned `diff_sha256` and
+  `pr_text_sha256` digests fail-closed. If either digest is missing or
+  mismatched, `prr_replay.py` writes `status: error` without calling the
+  reviewer. Pass `--allow-unverified` only for unpinned local experiments.
 - `verdict_seconds` is the wall time of the case's review call, queueing at the
   gateway included, so it is not comparable with historical time to verdict.
 - A degraded or partial review, a review that published nothing, an unreadable
