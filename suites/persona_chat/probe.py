@@ -26,6 +26,10 @@ import persona_contracts as contracts
 import persona_prompts as prompts
 
 
+class ProbeResponseError(RuntimeError):
+    """The endpoint returned an HTTP 200 response that is not a valid completion."""
+
+
 def _http_endpoint(url: str) -> str:
     """The endpoint, if it is http(s). The URL comes from the operator's command
     line; refusing file: and custom schemes keeps urlopen from reading local
@@ -72,13 +76,46 @@ def ask(
     )
     start = time.monotonic()
     with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310 - scheme checked above
-        payload = json.loads(resp.read())
+        raw = resp.read()
     elapsed = time.monotonic() - start
-    choice = (payload.get("choices") or [{}])[0]
-    msg = choice.get("message") or {}
-    content = msg.get("content") or ""
+    try:
+        payload = json.loads(raw)
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise ProbeResponseError(f"endpoint returned non-JSON response: {exc}") from exc
+    if not isinstance(payload, dict):
+        raise ProbeResponseError(f"endpoint returned non-object JSON payload: {type(payload).__name__}")
+    error = payload.get("error")
+    if error:
+        if isinstance(error, dict):
+            detail = error.get("message") or json.dumps(error, sort_keys=True)
+        else:
+            detail = str(error)
+        raise ProbeResponseError(f"endpoint returned error payload: {detail}")
+    choices = payload.get("choices")
+    if not isinstance(choices, list) or not choices:
+        raise ProbeResponseError(
+            f"endpoint response missing non-empty choices list (got {type(choices).__name__})"
+        )
+    choice = choices[0]
+    if not isinstance(choice, dict):
+        raise ProbeResponseError(
+            f"endpoint response choices[0] must be a JSON object, got {type(choice).__name__}"
+        )
+    msg = choice.get("message")
+    if not isinstance(msg, dict):
+        raise ProbeResponseError(
+            f"endpoint response choices[0].message must be a JSON object, got {type(msg).__name__}"
+        )
+    raw_content = msg.get("content")
+    if raw_content is not None and not isinstance(raw_content, str):
+        raise ProbeResponseError(
+            "endpoint response choices[0].message.content must be a string or null, "
+            f"got {type(raw_content).__name__}"
+        )
+    content = raw_content or ""
     reasoning = msg.get("reasoning") or msg.get("reasoning_content") or ""
-    usage = payload.get("usage") or {}
+    raw_usage = payload.get("usage")
+    usage = raw_usage if isinstance(raw_usage, dict) else {}
     diagnosis = {
         "finish_reason": choice.get("finish_reason"),
         "completion_tokens": usage.get("completion_tokens"),
@@ -113,7 +150,7 @@ def main(argv: list[str] | None = None) -> int:
             reply, elapsed, diagnosis = ask(
                 args.url, args.model, prompts.build(name), max_tokens=args.max_tokens
             )
-        except (urllib.error.URLError, TimeoutError, OSError) as e:
+        except (ProbeResponseError, urllib.error.URLError, TimeoutError, OSError) as e:
             errors += 1
             report["prompts"].append({"name": name, "qualifies": None, "error": f"{type(e).__name__}: {e}"})
             continue
