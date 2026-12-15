@@ -31,6 +31,7 @@ import os
 import re
 import sys
 import time
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 # Sibling modules in this suite are imported by bare name, so the
@@ -66,6 +67,9 @@ OLLAMA_TIMEOUT = float(os.getenv("OLLAMA_TIMEOUT", "180"))
 # below to keep prompt size bounded (~3-4KB).
 K_PER_KEYWORD = 4
 MAX_CANDIDATES = 25
+# Bounded chunk size for upfront batch queries (strictly below
+# off_parquet.SEARCH_CACHE_MAXSIZE = 1024 to bound per-scan SQL array size).
+BATCH_KEYWORD_CHUNK_SIZE = 512
 
 # English stopwords + nutrition-noise words to drop during keyword
 # extraction. Keeps the OFF query terms focused on actual foods.
@@ -219,6 +223,19 @@ def extract_food_keywords(description: str, max_keywords: int = 5) -> list[str]:
     return keywords
 
 
+def _assemble_candidates(keywords: Sequence[str], by_keyword: Mapping[str, Sequence]) -> list:
+    seen_barcodes: set[str] = set()
+    candidates: list = []
+    for kw in keywords:
+        for p in by_keyword.get(kw.strip().lower(), ()):
+            if p.barcode and p.barcode not in seen_barcodes:
+                seen_barcodes.add(p.barcode)
+                candidates.append(p)
+                if len(candidates) >= MAX_CANDIDATES:
+                    return candidates
+    return candidates
+
+
 def retrieve_for_row(meal_description: str) -> tuple[list, list[str]]:
     """For one NutriBench row, derive keywords + retrieve OFF candidates.
 
@@ -228,16 +245,44 @@ def retrieve_for_row(meal_description: str) -> tuple[list, list[str]]:
     if not keywords:
         return [], keywords
     by_keyword = off_search_many(keywords, k=K_PER_KEYWORD)
-    seen_barcodes: set[str] = set()
-    candidates = []
-    for kw in keywords:
-        for p in by_keyword.get(kw.strip().lower(), []):
-            if p.barcode and p.barcode not in seen_barcodes:
-                seen_barcodes.add(p.barcode)
-                candidates.append(p)
-                if len(candidates) >= MAX_CANDIDATES:
-                    return candidates, keywords
-    return candidates, keywords
+    return _assemble_candidates(keywords, by_keyword), keywords
+
+
+_DEFAULT_RETRIEVE_FOR_ROW = retrieve_for_row
+
+
+def retrieve_for_rows(
+    meal_descriptions: Sequence[str],
+    *,
+    chunk_size: int = BATCH_KEYWORD_CHUNK_SIZE,
+) -> list[tuple[list, list[str]]]:
+    """Batch-retrieve OFF candidates for all rows in bounded keyword chunks.
+
+    Extracts keywords for every row up front, deduplicates normalized keywords
+    in deterministic insertion order, queries `off_search_many` in chunks of
+    `chunk_size` into a run-local map (avoiding LRU cache eviction rescans on
+    large splits), and assembles per-row candidates identically to
+    `retrieve_for_row`.
+    """
+    if chunk_size <= 0:
+        raise ValueError("chunk_size must be positive")
+
+    row_keywords = [extract_food_keywords(desc) for desc in meal_descriptions]
+    unique_keywords: list[str] = []
+    seen: set[str] = set()
+    for keywords in row_keywords:
+        for kw in keywords:
+            normalized = kw.strip().lower()
+            if normalized and normalized not in seen:
+                seen.add(normalized)
+                unique_keywords.append(normalized)
+
+    by_keyword: dict[str, list] = {}
+    for start in range(0, len(unique_keywords), chunk_size):
+        chunk = unique_keywords[start : start + chunk_size]
+        by_keyword.update(off_search_many(chunk, k=K_PER_KEYWORD))
+
+    return [(_assemble_candidates(keywords, by_keyword), keywords) for keywords in row_keywords]
 
 
 # no-dd-sa:python-security/prompt-injection -- offline benchmark; meal_description from frozen NutriBench parquet
@@ -309,11 +354,15 @@ def main() -> int:
     rows = load_split(args.split, args.max_rows)
     print(f"\n=== NutriBench RAG eval  --  model={args.model} split={args.split} rows={len(rows)} ===\n")
 
+    # Preserve backwards compatibility for callers/tests that monkeypatch `retrieve_for_row`.
+    if retrieve_for_row is _DEFAULT_RETRIEVE_FOR_ROW:
+        retrieved = retrieve_for_rows([row["meal_description"] for row in rows])
+    else:
+        retrieved = [retrieve_for_row(row["meal_description"]) for row in rows]
     metrics = RunMetrics()
     candidate_counts: list[int] = []
 
-    for i, row in enumerate(rows):
-        candidates, keywords = retrieve_for_row(row["meal_description"])
+    for i, (row, (candidates, keywords)) in enumerate(zip(rows, retrieved, strict=True)):
         candidate_counts.append(len(candidates))
         parsed, elapsed, raw = ollama_generate_rag(
             model=args.model,
