@@ -855,3 +855,195 @@ def test_start_fetch_stream_handles_empty_cases_and_high_concurrency_without_rac
     assert len(seen_ids) == total_cases
     assert set(seen_ids) == {f"c{i}" for i in range(total_cases)}
     assert inbox.empty()
+
+
+def test_fixture_of_includes_case_pr_number():
+    fx = replay.fixture_of({**_case(), "pr": 42}, DIFF, {"title": "T", "body": "B"})
+    assert fx["pr_number"] == 42
+
+
+def _write_cached_pr_number_grug_stub(root):
+    (root / "k8s").mkdir(parents=True)
+    (root / "k8s" / "consumer-deployment.yaml").write_text(
+        "env:\n  - {name: GRUG_CAVE_GATEWAY_URL, value: http://gw.invalid}\n",
+        encoding="utf-8",
+    )
+    stubs = {
+        "llm_client.py": textwrap.dedent(
+            """
+            import dataclasses
+            import httpx
+            @dataclasses.dataclass(frozen=True)
+            class Backend:
+                value: str
+            @dataclasses.dataclass(frozen=True)
+            class BackendConfig:
+                backend: Backend
+                url: str
+                model: str
+                extra_headers: dict = dataclasses.field(default_factory=dict)
+            def _call_backend(config, messages, cancel_event=None):
+                return httpx.Response(
+                    200,
+                    json={"model": "stub-model", "ok": True},
+                    request=httpx.Request("POST", config.url),
+                )
+            def _load_poolside_key(): return ""
+            def _load_openrouter_key(): return ""
+            def _load_opencode_go_key(): return ""
+            """
+        ),
+        "github_app_auth/__init__.py": "def get_install_token(i): return 't'\n",
+        "adapters/__init__.py": "",
+        "adapters/install_store.py": (
+            "def get_elder_last_reviewed(**k): return None\ndef put_elder_last_reviewed(**k): return None\n"
+        ),
+        "personas/__init__.py": "",
+        "personas/review_publish.py": (
+            "from concurrent.futures import ThreadPoolExecutor\n"
+            "def is_real_degradation(reason): return bool(reason)\n"
+            "def with_install_token_retry(i, fn): return fn('t')\n"
+        ),
+        "personas/code_reviewer/__init__.py": "",
+        "personas/code_reviewer/dispatch.py": textwrap.dedent(
+            """
+            from concurrent.futures import ThreadPoolExecutor
+            import threading
+            import types
+            import llm_client
+            LOCK = threading.Lock()
+            SEEN_NUMBERS = {}
+            def with_install_token_retry(i, fn): return fn("t")
+            def fetch_pr_diff(*a, **k): return ""
+            def fetch_file_contents(*a, **k): return {}
+            def build_issue_details_fetcher(**k): return lambda n: {}
+            def post_check_run(*a, **k): return {"id": 1}
+            def post_review(*a, **k): return {"id": 2}
+            def plan_publish(evaluation, **k): return evaluation
+            def dispatch_code_review(payload, *, blocking):
+                pr = payload["pull_request"]
+                diff = with_install_token_retry(1, lambda t: fetch_pr_diff(t, "o", "r", pr["number"]))
+                with LOCK:
+                    SEEN_NUMBERS[pr["title"]] = pr["number"]
+                cfg = llm_client.BackendConfig(llm_client.Backend("cave"), "https://gw.invalid/v1", "stub")
+                messages = [{"role": "user", "content": f"PR #{pr['number']}\\n{diff}"}]
+                llm_client._call_backend(cfg, messages)
+                finding = types.SimpleNamespace(
+                    file="new.py",
+                    line=1,
+                    severity="high",
+                    rule_name="r1",
+                    message=f"pr={pr['number']}",
+                )
+                plan_publish(types.SimpleNamespace(findings=[finding], degraded_reason=None))
+                return {"result": "ok"}
+            """
+        ),
+    }
+    for rel, src in stubs.items():
+        path = root / "services" / "_shared" / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(src, encoding="utf-8")
+
+
+def _run_pr_number_replay(grug_root, cache_dir, cases, delays, *, stream, fail_heads=()):
+    import lr_pipeline
+    from personas.code_reviewer import dispatch as stub_dispatch
+
+    stub_dispatch.SEEN_NUMBERS.clear()
+    captured: dict = {}
+
+    def fetch_diff(repo, base, head):
+        key = head[:1]
+        if key in fail_heads:
+            raise corpus.GitHubError("diff unavailable")
+        if delays.get(key):
+            time.sleep(delays[key])
+        return DIFF + f"# head={key}\n"
+
+    def review(fixtures):
+        reviews, cache = lr_pipeline.replay_reviews(
+            grug_root,
+            fixtures,
+            gateway_url="https://gw.invalid",
+            cache_dir=cache_dir,
+            workers=2,
+            seed=0,
+        )
+        captured["counts"] = (cache.hits, cache.misses)
+        return reviews
+
+    rows = replay.replay(
+        cases,
+        replay._StreamingReview(review),
+        fetch_diff,
+        lambda repo, number: {"title": f"T{number}", "body": "B"},
+        gh_workers=3,
+        stream=stream,
+        allow_unverified=True,
+    )
+    return rows, dict(stub_dispatch.SEEN_NUMBERS), captured["counts"]
+
+
+def test_replay_pr_number_and_reply_cache_are_invariant_to_stream_order_and_subsets(tmp_path, monkeypatch):
+    import os
+    import sys
+
+    grug_root = tmp_path / "grug"
+    cache_dir = tmp_path / "cache"
+    _write_cached_pr_number_grug_stub(grug_root)
+    cases = [
+        {**_case("c0"), "pr": 101, "head_sha": "0" * 40},
+        {**_case("c1"), "pr": 202, "head_sha": "1" * 40},
+        {**_case("c2"), "pr": 303, "head_sha": "2" * 40},
+    ]
+    expected_numbers = {"T101": 101, "T202": 202, "T303": 303}
+
+    saved_env, saved_path, saved_mods = dict(os.environ), list(sys.path), set(sys.modules)
+    try:
+        monkeypatch.setenv("LR_GATEWAY_URL", "https://gw.invalid")
+        sys.path.insert(0, str(grug_root / "services" / "_shared"))
+
+        # Cold streaming run with forward fetch delays populates ReplyCache.
+        rows_fwd, seen_fwd, counts_fwd = _run_pr_number_replay(
+            grug_root, cache_dir, cases, {"0": 0.0, "1": 0.02, "2": 0.04}, stream=True
+        )
+        assert seen_fwd == expected_numbers
+        assert counts_fwd == (0, 3)
+        assert [rows_fwd[cid]["findings"][0]["text"] for cid in ("c0", "c1", "c2")] == [
+            "pr=101",
+            "pr=202",
+            "pr=303",
+        ]
+
+        # Reversed fetch delays under stream=True must keep PR numbers and hit cache 100%.
+        _, seen_rev, counts_rev = _run_pr_number_replay(
+            grug_root, cache_dir, cases, {"0": 0.04, "1": 0.02, "2": 0.0}, stream=True
+        )
+        assert seen_rev == expected_numbers
+        assert counts_rev == (3, 0)
+
+        # Non-streaming run must also hit the same warm cache entries.
+        _, seen_nonstream, counts_nonstream = _run_pr_number_replay(
+            grug_root, cache_dir, cases, {"0": 0.04, "1": 0.02, "2": 0.0}, stream=False
+        )
+        assert seen_nonstream == expected_numbers
+        assert counts_nonstream == (3, 0)
+
+        # Subset (--only) and fetch failure runs must keep each case's real PR number and hit cache.
+        _, seen_only, counts_only = _run_pr_number_replay(grug_root, cache_dir, [cases[1]], {}, stream=True)
+        assert seen_only == {"T202": 202}
+        assert counts_only == (1, 0)
+
+        rows_fail, seen_fail, counts_fail = _run_pr_number_replay(
+            grug_root, cache_dir, cases, {}, stream=True, fail_heads=("0",)
+        )
+        assert rows_fail["c0"]["status"] == "error"
+        assert seen_fail == {"T202": 202, "T303": 303}
+        assert counts_fail == (2, 0)
+    finally:
+        os.environ.clear()
+        os.environ.update(saved_env)
+        sys.path[:] = saved_path
+        for name in set(sys.modules) - saved_mods:
+            del sys.modules[name]

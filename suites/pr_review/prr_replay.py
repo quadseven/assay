@@ -151,6 +151,7 @@ def fixture_of(case: dict, diff: str, text: dict) -> dict:
         "label": "DAMAGING" if case["kind"] == "bug" else "GOOD",
         "classes": [],
         "repo": case["repo"],
+        "pr_number": int(case["pr"]),
         "title": text["title"],
         "body": text["body"],
         "diff": diff,
