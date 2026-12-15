@@ -427,6 +427,7 @@ def test_prr_replay_concurrent_ordering_and_error_isolation():
         fetch_diff=fetch_diff,
         fetch_text=lambda r, n: {"title": f"T{n}", "body": ""},
         gh_workers=4,
+        allow_unverified=True,
     )
     assert list(rows) == ["r0", "r1", "r2", "r3", "r4"]
     assert rows["r1"]["status"] == "error"
@@ -557,33 +558,39 @@ def test_lanes_collect_parallel_repos_tickets_comments_and_uncached(tmp_path, mo
 
 def test_rq_history_gh_diff_retries_and_caches(tmp_path, monkeypatch):
     cache = gh_client.DiskCache(tmp_path)
-    calls = 0
+    calls: list[tuple[str, ...]] = []
 
     def fake_gh(*args, **kw):
-        nonlocal calls
-        calls += 1
+        calls.append(args)
         return "diff --git a/x.py b/x.py\n"
 
     monkeypatch.setattr(gh_client, "gh", fake_gh)
+    base, head = "b" * 40, "h" * 40
 
-    d1 = rq_history.gh_diff("example/widgets", 9, cache=cache)
-    d2 = rq_history.gh_diff("example/widgets", 9, cache=cache)
+    d1 = rq_history.gh_diff("example/widgets", base, head, cache=cache)
+    d2 = rq_history.gh_diff("example/widgets", base, head, cache=cache)
     assert d1 == d2 == "diff --git a/x.py b/x.py\n"
-    assert calls == 1
+    assert len(calls) == 1
+    assert calls[0] == (
+        "api",
+        f"repos/example/widgets/compare/{base}...{head}",
+        "-H",
+        "Accept: application/vnd.github.diff",
+    )
 
-    rq_history.gh_diff("example/widgets", 9, cache=cache, no_cache=True)
-    assert calls == 2
+    rq_history.gh_diff("example/widgets", base, head, cache=cache, no_cache=True)
+    assert len(calls) == 2
 
 
 def test_rq_history_load_cases_concurrent_order_and_drift_guard(tmp_path, monkeypatch):
     # Concurrent load preserves exact corpus order.
     expected_ids = [f"hist-{c['id']}" for c in json.loads(rq_history.CASES.read_text())["cases"]]
 
-    def fake_fetch(repo: str, pr: int) -> str:
-        time.sleep(0.0005 * (pr % 5))
-        return f"diff:{repo}:{pr}"
+    def fake_fetch(repo: str, base_sha: str, head_sha: str) -> str:
+        time.sleep(0.0005 * (int(head_sha[:2], 16) % 5))
+        return f"diff:{repo}:{base_sha}:{head_sha}"
 
-    cases = rq_history.load_cases(fetch=fake_fetch, gh_workers=6)
+    cases = rq_history.load_cases(fetch=fake_fetch, gh_workers=6, allow_unverified=True)
     assert [c.case_id for c in cases] == expected_ids
 
     # CorpusDrift is raised before any concurrent fetch starts.
@@ -592,13 +599,13 @@ def test_rq_history_load_cases_concurrent_order_and_drift_guard(tmp_path, monkey
     monkeypatch.setattr(rq_history, "CASES", drifted)
     fetch_called = False
 
-    def fail_fetch(repo: str, pr: int) -> str:
+    def fail_fetch(repo: str, base_sha: str, head_sha: str) -> str:
         nonlocal fetch_called
         fetch_called = True
         return ""
 
     with pytest.raises(rq_history.CorpusDrift):
-        rq_history.load_cases(fetch=fail_fetch, gh_workers=6)
+        rq_history.load_cases(fetch=fail_fetch, gh_workers=6, allow_unverified=True)
     assert not fetch_called
 
 

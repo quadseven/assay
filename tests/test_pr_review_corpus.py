@@ -15,6 +15,7 @@ import prr_replay as replay
 import prr_runner as runner
 import prr_score as score
 import pytest
+import replay_digests
 
 CASES = corpus.load()
 
@@ -46,8 +47,29 @@ def test_every_case_is_well_formed(case):
 
 
 def test_tracked_files_hold_no_bare_issue_reference():
-    for path in (corpus.CASES, corpus.SEEDS):
+    for path in (corpus.CASES, corpus.SEEDS, corpus.REPLAY_DIGESTS):
         assert "#" not in path.read_text(encoding="utf-8"), path.name
+
+
+def test_replay_digests_sidecar_covers_all_public_cases_and_preserves_corpus_fingerprint():
+    assert corpus.recorded_fingerprint() == "688ec55989afe263d2b22b049173b1836a2a9e7899dbc1a5c1b1ca8fa93f8351"
+    assert corpus.REPLAY_DIGESTS.exists()
+    raw = json.loads(corpus.REPLAY_DIGESTS.read_text(encoding="utf-8"))
+    assert raw["version"] == replay_digests.SIDECAR_VERSION
+    digests = replay_digests.load_sidecar(corpus.REPLAY_DIGESTS)
+    assert len(digests) == 50
+    assert replay_digests.check_sidecar_coverage(CASES, digests) == []
+    for cid, entry in digests.items():
+        assert replay_digests.is_sha256_hex(entry["diff_sha256"]), cid
+        assert replay_digests.is_sha256_hex(entry["pr_text_sha256"]), cid
+
+
+def test_all_stored_baselines_rescore_without_skipping():
+    assert len(RESULTS) >= 2
+    for path in RESULTS:
+        stored = json.loads(path.read_text(encoding="utf-8"))
+        assert stored["corpus_sha256"] == corpus.fingerprint(), path.name
+        assert runner.rescore(path) == 0, path.name
 
 
 def test_seeds_and_cases_name_only_the_same_repositories():
@@ -637,6 +659,78 @@ def test_controls_cli_passes_workers_and_shared_cache_flags(tmp_path, monkeypatc
     assert seen_controls[0]["cache"] is seen_controls[1]["cache"]
     assert isinstance(seen_controls[0]["cache"], gh_client.DiskCache)
     assert all(c["gh_workers"] == 2 and c["no_cache"] is True for c in seen_controls)
+
+
+def test_digests_cli_generates_checks_and_excludes_private_repos(tmp_path, monkeypatch, capsys):
+    cases_path = tmp_path / "cases.json"
+    sidecar_path = tmp_path / "corpus.sha256"
+    digests_path = tmp_path / "replay_digests.json"
+    cache = gh_client.DiskCache(tmp_path / "cache")
+
+    sample_cases = {
+        "version": 1,
+        "cases": [
+            {
+                "id": "a-10",
+                "repo": "quadseven/a",
+                "pr": 10,
+                "kind": "clean",
+                "base_sha": "1" * 40,
+                "head_sha": "2" * 40,
+                "merged_at": "2026-09-01T00:00:00Z",
+                "defects": [],
+            },
+            {
+                "id": "b-20",
+                "repo": "quadseven/b",
+                "pr": 20,
+                "kind": "clean",
+                "base_sha": "3" * 40,
+                "head_sha": "4" * 40,
+                "merged_at": "2026-09-01T00:00:00Z",
+                "defects": [],
+            },
+        ],
+    }
+    cases_raw = json.dumps(sample_cases, indent=2) + "\n"
+    cases_path.write_text(cases_raw, encoding="utf-8")
+    sidecar_raw = f"{corpus.fingerprint(cases_path)}  cases.json\n"
+    sidecar_path.write_text(sidecar_raw, encoding="utf-8")
+
+    monkeypatch.setattr(corpus, "CASES", cases_path)
+    monkeypatch.setattr(corpus, "SIDECAR", sidecar_path)
+    monkeypatch.setattr(corpus, "REPLAY_DIGESTS", digests_path)
+
+    vis = {"quadseven/a": False, "quadseven/b": False}
+
+    def fake_gh(*args, **_kw):
+        return _SAMPLE_HEAD_DIFF
+
+    def fake_gh_json(*args, **_kw):
+        if args[:2] == ("repo", "view"):
+            return {"isPrivate": vis[args[2]]}
+        number = int(args[1].rsplit("/", 1)[1])
+        return _pr_payload(number)
+
+    monkeypatch.setattr(corpus, "gh", fake_gh)
+    monkeypatch.setattr(corpus, "gh_json", fake_gh_json)
+
+    assert corpus.generate_replay_digests(gh_workers=2, cache=cache) == 0
+    assert cases_path.read_text(encoding="utf-8") == cases_raw
+    assert sidecar_path.read_text(encoding="utf-8") == sidecar_raw
+    assert corpus.main(["digests", "--check"]) == 0
+
+    # Corrupting an entry is caught by `digests --check`.
+    broken = json.loads(digests_path.read_text(encoding="utf-8"))
+    broken["digests"].pop("b-20")
+    digests_path.write_text(json.dumps(broken), encoding="utf-8")
+    assert corpus.main(["digests", "--check"]) == 1
+    assert "b-20" in capsys.readouterr().err
+
+    # Flipping a repo to private fails closed without writing.
+    vis["quadseven/b"] = True
+    assert corpus.generate_replay_digests(gh_workers=2, cache=cache) == 1
+    assert "private repo" in capsys.readouterr().err
 
 
 # --- README CLI flag and corpus schema sync ----------------------------------

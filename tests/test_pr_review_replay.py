@@ -15,6 +15,7 @@ import prr_corpus as corpus
 import prr_replay as replay
 import prr_runner as runner
 import pytest
+import replay_digests
 
 DIFF = (
     "diff --git a/new.py b/new.py\nnew file mode 100644\n--- /dev/null\n+++ b/new.py\n"
@@ -26,6 +27,10 @@ DIFF = (
     "diff --git a/gone.py b/gone.py\ndeleted file mode 100644\n--- a/gone.py\n+++ /dev/null\n"
     "@@ -1,1 +0,0 @@\n-bye\n"
 )
+
+# Precomputed SHA-256 digests for DIFF and canonicalized {"body":"B","title":"T7"}.
+DIFF_SHA256 = "d933a0fc9e9fee5646ccbc556fb91918edff020d9ed062f2927547105b4a391f"
+T7_B_TEXT_SHA256 = "1a74c2980d7a9ea8711b8f833b8670bfe4fa0795f3623ffce3e6a2bd1b28293d"
 
 
 def _case(cid="c1", kind="bug", line=1):
@@ -94,7 +99,7 @@ def test_the_fixture_carries_the_fetched_diff_and_the_pull_request_text():
 def test_the_diff_is_fetched_by_base_and_head_sha_at_run_time():
     calls: list = []
     diff, text = _fetchers(calls)
-    replay.replay([_case()], lambda fx: [_review()], diff, text)
+    replay.replay([_case()], lambda fx: [_review()], diff, text, allow_unverified=True)
     assert calls == [("quadseven/x", "b" * 40, "h" * 40)]
 
 
@@ -106,7 +111,7 @@ def test_a_review_becomes_findings_rows_and_wall_time():
         seen.extend(fixtures)
         return [_review(findings=(_finding(severity=types.SimpleNamespace(value="medium")),), seconds=41)]
 
-    rows = replay.replay([_case()], review, diff, text)
+    rows = replay.replay([_case()], review, diff, text, allow_unverified=True)
     assert rows["c1"] == {
         "status": "scored",
         "findings": [{"path": "new.py", "line": 1, "severity": "medium", "text": "boom", "rule": "r"}],
@@ -122,6 +127,7 @@ def test_a_degraded_or_failed_review_is_an_error_never_an_empty_scored_case():
         lambda fx: [_review(error="degraded: partial_review"), _review(error="nothing published: {}")],
         diff,
         text,
+        allow_unverified=True,
     )
     assert [r["status"] for r in rows.values()] == ["error", "error"]
     assert rows["a"]["error"] == "degraded: partial_review"
@@ -133,13 +139,21 @@ def test_an_unreadable_diff_is_an_error_and_never_reaches_the_reviewer():
         raise corpus.GitHubError("gh api failed")
 
     reviewed: list = []
-    rows = replay.replay([_case()], lambda fx: reviewed.extend(fx) or [], diff, lambda *_: {})
+    rows = replay.replay(
+        [_case()], lambda fx: reviewed.extend(fx) or [], diff, lambda *_: {}, allow_unverified=True
+    )
     assert reviewed == []
     assert rows["c1"]["status"] == "error" and "unreadable" in rows["c1"]["error"]
 
 
 def test_an_empty_diff_is_an_error():
-    rows = replay.replay([_case()], lambda fx: [], lambda *_: "  \n", lambda *_: {"title": "", "body": ""})
+    rows = replay.replay(
+        [_case()],
+        lambda fx: [],
+        lambda *_: "  \n",
+        lambda *_: {"title": "", "body": ""},
+        allow_unverified=True,
+    )
     assert rows["c1"]["status"] == "error"
 
 
@@ -150,7 +164,13 @@ def test_rows_keep_corpus_order_when_some_cases_fail_to_fetch():
         return DIFF
 
     cases = [_case("a"), {**_case("b"), "head_sha": "x" * 40}, _case("c")]
-    rows = replay.replay(cases, lambda fx: [_review(), _review()], diff, lambda *_: {"title": "", "body": ""})
+    rows = replay.replay(
+        cases,
+        lambda fx: [_review(), _review()],
+        diff,
+        lambda *_: {"title": "", "body": ""},
+        allow_unverified=True,
+    )
     assert list(rows) == ["a", "b", "c"]
     assert [r["status"] for r in rows.values()] == ["scored", "error", "scored"]
 
@@ -171,7 +191,7 @@ def test_replay_output_feeds_the_runner_unchanged_and_errors_leave_the_denominat
         _review(findings=(), seconds=4),
         _review(error="degraded: partial_review"),
     ]
-    rows = replay.replay(cases, lambda fx: reviews, diff, text)
+    rows = replay.replay(cases, lambda fx: reviews, diff, text, allow_unverified=True)
     findings = tmp_path / "replay.json"
     findings.write_text(json.dumps({"cases": rows}), encoding="utf-8")
     monkeypatch.setattr(corpus, "load", lambda path=corpus.CASES: cases)
@@ -311,6 +331,132 @@ def test_replay_detects_diff_and_pr_text_digest_drift():
     assert all(rows[k]["findings"] == [] for k in ("diff-drift", "text-drift", "sidecar-drift"))
 
 
+def test_replay_fails_closed_when_expected_digests_are_missing_or_incomplete():
+    diff, text = _fetchers()
+
+    missing = _case("missing")
+    incomplete = {**_case("incomplete"), "replay_digests": {"diff_sha256": DIFF_SHA256}}
+    ok = {**_case("ok"), "replay_digests": {"diff_sha256": DIFF_SHA256, "pr_text_sha256": T7_B_TEXT_SHA256}}
+    reviewed_ids: list[str] = []
+
+    def review(fixtures):
+        reviewed_ids.extend(fx["id"] for fx in fixtures)
+        return [_review() for _ in fixtures]
+
+    rows = replay.replay([missing, incomplete, ok], review, diff, text)
+    assert reviewed_ids == ["ok"]
+    assert rows["ok"]["status"] == "scored"
+    assert rows["missing"]["status"] == "error"
+    assert "missing replay digest" in rows["missing"]["error"]
+    assert rows["incomplete"]["status"] == "error"
+    assert "missing replay digest" in rows["incomplete"]["error"]
+    assert rows["missing"]["findings"] == [] and rows["incomplete"]["findings"] == []
+
+
+def test_replay_allow_unverified_opt_in_and_cli_flag(tmp_path):
+    default_args = replay._parser().parse_args(["--grug", str(tmp_path), "--out", str(tmp_path / "out.json")])
+    assert default_args.allow_unverified is False
+
+    unverified_args = replay._parser().parse_args(
+        ["--grug", str(tmp_path), "--out", str(tmp_path / "out.json"), "--allow-unverified"]
+    )
+    assert unverified_args.allow_unverified is True
+
+    diff, text = _fetchers()
+    rows = replay.replay([_case("unpinned")], lambda fx: [_review()], diff, text, allow_unverified=True)
+    assert rows["unpinned"]["status"] == "scored"
+
+
+def test_replay_main_loads_committed_sidecar_by_default(tmp_path, monkeypatch):
+    (tmp_path / "services" / "_shared" / "personas" / "code_reviewer").mkdir(parents=True)
+    sidecar = tmp_path / "replay_digests.json"
+    sidecar.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "digests": {"c1": {"diff_sha256": DIFF_SHA256, "pr_text_sha256": T7_B_TEXT_SHA256}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("LR_GATEWAY_URL", "http://127.0.0.1:9999")
+    monkeypatch.setattr(corpus, "REPLAY_DIGESTS", sidecar)
+    monkeypatch.setattr(corpus, "verify", lambda: None)
+    monkeypatch.setattr(corpus, "load", lambda path=corpus.CASES: [_case("c1")])
+    monkeypatch.setattr(corpus, "PRIVATE_CASES", tmp_path / "none.json")
+    monkeypatch.setattr(replay, "grug_sha", lambda _path: "deadbeef")
+    monkeypatch.setattr(
+        replay, "_pipeline_review", lambda args: lambda fixtures: [_review() for _ in fixtures]
+    )
+
+    seen: dict = {}
+    orig_replay = replay.replay
+
+    def spy_replay(*args, **kwargs):
+        seen.update(kwargs)
+        kwargs["fetch_diff"] = _fetchers()[0]
+        kwargs["fetch_text"] = _fetchers()[1]
+        return orig_replay(*args, **kwargs)
+
+    monkeypatch.setattr(replay, "replay", spy_replay)
+    out = tmp_path / "out.json"
+    rc = replay.main(["--grug", str(tmp_path), "--out", str(out), "--live"])
+    assert rc == 0
+    assert seen["allow_unverified"] is False
+    assert seen["digests"] == {"c1": {"diff_sha256": DIFF_SHA256, "pr_text_sha256": T7_B_TEXT_SHA256}}
+    written = json.loads(out.read_text(encoding="utf-8"))
+    assert written["cases"]["c1"]["status"] == "scored"
+
+
+def test_replay_main_fails_closed_on_sidecar_diff_digest_mismatch(tmp_path, monkeypatch):
+    (tmp_path / "services" / "_shared" / "personas" / "code_reviewer").mkdir(parents=True)
+    sidecar = tmp_path / "replay_digests.json"
+    sidecar.write_text(
+        json.dumps(
+            {"version": 1, "digests": {"c1": {"diff_sha256": "0" * 64, "pr_text_sha256": T7_B_TEXT_SHA256}}}
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("LR_GATEWAY_URL", "http://127.0.0.1:9999")
+    monkeypatch.setattr(corpus, "REPLAY_DIGESTS", sidecar)
+    monkeypatch.setattr(corpus, "verify", lambda: None)
+    monkeypatch.setattr(corpus, "load", lambda path=corpus.CASES: [_case("c1")])
+    monkeypatch.setattr(corpus, "PRIVATE_CASES", tmp_path / "none.json")
+    monkeypatch.setattr(replay, "grug_sha", lambda _path: "deadbeef")
+
+    reviewed: list[str] = []
+    monkeypatch.setattr(
+        replay,
+        "_pipeline_review",
+        lambda args: lambda fixtures: reviewed.extend(fx["id"] for fx in fixtures) or [],
+    )
+    orig_replay = replay.replay
+
+    def spy_replay(*args, **kwargs):
+        kwargs["fetch_diff"] = _fetchers()[0]
+        kwargs["fetch_text"] = _fetchers()[1]
+        return orig_replay(*args, **kwargs)
+
+    monkeypatch.setattr(replay, "replay", spy_replay)
+    out = tmp_path / "out.json"
+    rc = replay.main(["--grug", str(tmp_path), "--out", str(out), "--live"])
+    assert rc == 0
+    assert reviewed == []
+    written = json.loads(out.read_text(encoding="utf-8"))
+    row = written["cases"]["c1"]
+    assert row["status"] == "error"
+    assert "input drift" in row["error"] and "diff_sha256" in row["error"]
+    assert row["findings"] == []
+
+
+def test_verify_case_digests_handles_none_text_without_attribute_error():
+    case = _case("c1")
+    digests = {"c1": {"diff_sha256": DIFF_SHA256, "pr_text_sha256": T7_B_TEXT_SHA256}}
+    err = replay_digests.verify_case_digests(case, DIFF, text=None, digests=digests, require_pr_text=True)
+    assert err is not None
+    assert "input drift" in err and "pr_text_sha256" in err
+
+
 class _ConcurrencyTracker:
     def __init__(self) -> None:
         self.lock = threading.Lock()
@@ -341,7 +487,12 @@ def test_fetch_diff_and_text_overlap_and_respect_gh_workers_semaphore():
         return {"title": f"T{number}", "body": "B"}
 
     rows = replay.replay(
-        [_case("solo")], lambda fx: [_review()], overlapping_diff, overlapping_text, gh_workers=2
+        [_case("solo")],
+        lambda fx: [_review()],
+        overlapping_diff,
+        overlapping_text,
+        gh_workers=2,
+        allow_unverified=True,
     )
     assert rows["solo"]["status"] == "scored"
 
@@ -370,6 +521,7 @@ def test_fetch_diff_and_text_overlap_and_respect_gh_workers_semaphore():
         bounded_diff,
         bounded_text,
         gh_workers=3,
+        allow_unverified=True,
     )
     assert list(bounded_rows) == ["c0", "c1", "c2", "c3"]
     assert 1 < tracker.peak <= 3
@@ -399,7 +551,9 @@ def test_fetch_diff_and_text_stay_sequential_at_gh_workers_one():
         finally:
             tracker.exit()
 
-    rows = replay.replay(cases, lambda fx: [_review() for _ in fx], seq_diff, seq_text, gh_workers=1)
+    rows = replay.replay(
+        cases, lambda fx: [_review() for _ in fx], seq_diff, seq_text, gh_workers=1, allow_unverified=True
+    )
     assert tracker.peak == 1
     assert tracker.events == [("diff", "1"), ("text", "1"), ("diff", "2"), ("diff", "3"), ("text", "3")]
     assert [rows[cid]["status"] for cid in ("c0", "c1", "c2")] == ["scored", "error", "scored"]
@@ -417,7 +571,12 @@ def test_fetch_errors_propagate_cleanly_in_concurrent_mode():
         return {"title": "T1", "body": "B"}
 
     rows = replay.replay(
-        cases, lambda fx: [_review() for _ in fx], lambda *_: DIFF, text_with_gh_error, gh_workers=2
+        cases,
+        lambda fx: [_review() for _ in fx],
+        lambda *_: DIFF,
+        text_with_gh_error,
+        gh_workers=2,
+        allow_unverified=True,
     )
     assert rows["ok"]["status"] == "scored"
     assert rows["text-err"]["status"] == "error"
@@ -427,7 +586,14 @@ def test_fetch_errors_propagate_cleanly_in_concurrent_mode():
         raise RuntimeError("unexpected fetch crash")
 
     with pytest.raises(RuntimeError, match="unexpected fetch crash"):
-        replay.replay([_case("boom")], lambda fx: [_review()], lambda *_: DIFF, crashing_text, gh_workers=2)
+        replay.replay(
+            [_case("boom")],
+            lambda fx: [_review()],
+            lambda *_: DIFF,
+            crashing_text,
+            gh_workers=2,
+            allow_unverified=True,
+        )
 
 
 def test_streaming_replay_starts_review_before_all_fetches_finish_and_preserves_order():
@@ -462,6 +628,7 @@ def test_streaming_replay_starts_review_before_all_fetches_finish_and_preserves_
         lambda repo, number: {"title": f"T{number}", "body": "B"},
         gh_workers=2,
         stream=True,
+        allow_unverified=True,
     )
     assert first_review_started.is_set()
     assert reviewed_order == ["c1", "c0"]
@@ -484,6 +651,7 @@ def test_streaming_replay_handles_all_failed_and_unexpected_errors():
         lambda *_: {"title": "", "body": ""},
         gh_workers=2,
         stream=True,
+        allow_unverified=True,
     )
     assert not called
     assert [rows["a"]["status"], rows["b"]["status"]] == ["error", "error"]
@@ -500,6 +668,7 @@ def test_streaming_replay_handles_all_failed_and_unexpected_errors():
             lambda *_: {"title": "T", "body": "B"},
             gh_workers=2,
             stream=True,
+            allow_unverified=True,
         )
 
     def crashing_second_diff(repo, base, head):
@@ -517,6 +686,7 @@ def test_streaming_replay_handles_all_failed_and_unexpected_errors():
             lambda *_: {"title": "T", "body": "B"},
             gh_workers=2,
             stream=True,
+            allow_unverified=True,
         )
 
 
@@ -623,6 +793,7 @@ def test_streaming_replay_end_to_end_with_lr_pipeline(tmp_path, monkeypatch):
             fetch_diff,
             lambda repo, number: {"title": f"T{number}", "body": "B"},
             gh_workers=2,
+            allow_unverified=True,
         )
         assert stub_dispatch.REVIEW_STARTED.is_set()
         assert list(rows) == ["c0", "c1"]

@@ -15,9 +15,10 @@ shapes the output.
 Each case's diff is fetched at run time from its base and head sha
 (`compare`), together with the pull request's title and body, so no diff is
 committed. Before calling the reviewer, `_verify_replay_digests` checks the
-fetched diff and pull request text against `replay_digests` (`diff_sha256` and
-`pr_text_sha256`) and writes `status: error` with an `input drift:` message on
-mismatch. A case whose diff cannot be read is also recorded as an error.
+fetched diff and pull request text against `suites/pr_review/replay_digests.json`
+(or inline `replay_digests`) fail-closed and writes `status: error` on missing
+digests or `input drift:` mismatch. Pass `--allow-unverified` only for unpinned
+local experiments. A case whose diff cannot be read is also recorded as an error.
 
 Flags: `--only` replays comma-separated case ids (score subsets with
 `prr_runner.py --findings ... --allow-partial`), `--workers` sets concurrent
@@ -68,6 +69,7 @@ if _TOOLS not in sys.path:
     sys.path.insert(0, _TOOLS)
 
 import gh_client  # noqa: E402
+import replay_digests  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
 LANE_REVIEW = HERE.parent / "lane_review"
@@ -84,13 +86,13 @@ def compare_diff(
     no_cache: bool = False,
 ) -> str:
     """The diff between two shas, as GitHub renders it."""
-    disk = cache if cache is not None else gh_client.DiskCache()
-    return disk.get_or_fetch(
-        ("compare_diff", repo, base, head),
-        lambda: corpus.gh(
-            "api", f"repos/{repo}/compare/{base}...{head}", "-H", "Accept: application/vnd.github.diff"
-        ),
+    return replay_digests.fetch_compare_diff(
+        repo,
+        base,
+        head,
+        cache=cache,
         no_cache=no_cache,
+        gh_fn=corpus.gh,
     )
 
 
@@ -174,26 +176,17 @@ def _verify_replay_digests(
     diff: str,
     text: dict,
     digests: dict[str, dict[str, str]] | None,
+    *,
+    allow_unverified: bool = False,
 ) -> str | None:
-    expected = case.get("replay_digests")
-    if expected is None and digests is not None:
-        expected = digests.get(case["id"])
-    if not expected:
-        return None
-    mismatches: list[str] = []
-    expected_diff = expected.get("diff_sha256")
-    if expected_diff:
-        actual_diff = corpus.diff_digest(diff)
-        if actual_diff != expected_diff:
-            mismatches.append(f"diff_sha256 expected {expected_diff[:12]}, got {actual_diff[:12]}")
-    expected_text = expected.get("pr_text_sha256")
-    if expected_text:
-        actual_text = corpus.pr_text_digest(text.get("title"), text.get("body"))
-        if actual_text != expected_text:
-            mismatches.append(f"pr_text_sha256 expected {expected_text[:12]}, got {actual_text[:12]}")
-    if mismatches:
-        return f"input drift: {'; '.join(mismatches)}"
-    return None
+    return replay_digests.verify_case_digests(
+        case,
+        diff,
+        text,
+        digests,
+        require_pr_text=True,
+        allow_unverified=allow_unverified,
+    )
 
 
 _FETCH_RESULT = object()
@@ -242,10 +235,12 @@ def _fetch_case(
     fetch_text: Callable[[str, int], dict],
     digests: dict[str, dict[str, str]] | None,
     semaphore: threading.Semaphore | None,
+    *,
+    allow_unverified: bool = False,
 ) -> tuple[str, dict | None, dict | None]:
     try:
         diff, text = _fetch_pair(case, fetch_diff, fetch_text, semaphore)
-        drift = _verify_replay_digests(case, diff, text, digests)
+        drift = _verify_replay_digests(case, diff, text, digests, allow_unverified=allow_unverified)
         if drift is not None:
             return case["id"], None, {"status": "error", "error": drift, "findings": []}
         fixture = fixture_of(case, diff, text)
@@ -373,13 +368,15 @@ def replay(
     *,
     gh_workers: int = gh_client.DEFAULT_WORKERS,
     digests: dict[str, dict[str, str]] | None = None,
+    allow_unverified: bool = False,
     stream: bool | None = None,
 ) -> dict[str, dict]:
     """Findings-file rows for every case.
 
     `review` takes the fetched fixtures and returns one `lr_pipeline.Review`
-    per fixture, in order. A case that cannot be fetched or whose inputs
-    drifted from pinned SHA-256 digests never reaches it.
+    per fixture, in order. A case that cannot be fetched or whose inputs lack
+    pinned SHA-256 digests or drifted from them never reaches it unless
+    `allow_unverified=True`.
 
     When `stream` is `True` (or `None` and `review` is a `_StreamingReview`,
     such as the callable returned by `_pipeline_review`), `review` receives a
@@ -390,10 +387,20 @@ def replay(
         raise ValueError("gh_workers must be >= 1")
     if not cases:
         return {}
+    resolved_digests = digests
+    if resolved_digests is None and not allow_unverified and corpus.REPLAY_DIGESTS.is_file():
+        resolved_digests = replay_digests.load_sidecar(corpus.REPLAY_DIGESTS)
     semaphore = threading.Semaphore(gh_workers) if gh_workers > 1 else None
 
     def _fetch_one(case: dict) -> tuple[str, dict | None, dict | None]:
-        return _fetch_case(case, fetch_diff, fetch_text, digests, semaphore)
+        return _fetch_case(
+            case,
+            fetch_diff,
+            fetch_text,
+            resolved_digests,
+            semaphore,
+            allow_unverified=allow_unverified,
+        )
 
     use_stream = isinstance(review, _StreamingReview) if stream is None else stream
     if use_stream:
@@ -458,6 +465,11 @@ def _parser() -> argparse.ArgumentParser:
         action="store_true",
         help="bypass GitHub disk cache reads and refresh cached entries",
     )
+    ap.add_argument(
+        "--allow-unverified",
+        action="store_true",
+        help="skip SHA-256 replay digest verification (for unpinned local experiments only)",
+    )
     return ap
 
 
@@ -481,6 +493,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.only:
         wanted = set(args.only.split(","))
         cases = [c for c in cases if c["id"] in wanted]
+    digests = None if args.allow_unverified else replay_digests.load_sidecar(corpus.REPLAY_DIGESTS)
     disk_cache = gh_client.DiskCache()
     rows = replay(
         cases,
@@ -490,6 +503,8 @@ def main(argv: list[str] | None = None) -> int:
         ),
         fetch_text=lambda repo, number: pr_text(repo, number, cache=disk_cache, no_cache=args.no_cache),
         gh_workers=args.gh_workers,
+        digests=digests,
+        allow_unverified=args.allow_unverified,
     )
     out = {"grug_sha": grug_sha(args.grug), "cases": rows}
     args.out.write_text(json.dumps(out, indent=1, ensure_ascii=True) + "\n", encoding="utf-8")
