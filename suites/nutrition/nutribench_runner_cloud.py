@@ -361,8 +361,15 @@ def _iter_row_results(
             yield _eval_row(row)
         return
 
-    with ThreadPoolExecutor(max_workers=min(concurrency, len(rows))) as executor:
-        yield from executor.map(_eval_row, rows)
+    max_workers = max(1, min(concurrency, len(rows)))
+    sem = threading.Semaphore(max_workers)
+
+    def _bounded_eval_row(row: dict) -> tuple[dict | None, float, str]:
+        with sem:
+            return _eval_row(row)
+
+    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+        yield from executor.map(_bounded_eval_row, rows)
 
 
 def _record_and_print_row(

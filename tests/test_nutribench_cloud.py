@@ -1192,3 +1192,62 @@ def test_cloud_runner_parse_retry_runs_concurrently_without_blocking_other_rows(
     assert out.index("  1/2 ") < out.index("  2/2 ")
     assert "g=100 pred=100" in out
     assert "g=200 pred=200" in out
+
+
+@pytest.mark.parametrize(("row_count", "concurrency", "expected_cap"), [(6, 3, 3), (2, 8, 2)])
+def test_iter_row_results_gates_shared_client_calls_with_semaphore(
+    monkeypatch, row_count, concurrency, expected_cap
+):
+    rows = _sample_rows(row_count)
+    created: list[dict[str, int]] = []
+    real_semaphore = threading.Semaphore
+
+    class _TrackingSemaphore(real_semaphore):
+        def __init__(self, value: int = 1) -> None:
+            super().__init__(value)
+            self._lock = threading.Lock()
+            self._stats = {"capacity": value, "acquires": 0, "releases": 0, "active": 0, "max_active": 0}
+            if value > 0:
+                created.append(self._stats)
+
+        def __enter__(self) -> _TrackingSemaphore:
+            self.acquire()
+            with self._lock:
+                self._stats["acquires"] += 1
+                self._stats["active"] += 1
+                self._stats["max_active"] = max(self._stats["max_active"], self._stats["active"])
+            return self
+
+        def __exit__(self, exc_type, exc, tb) -> None:
+            with self._lock:
+                self._stats["active"] -= 1
+                self._stats["releases"] += 1
+            self.release()
+
+    def fake_cloud_generate(**kwargs):
+        time.sleep(0.01)
+        return {"energy": 100, "protein": 10, "carb": 20, "fat": 5}, 0.1, kwargs["meal_description"]
+
+    monkeypatch.setattr(cloud_runner.threading, "Semaphore", _TrackingSemaphore)
+    monkeypatch.setattr(cloud_runner, "cloud_generate", fake_cloud_generate)
+
+    results = list(
+        cloud_runner._iter_row_results(
+            rows,
+            provider=core.PROVIDERS["openai"],
+            model="gpt-4o-mini",
+            api_key="example-auth",
+            enable_thinking=False,
+            concurrency=concurrency,
+            client=_RecordingClient(),
+        )
+    )
+
+    assert [raw for _, _, raw in results] == [row["meal_description"] for row in rows]
+    assert len(created) == 1
+    stats = created[0]
+    assert stats["capacity"] == expected_cap
+    assert stats["acquires"] == row_count
+    assert stats["releases"] == row_count
+    assert stats["active"] == 0
+    assert 1 <= stats["max_active"] <= expected_cap
