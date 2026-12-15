@@ -1011,10 +1011,11 @@ def _select(args: argparse.Namespace) -> list[dict[str, Any]]:
 class _SlotState:
     case: dict[str, Any]
     steering: str
-    checks: list[list[CheckResult]] = field(default_factory=list)
+    checks: list[tuple[int, list[CheckResult]]] = field(default_factory=list)
     passes: int = 0
     fails: int = 0
     in_flight: int = 0
+    submitted: int = 0
 
 
 def _run_slots(
@@ -1030,15 +1031,17 @@ def _run_slots(
     if not slots or samples <= 0:
         return [[] for _ in slots]
     states = [_SlotState(case, steering) for case, steering in slots]
-    pending: dict[Future[list[CheckResult]], _SlotState] = {}
+    pending: dict[Future[list[CheckResult]], tuple[_SlotState, int]] = {}
 
     def _top_up(pool: ThreadPoolExecutor, state: _SlotState) -> None:
         remaining = samples - len(state.checks)
         needed = _samples_needed(state.passes, state.fails, remaining) if early_stop else remaining
         to_submit = max(0, needed - state.in_flight)
         for _ in range(to_submit):
+            submit_index = state.submitted
+            state.submitted += 1
             fut = pool.submit(_run_sample, state.case, state.steering, engine, git, runner)
-            pending[fut] = state
+            pending[fut] = (state, submit_index)
             state.in_flight += 1
 
     with ThreadPoolExecutor(max_workers=max(1, jobs)) as pool:
@@ -1048,10 +1051,10 @@ def _run_slots(
             done, _ = wait(pending, return_when=FIRST_COMPLETED)
             touched: list[_SlotState] = []
             for fut in done:
-                state = pending.pop(fut)
+                state, submit_index = pending.pop(fut)
                 state.in_flight -= 1
                 checks = fut.result()
-                state.checks.append(checks)
+                state.checks.append((submit_index, checks))
                 if not _is_degraded_sample(checks):
                     if all(c.ok for c in checks):
                         state.passes += 1
@@ -1061,7 +1064,7 @@ def _run_slots(
                     touched.append(state)
             for state in touched:
                 _top_up(pool, state)
-    return [state.checks for state in states]
+    return [[checks for _, checks in sorted(state.checks, key=lambda item: item[0])] for state in states]
 
 
 def run_all(

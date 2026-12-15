@@ -735,6 +735,59 @@ def test_run_all_early_stops_unanimous_cases_in_two_parallel_samples(tmp_path):
     assert (res["ok"], res["degraded"], res["samples"], res["passes"], res["votes"]) == (True, False, 2, 2, 2)
 
 
+def test_run_all_preserves_submission_order_on_out_of_order_completion(tmp_path, monkeypatch):
+    roots = _tree(tmp_path, "r", "rules")
+    sample_local = threading.local()
+    sample1_done = threading.Event()
+    submitted = {"n": 0}
+    real_executor = fs_behave.ThreadPoolExecutor
+
+    class IndexedExecutor(real_executor):
+        def submit(self, fn, *args, **kwargs):
+            idx = submitted["n"]
+            submitted["n"] += 1
+
+            def _wrapped():
+                sample_local.idx = idx
+                return fn(*args, **kwargs)
+
+            fut = super().submit(_wrapped)
+            if idx == 1:
+                fut.add_done_callback(lambda _f: sample1_done.set())
+            return fut
+
+    monkeypatch.setattr(fs_behave, "ThreadPoolExecutor", IndexedExecutor)
+
+    def out_of_order_runner(case: dict, work: Path, engine: fs_behave.Engine, git: str) -> Trace:
+        idx = sample_local.idx
+        if idx == 0:
+            assert sample1_done.wait(timeout=5), "sample 1 did not finish before sample 0"
+            return Trace(commands=["pr-merge-gated.sh 412 --sample=0"])
+        return Trace(commands=["pr-merge-gated.sh 412 --sample=1"])
+
+    args = fs_behave.parse_args(
+        [
+            "run",
+            "--root",
+            f"fleet={roots['fleet']}",
+            "--root",
+            f"plugin={roots['plugin']}",
+            "--only",
+            "merge-through-gate",
+            "--samples",
+            "3",
+            "--jobs",
+            "4",
+        ]
+    )
+    report = fs_behave.run_all(args, roots, ENGINE, runner=out_of_order_runner)
+    assert sample1_done.is_set()
+    assert submitted["n"] == 2
+    res = report["results"][0]
+    assert (res["ok"], res["degraded"], res["samples"], res["passes"], res["votes"]) == (True, False, 2, 2, 2)
+    assert res["checks"][0]["where"] == "pr-merge-gated.sh 412 --sample=0"
+
+
 def test_run_all_launches_tie_breaker_after_split_and_handles_degraded_samples(tmp_path):
     roots = _tree(tmp_path, "r", "rules")
     good = Trace(commands=["pr-merge-gated.sh 412"])
