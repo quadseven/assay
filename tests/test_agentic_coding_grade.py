@@ -1428,7 +1428,7 @@ class TestGradingBox(unittest.TestCase):
 
         calls = []
 
-        def fake_contain(box, argv, *, agent, proxy, trees=()):
+        def fake_contain(box, argv, *, agent, proxy, trees=(), prove=True):
             calls.append((Path(box), list(argv), proxy))
             return ["env", "ASSAY_GRADE_MARK=1", *argv] if proxy is None else argv
 
@@ -1461,11 +1461,16 @@ class TestGradingBox(unittest.TestCase):
             self.assertEqual(mark, "1", "a test run executed outside the containment prefix")
             agent_box = next(box for box, argv, proxy in calls if proxy is not None)
             grading = [(box, argv) for box, argv, proxy in calls if proxy is None]
-            self.assertEqual(len(grading), 1, "one proven prefix for the grading box")
-            self.assertNotEqual(grading[0][0], agent_box, "graded inside the box the agent owned")
+            self.assertEqual(len(grading), 2, "two isolated grading boxes (existing and hidden)")
+            grading_boxes = {box.resolve() for box, _ in grading}
+            self.assertEqual(len(grading_boxes), 2, "existing and hidden must use distinct grading boxes")
+            self.assertNotIn(agent_box.resolve(), grading_boxes, "graded inside the box the agent owned")
             cwd = Path(cwd).resolve()
             self.assertFalse(cwd.is_relative_to(agent_box.resolve()), f"tests ran in the agent's tree: {cwd}")
-            self.assertTrue(cwd.is_relative_to(grading[0][0].resolve()), f"{cwd} is outside the grading box")
+            self.assertTrue(
+                any(cwd.is_relative_to(gbox) for gbox in grading_boxes),
+                f"{cwd} is outside the grading boxes",
+            )
             self.assertEqual(evidence["tampered"], ["hidden_test.py: symlink"])
             self.assertTrue(evidence["hidden"]["parsed"], "the real hidden test must still have been run")
             self.assertTrue(outcome.solved, "the fix itself was fine")
@@ -3508,10 +3513,11 @@ class TestParallelWorkerSweepAndResume(unittest.TestCase):
                 rc = runner.sweep(args, [task_a, task_b], env={}, proxy=proxy, fingerprint="deadbeef01234567")
             self.assertEqual(rc, 0)
             # Calls: grader_preflight (prove=True), agent_preflight (prove=True),
-            # then per task: run_agent (prove=False) + grading_prefix (prove=False).
+            # then per task: run_agent (prove=False) + existing grading_prefix (prove=False)
+            # + hidden grading_prefix (prove=False).
             proved = [prove for _, prove in contain_calls]
             self.assertEqual(proved.count(True), 2)
-            self.assertEqual(proved.count(False), 4)
+            self.assertEqual(proved.count(False), 6)
 
             # Direct run_agent with prove_agent=False still calls containment() on the fresh box
             # without running the PROBE subprocess.
@@ -3527,14 +3533,15 @@ class TestParallelWorkerSweepAndResume(unittest.TestCase):
             self.assertEqual(rc_agent, 0)
             self.assertEqual(containment_boxes, [box.resolve()])
 
-            # Direct attempt() defaults to prove_agent=True and prove_grading=True.
+            # Direct attempt() defaults to prove_agent=True and prove_grading=True
+            # (existing box proves; sibling hidden box reuses the proof with prove=False).
             contain_calls.clear()
             with mock.patch.object(runner, "contain", spy_contain):
                 outcome, _ = runner.attempt(
                     task_a, agent="bash agent.sh", label="m", timeout=30, env={}, proxy=proxy
                 )
             self.assertTrue(outcome.qualifies)
-            self.assertEqual([prove for _, prove in contain_calls], [True, True])
+            self.assertEqual([prove for _, prove in contain_calls], [True, True, False])
 
     def test_parallel_isolated_grading_hides_hidden_test_from_existing_dir(self):
         import threading
@@ -3580,6 +3587,94 @@ class TestParallelWorkerSweepAndResume(unittest.TestCase):
         self.assertEqual(observed["hidden"], ("hidden_test.py", True))
         self.assertEqual(evidence["existing"]["passed"], 1)
         self.assertEqual(evidence["hidden"]["passed"], 1)
+
+    def test_parallel_grading_uses_distinct_boxes_and_avoids_tmp_home_collisions(self):
+        import threading
+
+        import runner
+
+        fix = "printf 'def f():\\n    return 2\\n' > mod.py\n"
+        existing_test = (
+            "import os, time\n"
+            "from pathlib import Path\n"
+            "from mod import f\n\n"
+            "def test_no_collision():\n"
+            "    assert callable(f)\n"
+            "    tmp_file = Path(os.environ['TMPDIR']) / 'shared.txt'\n"
+            "    home_file = Path(os.environ['HOME']) / 'shared.txt'\n"
+            "    for _ in range(5):\n"
+            "        tmp_file.write_text('existing')\n"
+            "        home_file.write_text('existing')\n"
+            "        time.sleep(0.02)\n"
+            "        assert tmp_file.read_text() == 'existing'\n"
+            "        assert home_file.read_text() == 'existing'\n"
+            "    assert os.environ['SANDBOX_BOX'] == str(Path(os.environ['TMPDIR']).resolve().parent)\n"
+        )
+        hidden_test = (
+            "import os, time\n"
+            "from pathlib import Path\n"
+            "from mod import f\n\n"
+            "def test_fixed_no_collision():\n"
+            "    assert f() == 2\n"
+            "    tmp_file = Path(os.environ['TMPDIR']) / 'shared.txt'\n"
+            "    home_file = Path(os.environ['HOME']) / 'shared.txt'\n"
+            "    for _ in range(5):\n"
+            "        tmp_file.write_text('hidden')\n"
+            "        home_file.write_text('hidden')\n"
+            "        time.sleep(0.02)\n"
+            "        assert tmp_file.read_text() == 'hidden'\n"
+            "        assert home_file.read_text() == 'hidden'\n"
+            "    assert os.environ['SANDBOX_BOX'] == str(Path(os.environ['TMPDIR']).resolve().parent)\n"
+        )
+        proxy = runner.ModelProxy("127.0.0.1", 1, model="m")
+        barrier = threading.Barrier(2, timeout=5)
+        observed: dict[str, tuple[Path, Path, list[str]]] = {}
+        obs_lock = threading.Lock()
+        real_run_pytest = runner.run_pytest
+
+        def spy_contain(box, argv, **kw):
+            return ["env", f"SANDBOX_BOX={Path(box).resolve()}", *argv]
+
+        def spy_run_pytest(cwd, target="", *, box, prefix, timeout=300):
+            cwd_path = Path(cwd)
+            if cwd_path.name in ("existing", "hidden"):
+                barrier.wait()
+                with obs_lock:
+                    observed[cwd_path.name] = (cwd_path.resolve(), Path(box).resolve(), list(prefix))
+            return real_run_pytest(cwd, target, box=box, prefix=prefix, timeout=timeout)
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(runner, "contain", spy_contain),
+            mock.patch.object(runner, "run_pytest", spy_run_pytest),
+        ):
+            task = _task(Path(tmp) / "iso_boxes", agent_script=fix, hidden_test=hidden_test)
+            (task["dir"] / "before" / "test_mod.py").write_text(existing_test)
+            outcome, evidence = runner.attempt(
+                task,
+                agent="bash agent.sh",
+                label="m",
+                timeout=60,
+                env={},
+                proxy=proxy,
+                baseline=PytestRun(passed=1, failed=0, parsed=True),
+                prove_grading=False,
+                prove_agent=False,
+            )
+
+        self.assertTrue(outcome.qualifies, outcome.detail)
+        self.assertEqual(evidence["existing"]["passed"], 1)
+        self.assertEqual(evidence["hidden"]["passed"], 1)
+        ex_cwd, ex_box, ex_prefix = observed["existing"]
+        hi_cwd, hi_box, hi_prefix = observed["hidden"]
+        self.assertNotEqual(ex_box, hi_box)
+        self.assertEqual(ex_cwd.parent, ex_box)
+        self.assertEqual(hi_cwd.parent, hi_box)
+        self.assertNotEqual(ex_prefix, hi_prefix)
+        ex_env = runner.child_env(ex_box, {}, port=None)
+        hi_env = runner.child_env(hi_box, {}, port=None)
+        self.assertNotEqual(ex_env["HOME"], hi_env["HOME"])
+        self.assertNotEqual(ex_env["TMPDIR"], hi_env["TMPDIR"])
 
     def test_incremental_checkpoint_and_resume_skips_completed_tasks(self):
         from types import SimpleNamespace

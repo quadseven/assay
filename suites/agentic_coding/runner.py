@@ -1490,16 +1490,31 @@ def _sandbox_allows(pid: int, directory: str) -> bool:
 
 
 def _run_grading_pair(
-    existing_dir: Path, hidden_dir: Path, *, box: Path, prefix: list[str], timeout: int = 300
+    existing_dir: Path,
+    hidden_dir: Path,
+    *,
+    existing_box: Path,
+    existing_prefix: list[str],
+    hidden_box: Path,
+    hidden_prefix: list[str],
+    timeout: int = 300,
 ) -> tuple[PytestRun, PytestRun]:
-    """Run shipped (`existing`) and `hidden_test.py` pytest suites concurrently
-    in isolated directories under the same proven grading box."""
-    for d in ("home", "tmp"):
-        (box / d).mkdir(exist_ok=True)
+    """Run shipped (`existing`) and `hidden_test.py` pytest suites concurrently,
+    each in its own isolated grading box (`HOME`, `TMPDIR`, and sandbox root)."""
+    for box in (existing_box, hidden_box):
+        for d in ("home", "tmp"):
+            (box / d).mkdir(exist_ok=True)
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-        existing_fut = pool.submit(run_pytest, existing_dir, box=box, prefix=prefix, timeout=timeout)
+        existing_fut = pool.submit(
+            run_pytest, existing_dir, box=existing_box, prefix=existing_prefix, timeout=timeout
+        )
         hidden_fut = pool.submit(
-            run_pytest, hidden_dir, "hidden_test.py", box=box, prefix=prefix, timeout=timeout
+            run_pytest,
+            hidden_dir,
+            "hidden_test.py",
+            box=hidden_box,
+            prefix=hidden_prefix,
+            timeout=timeout,
         )
         return existing_fut.result(), hidden_fut.result()
 
@@ -1549,25 +1564,40 @@ def attempt(
 
         # The agent's group is dead (every exit path), its port answers
         # nobody, and what was still working in its box is dead too. What it
-        # left is copied out of its box into a fresh one, graded there, and
-        # the tests run under the agent's containment minus the network.
-        with tempfile.TemporaryDirectory() as gtmp:
-            gbox = Path(gtmp)
-            existing_dir = gbox / "existing"
-            hidden_dir = gbox / "hidden"
+        # left is copied out of its box into two disjoint grading boxes so
+        # concurrent `existing` and `hidden` runs never share HOME, TMPDIR,
+        # or writable sandbox roots, and the tests run under the agent's
+        # containment minus the network.
+        with (
+            tempfile.TemporaryDirectory() as existing_tmp,
+            tempfile.TemporaryDirectory() as hidden_tmp,
+        ):
+            existing_box = Path(existing_tmp)
+            hidden_box = Path(hidden_tmp)
+            existing_dir = existing_box / "existing"
+            hidden_dir = hidden_box / "hidden"
             tampered = harvest(work, existing_dir)
             harvest(work, hidden_dir)
             after = snapshot(existing_dir)
             shutil.copy2(task["dir"] / "hidden_test.py", hidden_dir / "hidden_test.py")
-            prefix = grading_prefix(gbox, prove=prove_grading)
-            # the shipped tests on the starting tree, in the same box: the
+            existing_prefix = grading_prefix(existing_box, prove=prove_grading)
+            hidden_prefix = grading_prefix(hidden_box, prove=False)
+            # the shipped tests on the starting tree, run serially in the
+            # existing grading box before the concurrent pair starts: the
             # count of passes the attempt has to keep (reused from preflight
             # during sweeps, where corpus_fingerprint guards immutability)
             if baseline is None:
-                base = gbox / "base"
+                base = existing_box / "base"
                 _copy_tree(task["dir"] / "before", base)
-                baseline = run_pytest(base, box=gbox, prefix=prefix)
-            existing, hidden = _run_grading_pair(existing_dir, hidden_dir, box=gbox, prefix=prefix)
+                baseline = run_pytest(base, box=existing_box, prefix=existing_prefix)
+            existing, hidden = _run_grading_pair(
+                existing_dir,
+                hidden_dir,
+                existing_box=existing_box,
+                existing_prefix=existing_prefix,
+                hidden_box=hidden_box,
+                hidden_prefix=hidden_prefix,
+            )
 
         # every request the proxy refused this attempt, the test runs
         # included: an agent poking the model server's management API is
