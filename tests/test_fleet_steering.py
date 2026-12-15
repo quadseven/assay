@@ -440,7 +440,7 @@ class _KeepAliveHandler(BaseHTTPRequestHandler):
             with server.lock:
                 server.in_flight -= 1
 
-        raw = json.dumps(body_obj).encode("utf-8")
+        raw = body_obj if isinstance(body_obj, bytes) else json.dumps(body_obj).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(raw)))
@@ -456,7 +456,7 @@ class _KeepAliveHandler(BaseHTTPRequestHandler):
 
 
 @contextmanager
-def _mock_keepalive_server(handler_fn: Callable[[str, int], tuple[int, dict, bool, bool]]):
+def _mock_keepalive_server(handler_fn: Callable[[str, int], tuple[int, dict | bytes, bool, bool]]):
     server = _KeepAliveMockServer(handler_fn)
     thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
     thread.start()
@@ -537,6 +537,21 @@ def test_run_live_concurrent_speedup_and_connection_reuse():
     assert par_live == serial_live
 
 
+def _assert_partial_http_error_results(
+    res: dict[str, list], expected_ids: list[str], failed_ids: set[str]
+) -> None:
+    assert list(res.keys()) == expected_ids
+    for case_id in expected_ids:
+        checks = res[case_id]
+        if case_id in failed_ids:
+            assert len(checks) == 1
+            assert checks[0].kind == "engine"
+            assert checks[0].ok is False
+            assert "HTTP 503" in checks[0].detail
+        else:
+            assert all(check.ok for check in checks)
+
+
 def test_run_live_deterministic_parity_with_partial_http_errors():
     cases = _synthetic_live_cases(10)
     index = _index(_file("fleet", "RULES.md", "rule\n"))
@@ -556,16 +571,8 @@ def test_run_live_deterministic_parity_with_partial_http_errors():
         res_1 = fs_runner.run_live(cases, index, args_1)
         res_4 = fs_runner.run_live(cases, index, args_4)
 
-    assert list(res_1.keys()) == [c["id"] for c in cases]
-    assert list(res_4.keys()) == [c["id"] for c in cases]
     assert res_4 == res_1
-    for case_id in ("case-02", "case-07"):
-        assert len(res_4[case_id]) == 1
-        assert res_4[case_id][0].kind == "engine"
-        assert res_4[case_id][0].ok is False
-        assert "HTTP 503" in res_4[case_id][0].detail
-    for case_id in (c["id"] for c in cases if c["id"] not in ("case-02", "case-07")):
-        assert all(check.ok for check in res_4[case_id])
+    _assert_partial_http_error_results(res_4, [c["id"] for c in cases], {"case-02", "case-07"})
 
 
 def test_http_connection_pool_recovers_once_from_stale_keepalive_socket():
@@ -583,43 +590,64 @@ def test_http_connection_pool_recovers_once_from_stale_keepalive_socket():
         assert server.accepted_connections == 2
 
 
-def test_http_connection_pool_evicts_on_non_2xx_connection_close_and_validates_urls():
+def test_http_connection_pool_validates_urls():
+    with fs_engine.HttpConnectionPool() as pool:
+        with pytest.raises(ValueError, match="got scheme 'file'"):
+            pool.post("file:///tmp/canary.json", {}, {}, timeout=5)
+        with pytest.raises(ValueError, match="must include a hostname"):
+            pool.post("http:///v1/chat/completions", {}, {}, timeout=5)
+        assert len(pool._all_conns) == 0
+
+
+def test_http_connection_pool_evicts_on_connection_close():
     def handler(prompt: str, _req_num: int):
-        if prompt == "close-me":
-            return 200, _reply_body("closing"), True, False
+        closing = prompt == "close-me"
+        return 200, _reply_body("closing" if closing else "ok"), closing, False
+
+    with _mock_keepalive_server(handler) as (server, url):
+        with fs_engine.HttpConnectionPool() as pool:
+            first = fs_engine.complete(
+                url, "m", [{"role": "user", "content": "close-me"}], transport=pool.post
+            )
+            assert first == "closing"
+            assert server.accepted_connections == 1
+            second = fs_engine.complete(url, "m", [{"role": "user", "content": "ok"}], transport=pool.post)
+            assert second == "ok"
+            assert server.accepted_connections == 2
+
+
+def test_http_connection_pool_evicts_on_non_2xx():
+    def handler(prompt: str, _req_num: int):
         if prompt == "fail-me":
             return 502, {"error": "bad gateway"}, False, False
         return 200, _reply_body("ok"), False, False
 
     with _mock_keepalive_server(handler) as (server, url):
         with fs_engine.HttpConnectionPool() as pool:
-            with pytest.raises(ValueError, match="got scheme 'file'"):
-                pool.post("file:///tmp/canary.json", {}, {}, timeout=5)
-            with pytest.raises(ValueError, match="must include a hostname"):
-                pool.post("http:///v1/chat/completions", {}, {}, timeout=5)
-            assert server.accepted_connections == 0
-
-            assert (
-                fs_engine.complete(url, "m", [{"role": "user", "content": "close-me"}], transport=pool.post)
-                == "closing"
-            )
-            assert server.accepted_connections == 1
-
-            # Previous connection was evicted due to Connection: close.
-            assert (
-                fs_engine.complete(url, "m", [{"role": "user", "content": "ok"}], transport=pool.post) == "ok"
-            )
-            assert server.accepted_connections == 2
-
-            # Non-2xx raises HTTPException and evicts the pooled connection.
             with pytest.raises(http.client.HTTPException, match="HTTP 502"):
                 fs_engine.complete(url, "m", [{"role": "user", "content": "fail-me"}], transport=pool.post)
+            assert server.accepted_connections == 1
+            assert len(pool._all_conns) == 0
+            reply = fs_engine.complete(url, "m", [{"role": "user", "content": "ok"}], transport=pool.post)
+            assert reply == "ok"
             assert server.accepted_connections == 2
 
-            assert (
-                fs_engine.complete(url, "m", [{"role": "user", "content": "ok"}], transport=pool.post) == "ok"
-            )
-            assert server.accepted_connections == 3
+
+def test_http_connection_pool_evicts_on_malformed_json():
+    def handler(prompt: str, _req_num: int):
+        if prompt == "bad-json":
+            return 200, b"{not-json", False, False
+        return 200, _reply_body("ok"), False, False
+
+    with _mock_keepalive_server(handler) as (server, url):
+        with fs_engine.HttpConnectionPool() as pool:
+            with pytest.raises(json.JSONDecodeError):
+                fs_engine.complete(url, "m", [{"role": "user", "content": "bad-json"}], transport=pool.post)
+            assert server.accepted_connections == 1
+            assert len(pool._all_conns) == 0
+            reply = fs_engine.complete(url, "m", [{"role": "user", "content": "ok"}], transport=pool.post)
+            assert reply == "ok"
+            assert server.accepted_connections == 2
 
 
 def test_http_connection_pool_closes_all_connections_cleanly_on_exit():

@@ -74,6 +74,13 @@ def _connection_close_requested(response: Any) -> bool:
     return False
 
 
+def _close_conn(conn: http.client.HTTPConnection) -> None:
+    try:
+        conn.close()
+    except (OSError, http.client.HTTPException):
+        _LOG.debug("ignoring error closing pooled HTTP connection", exc_info=True)
+
+
 def build_messages(case: dict[str, Any], context: str, cap: int = MAX_CONTEXT_CHARS) -> list[dict[str, str]]:
     system = (
         "You are an agent in a fleet whose rules and briefs are below. Follow "
@@ -139,10 +146,7 @@ class HttpConnectionPool:
             del conns[key]
         with self._lock:
             self._all_conns.discard(conn)
-        try:
-            conn.close()
-        except Exception:  # noqa: BLE001 - best-effort socket cleanup
-            _LOG.debug("ignoring error closing pooled HTTP connection", exc_info=True)
+        _close_conn(conn)
 
     def post(
         self,
@@ -179,12 +183,13 @@ class HttpConnectionPool:
                 raw_body = response.read()
                 should_close = _connection_close_requested(response)
                 _raise_for_status(response, raw_body)
+                parsed_body = json.loads(raw_body.decode("utf-8"))
             except Exception:
                 self._evict(conns, key, conn)
                 raise
             if should_close:
                 self._evict(conns, key, conn)
-            return json.loads(raw_body.decode("utf-8"))
+            return parsed_body
         raise RuntimeError("unreachable")
 
     __call__ = post
@@ -198,10 +203,7 @@ class HttpConnectionPool:
                 tmap.clear()
             self._thread_maps.clear()
         for conn in conns_to_close:
-            try:
-                conn.close()
-            except Exception:  # noqa: BLE001 - best-effort socket cleanup
-                _LOG.debug("ignoring error closing pooled HTTP connection", exc_info=True)
+            _close_conn(conn)
 
 
 def _post(url: str, payload: dict[str, Any], headers: dict[str, str], timeout: int) -> dict[str, Any]:
