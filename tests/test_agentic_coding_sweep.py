@@ -90,15 +90,17 @@ class TestParallelWorkerSweepAndResume(unittest.TestCase):
             self.assertEqual(runner.main(), 2)
         self.assertIn("--resume requires --out", err.getvalue())
 
-    def test_parallel_workers_isolate_proxies_and_preserve_canonical_order(self):
+    def _assert_parallel_workers_order(self, order: list[str]) -> None:
         import threading
         from types import SimpleNamespace
 
         import runner
 
-        barrier = threading.Barrier(2, timeout=5)
+        cond = threading.Condition()
+        in_flight: dict[str, runner.ModelProxy] = {}
+        concurrent_pair: list[tuple[str, runner.ModelProxy]] = []
+        overlap_observed = False
         seen_proxies: dict[str, runner.ModelProxy] = {}
-        seen_lock = threading.Lock()
         created_proxies: list[runner.ModelProxy] = []
 
         def make_proxy(worker_id: int) -> runner.ModelProxy:
@@ -110,14 +112,27 @@ class TestParallelWorkerSweepAndResume(unittest.TestCase):
         def fake_attempt(
             task, *, agent, label, timeout, env, proxy, baseline=None, prove_grading=True, prove_agent=True
         ):
+            nonlocal overlap_observed
             name = task["name"]
-            with seen_lock:
+            with cond:
                 seen_proxies[name] = proxy
-            if name in ("alpha", "beta"):
-                barrier.wait()
-            if name == "alpha":
-                proxy.refused.append("GET /api/delete")
-            return _dummy_outcome_and_evidence(name, model=label, refused=list(proxy.refused))
+                in_flight[name] = proxy
+                if len(in_flight) >= 2 and not overlap_observed:
+                    overlap_observed = True
+                    concurrent_pair[:] = list(in_flight.items())
+                    cond.notify_all()
+                elif not overlap_observed:
+                    cond.wait_for(lambda: overlap_observed, timeout=5)
+            try:
+                refused_before = len(proxy.refused)
+                if name == "alpha":
+                    proxy.refused.append("GET /api/delete")
+                return _dummy_outcome_and_evidence(
+                    name, model=label, refused=list(proxy.refused[refused_before:])
+                )
+            finally:
+                with cond:
+                    in_flight.pop(name, None)
 
         with (
             tempfile.TemporaryDirectory() as tmp,
@@ -137,19 +152,29 @@ class TestParallelWorkerSweepAndResume(unittest.TestCase):
                 resume=False,
                 out=str(out),
             )
-            tasks = [{"name": "alpha"}, {"name": "beta"}, {"name": "gamma"}]
+            tasks = [{"name": name} for name in order]
             rc = runner.sweep(
                 args, tasks, env={}, proxy=None, fingerprint="deadbeef01234567", proxy_factory=make_proxy
             )
             self.assertEqual(rc, 0)
             self.assertEqual(len(created_proxies), 2)
-            self.assertIsNot(seen_proxies["alpha"], seen_proxies["beta"])
-            self.assertNotEqual(seen_proxies["alpha"].socket_path, seen_proxies["beta"].socket_path)
+            self.assertTrue(overlap_observed, "expected two workers to execute tasks concurrently")
+            self.assertEqual(len(concurrent_pair), 2)
+            (_, p1), (_, p2) = concurrent_pair
+            self.assertIsNot(p1, p2)
+            self.assertNotEqual(p1.socket_path, p2.socket_path)
+            self.assertEqual(set(seen_proxies.keys()), set(order))
             data = json.loads(out.read_text())
-            self.assertEqual(data["tasks_run"], ["alpha", "beta", "gamma"])
-            self.assertEqual([r["task"] for r in data["results"]], ["alpha", "beta", "gamma"])
-            self.assertEqual(data["results"][0]["proxy_refused"], ["GET /api/delete"])
-            self.assertEqual(data["results"][1]["proxy_refused"], [])
+            self.assertEqual(data["tasks_run"], order)
+            self.assertEqual([r["task"] for r in data["results"]], order)
+            for result in data["results"]:
+                expected_refused = ["GET /api/delete"] if result["task"] == "alpha" else []
+                self.assertEqual(result["proxy_refused"], expected_refused)
+
+    def test_parallel_workers_isolate_proxies_and_preserve_canonical_order(self):
+        for order in (["alpha", "beta", "gamma"], ["gamma", "alpha", "beta"]):
+            with self.subTest(order=order):
+                self._assert_parallel_workers_order(order)
 
     def test_agent_preflight_proves_once_and_attempts_still_call_containment_when_prove_agent_false(self):
         from types import SimpleNamespace
@@ -225,17 +250,22 @@ class TestParallelWorkerSweepAndResume(unittest.TestCase):
         fix = "printf 'def f():\\n    return 2\\n' > mod.py\n"
         hidden = "from mod import f\n\n\ndef test_fixed():\n    assert f() == 2\n"
         proxy = runner.ModelProxy("127.0.0.1", 1, model="m")
-        barrier = threading.Barrier(2, timeout=5)
+        entered = {"existing": threading.Event(), "hidden": threading.Event()}
+        both_concurrent = {"existing": False, "hidden": False}
         observed: dict[str, tuple[str, bool]] = {}
         obs_lock = threading.Lock()
         real_run_pytest = runner.run_pytest
 
         def spy_run_pytest(cwd, target="", *, box, prefix, timeout=300):
             cwd_path = Path(cwd)
-            if cwd_path.name in ("existing", "hidden"):
-                barrier.wait()
+            name = cwd_path.name
+            if name in entered:
+                other = "hidden" if name == "existing" else "existing"
+                entered[name].set()
+                concurrent = entered[other].wait(timeout=5)
                 with obs_lock:
-                    observed[cwd_path.name] = (target, (cwd_path / "hidden_test.py").exists())
+                    both_concurrent[name] = concurrent
+                    observed[name] = (target, (cwd_path / "hidden_test.py").exists())
             return real_run_pytest(cwd, target, box=box, prefix=prefix, timeout=timeout)
 
         with (
@@ -257,6 +287,8 @@ class TestParallelWorkerSweepAndResume(unittest.TestCase):
             )
 
         self.assertTrue(outcome.qualifies, outcome.detail)
+        self.assertTrue(both_concurrent["existing"])
+        self.assertTrue(both_concurrent["hidden"])
         self.assertEqual(observed["existing"], ("", False))
         self.assertEqual(observed["hidden"], ("hidden_test.py", True))
         self.assertEqual(evidence["existing"]["passed"], 1)
@@ -301,7 +333,8 @@ class TestParallelWorkerSweepAndResume(unittest.TestCase):
             "    assert os.environ['SANDBOX_BOX'] == str(Path(os.environ['TMPDIR']).resolve().parent)\n"
         )
         proxy = runner.ModelProxy("127.0.0.1", 1, model="m")
-        barrier = threading.Barrier(2, timeout=5)
+        entered = {"existing": threading.Event(), "hidden": threading.Event()}
+        both_concurrent = {"existing": False, "hidden": False}
         observed: dict[str, tuple[Path, Path, list[str]]] = {}
         obs_lock = threading.Lock()
         real_run_pytest = runner.run_pytest
@@ -311,10 +344,14 @@ class TestParallelWorkerSweepAndResume(unittest.TestCase):
 
         def spy_run_pytest(cwd, target="", *, box, prefix, timeout=300):
             cwd_path = Path(cwd)
-            if cwd_path.name in ("existing", "hidden"):
-                barrier.wait()
+            name = cwd_path.name
+            if name in entered:
+                other = "hidden" if name == "existing" else "existing"
+                entered[name].set()
+                concurrent = entered[other].wait(timeout=5)
                 with obs_lock:
-                    observed[cwd_path.name] = (cwd_path.resolve(), Path(box).resolve(), list(prefix))
+                    both_concurrent[name] = concurrent
+                    observed[name] = (cwd_path.resolve(), Path(box).resolve(), list(prefix))
             return real_run_pytest(cwd, target, box=box, prefix=prefix, timeout=timeout)
 
         with (
@@ -337,6 +374,8 @@ class TestParallelWorkerSweepAndResume(unittest.TestCase):
             )
 
         self.assertTrue(outcome.qualifies, outcome.detail)
+        self.assertTrue(both_concurrent["existing"])
+        self.assertTrue(both_concurrent["hidden"])
         self.assertEqual(evidence["existing"]["passed"], 1)
         self.assertEqual(evidence["hidden"]["passed"], 1)
         ex_cwd, ex_box, ex_prefix = observed["existing"]
