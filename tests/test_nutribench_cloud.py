@@ -1251,3 +1251,201 @@ def test_iter_row_results_gates_shared_client_calls_with_semaphore(
     assert stats["releases"] == row_count
     assert stats["active"] == 0
     assert 1 <= stats["max_active"] <= expected_cap
+
+
+def _make_httpx_status_error(status_code: int, *, retry_after: str | None = None) -> httpx.HTTPStatusError:
+    req = httpx.Request("POST", "https://api.openai.com/v1/chat/completions")
+    headers = {"Retry-After": retry_after} if retry_after is not None else {}
+    resp = httpx.Response(status_code, headers=headers, request=req)
+    return httpx.HTTPStatusError(f"HTTP {status_code}", request=req, response=resp)
+
+
+@pytest.mark.parametrize(
+    ("exc", "expected_delay"),
+    [
+        (_make_httpx_status_error(429, retry_after="1.5"), 1.5),
+        (_make_httpx_status_error(500), 0.2),
+        (_make_httpx_status_error(502), 0.2),
+        (_make_httpx_status_error(503, retry_after="2"), 2.0),
+        (_make_httpx_status_error(504), 0.2),
+        (httpx.ReadTimeout("read timed out"), 0.2),
+        (httpx.ConnectError("connection refused"), 0.2),
+    ],
+)
+def test_cloud_generate_retries_transient_http_and_network_errors(monkeypatch, exc, expected_delay):
+    sleeps: list[float] = []
+    monkeypatch.setattr(core.time, "sleep", sleeps.append)
+
+    class _FlakyClient(_RecordingClient):
+        def post(self, url: str, *, headers: dict, json: dict, timeout: float) -> _FakeResponse:
+            with self._lock:
+                self.calls.append({"url": url})
+                attempt = len(self.calls)
+            if attempt == 1:
+                raise exc
+            return _FakeResponse('{"energy": 400, "protein": 30, "carb": 40, "fat": 12}')
+
+    client = _FlakyClient()
+    parsed, elapsed, _ = cloud_runner.cloud_generate(
+        provider=core.PROVIDERS["openai"],
+        model="gpt-4o-mini",
+        api_key="example-auth",
+        meal_description="chicken and rice",
+        client=client,
+        retry_policy=core.RetryPolicy(max_attempts=3, base_delay_s=0.2, max_delay_s=5.0, jitter_ratio=0.0),
+    )
+
+    assert parsed == {"energy": 400, "protein": 30, "carb": 40, "fat": 12}
+    assert elapsed >= 0.0
+    assert len(client.calls) == 2
+    assert sleeps == [pytest.approx(expected_delay)]
+
+
+@pytest.mark.parametrize("status_code", [400, 401, 403, 404])
+def test_cloud_generate_does_not_retry_non_transient_client_errors(monkeypatch, status_code):
+    sleeps: list[float] = []
+    monkeypatch.setattr(core.time, "sleep", sleeps.append)
+
+    class _ClientErrorClient(_RecordingClient):
+        def post(self, url: str, *, headers: dict, json: dict, timeout: float) -> _FakeResponse:
+            with self._lock:
+                self.calls.append({"url": url})
+            raise _make_httpx_status_error(status_code, retry_after="1")
+
+    client = _ClientErrorClient()
+    parsed, _, raw = cloud_runner.cloud_generate(
+        provider=core.PROVIDERS["openai"],
+        model="gpt-4o-mini",
+        api_key="example-auth",
+        meal_description="oatmeal",
+        client=client,
+    )
+
+    assert parsed is None
+    assert raw.startswith(f"http_error: HTTP {status_code}")
+    assert len(client.calls) == 1
+    assert sleeps == []
+
+
+def test_cloud_generate_measures_real_elapsed_time_on_initial_transport_error(monkeypatch):
+    now = [100.0]
+    monkeypatch.setattr(cloud_runner.time, "time", lambda: now[0])
+
+    class _FailingClient(_RecordingClient):
+        def post(self, url: str, *, headers: dict, json: dict, timeout: float) -> _FakeResponse:
+            now[0] += 0.42
+            raise httpx.ConnectError("connection reset")
+
+    parsed, elapsed, raw = cloud_runner.cloud_generate(
+        provider=core.PROVIDERS["openai"],
+        model="gpt-4o-mini",
+        api_key="example-auth",
+        meal_description="toast",
+        client=_FailingClient(),
+        retry_policy=core.RetryPolicy(max_attempts=1),
+    )
+
+    assert parsed is None
+    assert elapsed == pytest.approx(0.42)
+    assert raw.startswith("http_error:")
+
+
+def test_cloud_generate_preserves_partial_json_when_strict_retry_hits_transport_error(monkeypatch, caplog):
+    monkeypatch.setattr(core.time, "sleep", lambda _: None)
+
+    class _PartialThen429Client(_RecordingClient):
+        def post(self, url: str, *, headers: dict, json: dict, timeout: float) -> _FakeResponse:
+            with self._lock:
+                self.calls.append({"url": url})
+                attempt = len(self.calls)
+            if attempt == 1:
+                return _FakeResponse('{"energy": 400, "protein": 30}')
+            raise _make_httpx_status_error(429)
+
+    client = _PartialThen429Client()
+    with caplog.at_level("WARNING", logger="assay.nutrition.nutribench_cloud"):
+        parsed, elapsed, raw = cloud_runner.cloud_generate(
+            provider=core.PROVIDERS["openai"],
+            model="gpt-4o-mini",
+            api_key="example-auth",
+            meal_description="salad bowl",
+            client=client,
+            retry_policy=core.RetryPolicy(
+                max_attempts=2, base_delay_s=0.01, max_delay_s=0.05, jitter_ratio=0.0
+            ),
+        )
+
+    assert parsed == {"energy": 400, "protein": 30}
+    assert elapsed >= 0.0
+    assert raw == '{"energy": 400, "protein": 30}'
+    assert len(client.calls) == 3  # 1 initial + 2 failed strict-retry attempts
+    assert any("preserving partial first-attempt JSON" in rec.message for rec in caplog.records)
+
+
+def test_cloud_runner_separates_transport_errors_from_rates_and_latencies(monkeypatch, capsys):
+    rows = [
+        {"meal_description": f"meal {i}", "energy": 400.0, "protein": 30.0, "carb": 40.0, "fat": 12.0}
+        for i in range(4)
+    ]
+
+    def fake_cloud_generate(**kwargs):
+        idx = int(kwargs["meal_description"].split()[1])
+        if idx in (1, 3):
+            return None, 99.0, "http_error: HTTP 429 Too Many Requests"
+        return {"energy": 400, "protein": 30, "carb": 40, "fat": 12}, 2.0, '{"energy": 400}'
+
+    monkeypatch.setattr(cloud_runner, "cloud_generate", fake_cloud_generate)
+    monkeypatch.setattr(cloud_runner.httpx, "Client", lambda *args, **kwargs: _RecordingClient())
+    monkeypatch.setenv("OPENAI_API_KEY", "example-auth")
+    monkeypatch.setattr(cloud_runner, "load_split", lambda split, max_rows: rows)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["nutribench_runner_cloud.py", "--provider", "openai", "--max-rows", "4", "--concurrency", "4"],
+    )
+
+    assert cloud_runner.main() == 1
+    out = capsys.readouterr().out
+    assert "HTTP-ERROR" in out
+    assert "PARSE-FAIL" not in out
+    assert "parse rate: 100.0%  (2/2)" in out
+    assert "transport errors: 2" in out
+    for axis in core.AXES:
+        assert f"{axis:8s}  100.0%" in out
+    assert "p95 latency: 2.0s" in out
+    assert "mean latency: 2.0s" in out
+
+
+def test_cloud_runner_concurrent_rate_limit_burst_recovers_all_rows(monkeypatch, capsys):
+    rows = [
+        {"meal_description": f"meal {i}", "energy": 400.0, "protein": 30.0, "carb": 40.0, "fat": 12.0}
+        for i in range(8)
+    ]
+    seen_per_meal: dict[str, int] = {}
+    seen_lock = threading.Lock()
+
+    class _Burst429Client(_RecordingClient):
+        def post(self, url: str, *, headers: dict, json: dict, timeout: float) -> _FakeResponse:
+            user_content = json["messages"][-1]["content"]
+            meal = user_content.split("Meal description:\n", 1)[1].split("\n\nReturn", 1)[0]
+            with seen_lock:
+                seen_per_meal[meal] = seen_per_meal.get(meal, 0) + 1
+                count = seen_per_meal[meal]
+            if count == 1:
+                raise _make_httpx_status_error(429, retry_after="0.005")
+            return _FakeResponse('{"energy": 400, "protein": 30, "carb": 40, "fat": 12}')
+
+    monkeypatch.setattr(cloud_runner.httpx, "Client", lambda *args, **kwargs: _Burst429Client())
+    monkeypatch.setenv("OPENAI_API_KEY", "example-auth")
+    monkeypatch.setattr(cloud_runner, "load_split", lambda split, max_rows: rows)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["nutribench_runner_cloud.py", "--provider", "openai", "--max-rows", "8", "--concurrency", "4"],
+    )
+
+    assert cloud_runner.main() == 0
+    out = capsys.readouterr().out
+    assert "parse rate: 100.0%  (8/8)" in out
+    assert "transport errors:" not in out
+    assert all(count == 2 for count in seen_per_meal.values())

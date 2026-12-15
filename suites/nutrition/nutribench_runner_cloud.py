@@ -51,14 +51,18 @@ if str(_HERE) not in sys.path:
 
 from nutribench_core import (  # noqa: E402 -- must follow the sys.path insert above
     AXES,
+    DEFAULT_RETRY_POLICY,
     TOLERANCE,
+    RetryPolicy,
     RunMetrics,
     build_cloud_request,
     extract_cloud_text,
     format_axis_summary_lines,
     format_axis_value,
     grade_row,
+    is_transport_error,
     parse_json,
+    run_with_retry,
     sanitize_meal_description,
     select_cloud_max_tokens,
 )
@@ -196,6 +200,23 @@ STRICT_RETRY_PROMPT = SYSTEM_PROMPT + (
 )
 
 
+def _is_retryable_httpx_error(
+    exc: Exception,
+    policy: RetryPolicy,
+) -> tuple[bool, str | float | int | None]:
+    if isinstance(exc, httpx.HTTPStatusError):
+        resp = exc.response
+        status_code = getattr(resp, "status_code", None)
+        if not policy.is_retryable_status(status_code):
+            return False, None
+        headers = getattr(resp, "headers", None)
+        retry_after = headers.get("Retry-After") if headers is not None else None
+        return True, retry_after
+    if isinstance(exc, (httpx.TimeoutException, httpx.TransportError, TimeoutError, ConnectionError)):
+        return True, None
+    return False, None
+
+
 def cloud_generate(
     *,
     provider: CloudProvider,
@@ -205,6 +226,7 @@ def cloud_generate(
     enable_thinking: bool = True,
     retry: bool = True,
     client: httpx.Client | None = None,
+    retry_policy: RetryPolicy = DEFAULT_RETRY_POLICY,
 ) -> tuple[dict | None, float, str]:
     """Single chat-completion request to an OpenAI-compat provider.
 
@@ -230,11 +252,28 @@ def cloud_generate(
             enable_thinking=enable_thinking,
         )
         t0 = time.time()
-        resp = http_client.post(url, headers=headers, json=body, timeout=timeout_s)
+
+        def _attempt() -> str:
+            resp = http_client.post(url, headers=headers, json=body, timeout=timeout_s)
+            resp.raise_for_status()
+            data = resp.json()
+            return extract_cloud_text(data, is_reasoning_model=provider.is_reasoning_model)
+
+        text = run_with_retry(
+            _attempt,
+            is_retryable=lambda exc: _is_retryable_httpx_error(exc, retry_policy),
+            policy=retry_policy,
+            on_retry=lambda attempt, exc, delay: log.warning(
+                "Cloud transient error (%s/%s) on attempt %d/%d: %s; retrying in %.2fs",
+                provider.name,
+                model,
+                attempt,
+                retry_policy.max_attempts,
+                exc,
+                delay,
+            ),
+        )
         elapsed = time.time() - t0
-        resp.raise_for_status()
-        data = resp.json()
-        text = extract_cloud_text(data, is_reasoning_model=provider.is_reasoning_model)
         return text, elapsed
 
     _maybe_init_llmobs()
@@ -285,12 +324,14 @@ def cloud_generate(
     span = llmobs_ctx.__enter__() if llmobs_ctx is not None else None
 
     try:
+        t0 = time.time()
         try:
             text, elapsed = _call(SYSTEM_PROMPT)
         except Exception as e:
+            elapsed = max(0.0, time.time() - t0)
             log.warning("Cloud request failed (%s/%s): %s", provider.name, model, e)
-            _annotate(span, ok=False, parsed=None, raw_text=f"http_error: {e}", elapsed=0.0)
-            return None, 0.0, f"http_error: {e}"
+            _annotate(span, ok=False, parsed=None, raw_text=f"http_error: {e}", elapsed=elapsed)
+            return None, elapsed, f"http_error: {e}"
 
         parsed = parse_json(text)
         if parsed is not None and all(k in parsed for k in AXES):
@@ -300,12 +341,29 @@ def cloud_generate(
 
         # Retry once with stricter prompt
         if retry:
+            t_retry = time.time()
             try:
                 text2, elapsed2 = _call(STRICT_RETRY_PROMPT)
             except Exception as e:
+                elapsed2 = max(0.0, time.time() - t_retry)
+                if parsed is not None:
+                    log.warning(
+                        "Cloud retry request failed (%s/%s): %s; preserving partial first-attempt JSON",
+                        provider.name,
+                        model,
+                        e,
+                    )
+                    _annotate(span, ok=False, parsed=parsed, raw_text=text, elapsed=elapsed)
+                    return parsed, elapsed, text
                 log.warning("Cloud retry request failed (%s/%s): %s", provider.name, model, e)
-                _annotate(span, ok=False, parsed=None, raw_text=f"retry_http_error: {e}", elapsed=elapsed)
-                return None, elapsed, f"retry_http_error: {e} | first: {text[:80]}"
+                _annotate(
+                    span,
+                    ok=False,
+                    parsed=None,
+                    raw_text=f"retry_http_error: {e}",
+                    elapsed=elapsed + elapsed2,
+                )
+                return None, elapsed + elapsed2, f"retry_http_error: {e} | first: {text[:80]}"
             parsed2 = parse_json(text2)
             if parsed2 is not None:
                 ok = all(k in parsed2 for k in AXES)
@@ -382,6 +440,10 @@ def _record_and_print_row(
     """Record one row's metrics and print its formatted progress line on the main thread."""
     parsed, elapsed, raw = result
     if parsed is None:
+        if is_transport_error(raw):
+            metrics.record_error()
+            print(f"  {index:3d}/{total} HTTP-ERROR  {elapsed:5.1f}s  {raw[:80]}")
+            return
         metrics.record_parse_failure(elapsed)
         print(f"  {index:3d}/{total} PARSE-FAIL  {elapsed:5.1f}s  {raw[:80]}")
         return
@@ -469,7 +531,7 @@ def main() -> int:
         print(f"  p95 latency: {p95:.1f}s")
         print(f"  mean latency: {mean_lat:.1f}s")
     print()
-    return 0
+    return 1 if metrics.error_rows > 0 else 0
 
 
 if __name__ == "__main__":

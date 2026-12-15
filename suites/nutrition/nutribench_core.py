@@ -8,16 +8,136 @@ It performs no I/O and has no third-party dependencies.
 
 from __future__ import annotations
 
+import email.utils
 import json
 import math
 import os
+import random
 import re
-from collections.abc import Mapping
+import time
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
+from datetime import UTC
+from typing import TypeVar
+
+_T = TypeVar("_T")
 
 # Pass criterion: predicted value within +/-20% of ground truth.
 TOLERANCE: float = 0.20
 AXES: tuple[str, ...] = ("energy", "protein", "carb", "fat")
+TRANSPORT_ERROR_PREFIXES: tuple[str, ...] = ("http_error:", "retry_http_error:")
+TRANSIENT_HTTP_STATUS_CODES: frozenset[int] = frozenset({429, 500, 502, 503, 504})
+
+
+def is_transport_error(raw: object) -> bool:
+    """Return True if a runner raw response string represents a transport error."""
+    return isinstance(raw, str) and raw.startswith(TRANSPORT_ERROR_PREFIXES)
+
+
+def parse_retry_after(
+    value: str | float | int | None,
+    *,
+    now: float | None = None,
+) -> float | None:
+    """Parse an HTTP Retry-After header value (seconds or HTTP-date) into delay seconds.
+
+    Returns a non-negative finite float, or None if the value is missing or invalid.
+    """
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        numeric = float(value)
+        return max(0.0, numeric) if math.isfinite(numeric) else None
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    try:
+        numeric = float(text)
+    except ValueError:
+        pass
+    else:
+        return max(0.0, numeric) if math.isfinite(numeric) else None
+    try:
+        dt = email.utils.parsedate_to_datetime(text)
+    except (TypeError, ValueError, IndexError, OverflowError):
+        return None
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=UTC)
+    current = time.time() if now is None else now
+    delta = dt.timestamp() - current
+    return max(0.0, delta) if math.isfinite(delta) else None
+
+
+@dataclass(frozen=True)
+class RetryPolicy:
+    """Bounded exponential backoff retry policy for transient HTTP/network faults."""
+
+    max_attempts: int = 4
+    base_delay_s: float = 0.5
+    max_delay_s: float = 8.0
+    jitter_ratio: float = 0.25
+    retryable_status_codes: frozenset[int] = TRANSIENT_HTTP_STATUS_CODES
+
+    def is_retryable_status(self, status_code: int | None) -> bool:
+        """Return True iff `status_code` is a transient HTTP status worth retrying."""
+        return status_code is not None and status_code in self.retryable_status_codes
+
+    def compute_delay(
+        self,
+        attempt: int,
+        *,
+        retry_after: str | float | int | None = None,
+        rand_fn: Callable[[], float] | None = None,
+        now: float | None = None,
+    ) -> float:
+        """Compute bounded backoff delay in seconds after a 1-indexed failed attempt."""
+        parsed_retry_after = parse_retry_after(retry_after, now=now)
+        if parsed_retry_after is not None:
+            return min(max(0.0, parsed_retry_after), self.max_delay_s)
+        exp_delay = min(self.base_delay_s * (2 ** max(0, attempt - 1)), self.max_delay_s)
+        if self.jitter_ratio <= 0:
+            return exp_delay
+        rand = random.random if rand_fn is None else rand_fn
+        factor = 1.0 + (2.0 * rand() - 1.0) * self.jitter_ratio
+        return min(max(0.0, exp_delay * factor), self.max_delay_s)
+
+
+DEFAULT_RETRY_POLICY = RetryPolicy()
+
+
+def run_with_retry(
+    operation: Callable[[], _T],
+    *,
+    is_retryable: Callable[[Exception], tuple[bool, str | float | int | None]],
+    policy: RetryPolicy = DEFAULT_RETRY_POLICY,
+    sleep_fn: Callable[[float], None] | None = None,
+    rand_fn: Callable[[], float] | None = None,
+    on_retry: Callable[[int, Exception, float], None] | None = None,
+) -> _T:
+    """Execute `operation` with bounded retries on transient exceptions.
+
+    Stateless and safe to invoke concurrently across worker threads.
+    """
+    sleep = time.sleep if sleep_fn is None else sleep_fn
+    attempts = max(1, policy.max_attempts)
+    for attempt in range(1, attempts + 1):
+        try:
+            return operation()
+        except Exception as exc:
+            retryable, retry_after = is_retryable(exc)
+            if not retryable or attempt >= attempts:
+                raise
+            delay = policy.compute_delay(attempt, retry_after=retry_after, rand_fn=rand_fn)
+            if on_retry is not None:
+                on_retry(attempt, exc, delay)
+            if delay > 0:
+                sleep(delay)
+    raise AssertionError("unreachable")  # pragma: no cover
+
 
 _THOUGHT_BLOCK_RE = re.compile(r"<thought>.*?</thought>", re.DOTALL)
 _JSON_OBJECT_RE = re.compile(r"\{[^{}]*\}")
@@ -209,6 +329,7 @@ class RunMetrics:
 
     total_rows: int = 0
     parsed_rows: int = 0
+    error_rows: int = 0
     pass_counts: dict[str, int] = field(default_factory=_empty_axis_counts)
     abs_errors: dict[str, list[float]] = field(default_factory=_empty_axis_errors)
     rel_errors: dict[str, list[float]] = field(default_factory=_empty_axis_errors)
@@ -219,6 +340,13 @@ class RunMetrics:
             val = float(elapsed_s)
             if math.isfinite(val):
                 self.latencies.append(val)
+
+    def record_error(self) -> None:
+        """Record a row that failed due to an HTTP/transport error.
+
+        Excluded from `total_rows`, parse/axis denominators, and `latencies`.
+        """
+        self.error_rows += 1
 
     def record_parse_failure(self, elapsed_s: float) -> None:
         """Record a row whose model output could not be parsed as JSON."""
@@ -273,9 +401,12 @@ class RunMetrics:
 
 def format_axis_summary_lines(metrics: RunMetrics, *, tol: float = TOLERANCE) -> list[str]:
     """Format the per-axis pass-rate, MAE, and MAPE summary lines."""
+    lines: list[str] = []
+    if metrics.error_rows > 0:
+        lines.append(f"  transport errors: {metrics.error_rows}")
     if metrics.total_rows <= 0:
-        return []
-    lines = [f"  pass rate by axis (within +/-{int(tol * 100)}% of ground truth):"]
+        return lines
+    lines.append(f"  pass rate by axis (within +/-{int(tol * 100)}% of ground truth):")
     for axis in AXES:
         lines.append(
             f"    {axis:8s}  {100 * metrics.axis_pass_rate(axis):5.1f}%   "

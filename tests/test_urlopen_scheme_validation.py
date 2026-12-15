@@ -12,6 +12,7 @@ import http.client
 import json
 
 import fs_engine
+import nutribench_core
 import nutribench_provider
 import nutribench_runner
 import nutribench_runner_cot
@@ -230,6 +231,7 @@ def test_nutribench_provider_ollama_call_allows_http_and_https(
 
 
 def test_nutribench_provider_call_api_returns_error_on_non_2xx(monkeypatch):
+    monkeypatch.setattr(nutribench_core.time, "sleep", lambda _: None)
     records = _install_fake_connections(
         monkeypatch, status=500, reason="Internal Server Error", response_body=b"model error"
     )
@@ -240,8 +242,8 @@ def test_nutribench_provider_call_api_returns_error_on_non_2xx(monkeypatch):
     )
     assert "error" in res
     assert "HTTP 500 Internal Server Error" in res["error"]
-    assert len(records) == 1
-    assert records[0]["closed"] is True
+    assert len(records) == nutribench_core.DEFAULT_RETRY_POLICY.max_attempts
+    assert all(rec["closed"] is True for rec in records)
 
 
 # --- suites/nutrition/nutribench_runner.py, _cot.py, _rag.py ---
@@ -319,6 +321,7 @@ def test_nutribench_runners_allow_http_and_https(monkeypatch, mod, base_url, sch
 
 @pytest.mark.parametrize("mod", RUNNER_MODULES)
 def test_nutribench_runners_return_http_error_on_non_2xx(monkeypatch, mod):
+    monkeypatch.setattr(nutribench_core.time, "sleep", lambda _: None)
     records = _install_fake_connections(
         monkeypatch, status=503, reason="Service Unavailable", response_body=b"overloaded"
     )
@@ -327,5 +330,5 @@ def test_nutribench_runners_return_http_error_on_non_2xx(monkeypatch, mod):
     assert parsed is None
     assert elapsed >= 0
     assert raw.startswith("http_error: HTTP 503 Service Unavailable: overloaded")
-    assert len(records) == 1
-    assert records[0]["closed"] is True
+    assert len(records) == nutribench_core.DEFAULT_RETRY_POLICY.max_attempts
+    assert all(rec["closed"] is True for rec in records)
