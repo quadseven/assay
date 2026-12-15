@@ -661,31 +661,36 @@ def _extract_cli_flags_from_source(source: str, filename: str = "<string>") -> s
     return flags
 
 
+def _str_constant(node: ast.AST | None) -> str | None:
+    return node.value if isinstance(node, ast.Constant) and isinstance(node.value, str) else None
+
+
+def _case_keys_from_assign(assign: ast.Assign) -> set[str]:
+    """Extract top-level string keys assigned to `case` in a single AST assignment."""
+    keys: set[str] = set()
+    for target in assign.targets:
+        if isinstance(target, ast.Name) and target.id == "case" and isinstance(assign.value, ast.Dict):
+            keys.update(name for key in assign.value.keys if (name := _str_constant(key)) is not None)
+        elif (
+            isinstance(target, ast.Subscript)
+            and isinstance(target.value, ast.Name)
+            and target.value.id == "case"
+            and (name := _str_constant(target.slice)) is not None
+        ):
+            keys.add(name)
+    return keys
+
+
 def _extract_build_case_keys_from_source(source: str, filename: str = "<string>") -> set[str]:
     """Extract top-level string keys assigned to `case` in `build_case` via AST."""
     tree = ast.parse(source, filename=filename)
     keys: set[str] = set()
     for node in ast.walk(tree):
-        if isinstance(node, ast.FunctionDef) and node.name == "build_case":
-            for inner in ast.walk(node):
-                if isinstance(inner, ast.Assign):
-                    for target in inner.targets:
-                        if (
-                            isinstance(target, ast.Name)
-                            and target.id == "case"
-                            and isinstance(inner.value, ast.Dict)
-                        ):
-                            for key in inner.value.keys:
-                                if isinstance(key, ast.Constant) and isinstance(key.value, str):
-                                    keys.add(key.value)
-                        elif (
-                            isinstance(target, ast.Subscript)
-                            and isinstance(target.value, ast.Name)
-                            and target.value.id == "case"
-                            and isinstance(target.slice, ast.Constant)
-                            and isinstance(target.slice.value, str)
-                        ):
-                            keys.add(target.slice.value)
+        if not (isinstance(node, ast.FunctionDef) and node.name == "build_case"):
+            continue
+        for inner in ast.walk(node):
+            if isinstance(inner, ast.Assign):
+                keys.update(_case_keys_from_assign(inner))
     return keys
 
 
