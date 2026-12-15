@@ -53,11 +53,12 @@ The standalone harness shipped in this repository splits HTTP IO from contract
 grading across two modules:
 
 - `probe.py` -- the thin HTTP client that sends the `json_object`,
-  `tool_calling`, `vision`, and decode-throughput requests to
+  `tool_calling`, `vision`, `context`, and decode-throughput requests to
   `/v1/chat/completions` and hands each response body to `contracts.py`.
-- `contracts.py` -- pure, unit-testable contract graders with no IO:
-  `holds_json_object`, `holds_tool_calling`, `holds_vision`, and `qualifies`
-  (which requires every contract to hold rather than averaging a score).
+- `contracts.py` -- pure, unit-testable contract graders with no IO
+  (`CONTRACT_VERSION = 2`): `holds_json_object`, `holds_tool_calling`,
+  `holds_vision`, `holds_context`, and `qualifies` (which requires every
+  contract to hold rather than averaging a score).
 
 To verify the contract grading rules offline without a model server:
 
@@ -80,6 +81,12 @@ uv run python suites/spark_serving/probe.py --url http://192.0.2.1:8000 --model 
   or `https://` scheme; `_post` rejects any other scheme with `ValueError`.
 - `--model` (required): served model identifier passed in each chat-completions
   request.
+- `--trials` (optional, default `3`, minimum `1`): number of repeated trials
+  run for each contract. Qualification is strict across trials: a contract
+  holds only if every trial passes. By default, the probe runs 12 contract
+  calls (3 trials across 4 contracts) plus 1 decode-throughput call.
+- `--context-tokens` (optional, default `8192`, minimum `1`): approximate
+  prompt token target for the `context` sentinel-recall probe.
 - Run with `uv run python` (after `uv sync --locked`) rather than bare
   `python3`: `probe.py` lazily imports `PIL.Image` (`pillow>=10.0` in
   `pyproject.toml`) to generate the red test PNG for the vision probe outside
@@ -87,16 +94,19 @@ uv run python suites/spark_serving/probe.py --url http://192.0.2.1:8000 --model 
   succeeds, but running the probe aborts at runtime instead of recording
   `vision: held=False` against the model.
 
-The probe prints a JSON object to stdout with the following fields:
+The probe prints a JSON object to stdout with the following 8 top-level fields:
 
+- `contract_version`: integer contract schema version (`CONTRACT_VERSION = 2`)
 - `model`: the `--model` value passed on the command line
 - `url`: the `--url` base URL passed on the command line
-- `qualifies`: boolean (`true` only when every contract holds)
-- `contracts`: list of verdict objects (`name`, `held`, `detail`) for
-  `json_object`, `tool_calling`, and `vision`
-- `timings`: wall-clock seconds per contract (`json_object_s`,
-  `tool_calling_s`, `vision_s`) plus decode throughput (`decode_tok_s`,
-  `decode_tokens`)
+- `trials`: the `--trials` count executed per contract
+- `context_tokens`: the `--context-tokens` target used for the `context` probe
+- `qualifies`: boolean (`true` only when every contract holds across all trials)
+- `contracts`: list of aggregated verdict objects (`name`, `held`, `detail`) for
+  `json_object`, `tool_calling`, `vision`, and `context`
+- `timings`: mean wall-clock seconds per contract averaged across `--trials`
+  (`json_object_s`, `tool_calling_s`, `vision_s`, `context_s`) plus decode
+  throughput (`decode_tok_s`, `decode_tokens`)
 
 ## Results
 

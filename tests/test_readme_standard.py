@@ -52,6 +52,7 @@ EXCLUDED_CONFIG_PATHS = ("suites/loom_gates/adapters/",)
 # that static AST required-flag traversal cannot infer automatically.
 RUNTIME_OPTIONAL_FLAGS = (
     "--codex-auth",
+    "--context-tokens",
     "--engine-key-env",
     "--engine-model",
     "--engine-url",
@@ -61,6 +62,7 @@ RUNTIME_OPTIONAL_FLAGS = (
     "--historical",
     "--live",
     "--rescore",
+    "--trials",
 )
 
 _PROVIDER_KEY_FIELDS = frozenset({"api_key_env", "key_env"})

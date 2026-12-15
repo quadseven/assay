@@ -4,8 +4,10 @@ success and are not."""
 
 from __future__ import annotations
 
+import ast
 import json
 import urllib.error
+from pathlib import Path
 
 import pytest
 from contracts import (
@@ -581,3 +583,101 @@ def test_probe_preserves_http_scheme_validation_and_cli_options(monkeypatch, cap
 
     with pytest.raises(SystemExit):
         probe.main(["--url", "http://example.invalid", "--model", "m", "--trials", "0"])
+
+
+# --- documentation parity --------------------------------------------------
+
+_SUITE_DIR = Path(__file__).resolve().parent.parent / "suites" / "spark_serving"
+_PROBE_PY = _SUITE_DIR / "probe.py"
+_SUITE_README = _SUITE_DIR / "README.md"
+
+
+def _extract_probe_cli_flags(probe_path: Path = _PROBE_PY) -> list[str]:
+    """Return sorted CLI flags registered via add_argument(...) in probe.py."""
+    tree = ast.parse(probe_path.read_text(encoding="utf-8"), filename=probe_path.name)
+    flags: set[str] = set()
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "add_argument"
+        ):
+            for arg in node.args:
+                if (
+                    isinstance(arg, ast.Constant)
+                    and isinstance(arg.value, str)
+                    and arg.value.startswith("--")
+                ):
+                    flags.add(arg.value)
+    return sorted(flags)
+
+
+def _find_missing_readme_identifiers(readme_text: str, identifiers: list[str]) -> list[str]:
+    """Return identifiers not documented in backticks in readme_text."""
+    return [ident for ident in identifiers if f"`{ident}`" not in readme_text]
+
+
+def _run_mocked_probe(monkeypatch) -> dict:
+    import probe
+
+    def fake_post(url, body, timeout=180.0):
+        if "response_format" in body:
+            return _chat('{"findings": []}')
+        if "tools" in body:
+            return _chat(
+                None,
+                finish_reason="tool_calls",
+                tool_calls=[{"function": {"name": "read_file", "arguments": '{"path": "/etc/hostname"}'}}],
+            )
+        if isinstance(body["messages"][0]["content"], list):
+            return _chat("Red")
+        if probe._CONTEXT_SENTINEL in body["messages"][0]["content"]:
+            return _chat(probe._CONTEXT_SENTINEL)
+        return {"choices": [{"message": {"content": "def rev(x): pass"}}], "usage": {"completion_tokens": 12}}
+
+    monkeypatch.setattr(probe, "_post", fake_post)
+    monkeypatch.setattr(probe, "_red_png_data_uri", lambda: "data:image/png;base64,AAAA")
+    return probe.probe("http://example.invalid", "m", trials=1, context_tokens=200)
+
+
+def test_spark_serving_readme_documents_all_probe_cli_flags():
+    readme_text = _SUITE_README.read_text(encoding="utf-8")
+    flags = _extract_probe_cli_flags()
+    assert flags, "expected CLI flags in suites/spark_serving/probe.py"
+    missing = _find_missing_readme_identifiers(readme_text, flags)
+    assert not missing, f"Undocumented probe.py CLI flags in suites/spark_serving/README.md: {missing}"
+
+
+def test_spark_serving_readme_documents_probe_output_schema_contracts_and_timings(monkeypatch):
+    readme_text = _SUITE_README.read_text(encoding="utf-8")
+    result = _run_mocked_probe(monkeypatch)
+
+    top_level_keys = list(result.keys())
+    contract_names = [entry["name"] for entry in result["contracts"]]
+    timing_keys = list(result["timings"].keys())
+    expected_identifiers = [
+        *top_level_keys,
+        *contract_names,
+        *timing_keys,
+        "holds_context",
+        f"CONTRACT_VERSION = {CONTRACT_VERSION}",
+    ]
+
+    missing = _find_missing_readme_identifiers(readme_text, expected_identifiers)
+    assert not missing, (
+        f"Undocumented spark_serving probe identifiers in suites/spark_serving/README.md: {missing}"
+    )
+
+
+def test_spark_serving_readme_parity_helper_flags_missing_identifiers(monkeypatch):
+    readme_text = _SUITE_README.read_text(encoding="utf-8")
+    result = _run_mocked_probe(monkeypatch)
+    sample_identifiers = [
+        _extract_probe_cli_flags()[0],
+        next(iter(result.keys())),
+        result["contracts"][0]["name"],
+        next(iter(result["timings"].keys())),
+    ]
+    for ident in sample_identifiers:
+        stripped = readme_text.replace(f"`{ident}`", "")
+        assert _find_missing_readme_identifiers(stripped, [ident]) == [ident]
