@@ -820,6 +820,8 @@ def test_cloud_runner_handles_negative_zero_target_and_bad_axis_values_without_c
     assert "nan" not in out.lower()
     assert "inf" not in out.lower()
 
+
+def test_within_tolerance_and_judge_parity_on_zero_target_and_bad_axis_values():
     # Negative prediction at actual=0 fails while 0.0 and 5.0 pass.
     assert core.within_tolerance(0.0, -5.0) is False
     assert core.within_tolerance(0.0, 0.0) is True
@@ -839,3 +841,80 @@ def test_cloud_runner_handles_negative_zero_target_and_bad_axis_values_without_c
     )
     assert judge_res_bad["pass"] is False
     assert judge_res_bad["score"] == pytest.approx(0.25)
+
+
+@pytest.mark.parametrize(
+    "bad_meal",
+    [
+        "",
+        "   \t\n  ",
+        "\x00\x07\x1b",
+        "x" * 5000,
+        None,
+        123,
+    ],
+    ids=["empty", "whitespace", "control-only", "oversized", "none", "non-string"],
+)
+def test_build_cloud_request_rejects_invalid_meal_descriptions(bad_meal):
+    with pytest.raises(ValueError, match="meal_description"):
+        core.build_cloud_request(
+            provider=core.PROVIDERS["openai"],
+            model="gpt-4o-mini",
+            api_key="example-auth",
+            system_prompt="SYS",
+            meal_description=bad_meal,
+        )
+
+
+def test_build_cloud_request_strips_control_chars_from_meal_description():
+    _, _, body, _ = core.build_cloud_request(
+        provider=core.PROVIDERS["openai"],
+        model="gpt-4o-mini",
+        api_key="example-auth",
+        system_prompt="SYS",
+        meal_description="  grilled\x00 chicken\x1b[31m\r\nwith\trice\x7f  ",
+    )
+    user_content = body["messages"][1]["content"]
+    assert user_content == "Meal description:\ngrilled chicken[31m\nwith\trice\n\nReturn the JSON now."
+
+
+def test_cloud_generate_validates_and_sanitizes_meal_description_before_request():
+    client = _RecordingClient(contents=['{"energy": 400, "protein": 30, "carb": 40, "fat": 12}'])
+
+    with pytest.raises(ValueError, match="meal_description"):
+        cloud_runner.cloud_generate(
+            provider=core.PROVIDERS["openai"],
+            model="gpt-4o-mini",
+            api_key="example-auth",
+            meal_description="   ",
+            client=client,
+        )
+    assert client.calls == []
+
+    parsed, _, _ = cloud_runner.cloud_generate(
+        provider=core.PROVIDERS["openai"],
+        model="gpt-4o-mini",
+        api_key="example-auth",
+        meal_description="oatmeal\x00 with\x07 berries\r\n",
+        client=client,
+    )
+    assert parsed == {"energy": 400, "protein": 30, "carb": 40, "fat": 12}
+    assert len(client.calls) == 1
+    sent_user_msg = client.calls[0]["json"]["messages"][1]["content"]
+    assert "\x00" not in sent_user_msg
+    assert "\x07" not in sent_user_msg
+    assert "oatmeal with berries" in sent_user_msg
+
+
+def test_provider_call_api_returns_error_for_oversized_meal_description(monkeypatch):
+    client = _RecordingClient(contents=[])
+    monkeypatch.setenv("OPENAI_API_KEY", "example-auth")
+    monkeypatch.setattr(provider_mod, "get_http_client", lambda: client)
+    res = provider_mod.call_api(
+        "",
+        {"config": {"kind": "cloud", "provider": "openai", "model": "gpt-4o-mini"}},
+        {"vars": {"meal_description": "a" * 5000}},
+    )
+    assert "error" in res
+    assert "meal_description" in res["error"]
+    assert client.calls == []

@@ -21,6 +21,31 @@ AXES: tuple[str, ...] = ("energy", "protein", "carb", "fat")
 
 _THOUGHT_BLOCK_RE = re.compile(r"<thought>.*?</thought>", re.DOTALL)
 _JSON_OBJECT_RE = re.compile(r"\{[^{}]*\}")
+MAX_MEAL_DESCRIPTION_LENGTH: int = 4096
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+
+
+def sanitize_meal_description(
+    meal_description: str,
+    *,
+    max_length: int = MAX_MEAL_DESCRIPTION_LENGTH,
+) -> str:
+    """Validate and sanitize a meal description before prompt interpolation.
+
+    Rejects non-string, empty/whitespace-only, or oversized descriptions and
+    strips ASCII control characters (preserving tabs and normalized newlines).
+    """
+    if not isinstance(meal_description, str):
+        raise ValueError("meal_description must be a string")
+    cleaned = meal_description.replace("\r\n", "\n").replace("\r", "\n")
+    cleaned = _CONTROL_CHARS_RE.sub("", cleaned).strip()
+    if not cleaned:
+        raise ValueError("meal_description must not be empty")
+    if len(cleaned) > max_length:
+        raise ValueError(
+            f"meal_description exceeds maximum length of {max_length} characters (got {len(cleaned)})"
+        )
+    return cleaned
 
 
 def strip_fences(text: str) -> str:
@@ -362,6 +387,7 @@ def build_cloud_request(
     enable_thinking: bool = True,
 ) -> tuple[str, dict[str, str], dict[str, object], float]:
     """Build URL, headers, JSON body, and timeout for an OpenAI-compat request."""
+    safe_meal = sanitize_meal_description(meal_description)
     url = f"{provider.base_url.rstrip('/')}/chat/completions"
     headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
     if provider.extra_headers:
@@ -378,15 +404,15 @@ def build_cloud_request(
         messages = [
             {
                 "role": "user",
-                # no-dd-sa:python-security/prompt-injection -- offline benchmark; meal_description from frozen NutriBench parquet
-                "content": f"{system_prompt}\n\nMeal description:\n{meal_description}\n\nReturn the JSON now.",
+                # no-dd-sa:python-security/prompt-injection -- offline benchmark; sanitized meal_description from frozen NutriBench parquet
+                "content": f"{system_prompt}\n\nMeal description:\n{safe_meal}\n\nReturn the JSON now.",
             },
         ]
     else:
         messages = [
             {"role": "system", "content": system_prompt},
-            # no-dd-sa:python-security/prompt-injection -- offline benchmark; meal_description from frozen NutriBench parquet
-            {"role": "user", "content": f"Meal description:\n{meal_description}\n\nReturn the JSON now."},
+            # no-dd-sa:python-security/prompt-injection -- offline benchmark; sanitized meal_description from frozen NutriBench parquet
+            {"role": "user", "content": f"Meal description:\n{safe_meal}\n\nReturn the JSON now."},
         ]
 
     body: dict[str, object] = {

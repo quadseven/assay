@@ -57,6 +57,7 @@ from nutribench_core import (  # noqa: E402 -- must follow the sys.path insert a
     format_axis_value,
     grade_row,
     parse_json,
+    sanitize_meal_description,
     select_cloud_max_tokens,
 )
 from nutribench_core import (  # noqa: E402 -- re-exported for backward compatibility
@@ -207,6 +208,7 @@ def cloud_generate(
     Uses raw httpx (not openai SDK)  --  the upstream virtualenv had a corrupted openai
     install; raw HTTP keeps eval harness independent of SDK churn.
     """
+    safe_meal = sanitize_meal_description(meal_description)
     http_client = client if client is not None else get_http_client()
 
     is_thinking = provider.is_reasoning_model and enable_thinking
@@ -218,7 +220,7 @@ def cloud_generate(
             model=model,
             api_key=api_key,
             system_prompt=system,
-            meal_description=meal_description,
+            meal_description=safe_meal,
             enable_thinking=enable_thinking,
         )
         t0 = time.time()
@@ -248,7 +250,7 @@ def cloud_generate(
                 span=span_obj,
                 input_data=[
                     {"role": "system", "content": SYSTEM_PROMPT[:200] + "..."},
-                    {"role": "user", "content": meal_description},
+                    {"role": "user", "content": safe_meal},
                 ],
                 output_data=[{"role": "assistant", "content": raw_text[:500]}],
                 metadata={
