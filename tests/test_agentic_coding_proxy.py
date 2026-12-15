@@ -310,24 +310,18 @@ class TestModelProxy(unittest.TestCase):
         refusal recorded against the wrong attempt (Codex, round 11)."""
         import time
 
-        with socket.create_connection(("127.0.0.1", self.proxy.port), timeout=5) as client:
-            client.sendall(b"POST /v1/messages HTTP/1.1\r\nHost: x\r\n")  # head unfinished
-            deadline = time.monotonic() + 5
-            while time.monotonic() < deadline:
-                with self.proxy._lock:
-                    if self.proxy._clients:
-                        break
-                time.sleep(0.01)
-            else:
-                self.fail("proxy did not register the accepted client before deadline")
-            self.assertEqual(self.proxy.end_attempt(), 0)
-            client.settimeout(2)
-            self.assertEqual(client.recv(65536), b"", "the client was not cut when the attempt ended")
-            body = b'{"model":"m"}'
-            try:
-                client.sendall(b"Content-Length: %d\r\n\r\n%s" % (len(body), body))
-            except OSError:
-                pass
+        client = socket.create_connection(("127.0.0.1", self.proxy.port), timeout=5)
+        client.sendall(b"POST /v1/messages HTTP/1.1\r\nHost: x\r\n")  # head unfinished
+        time.sleep(0.1)
+        self.assertEqual(self.proxy.end_attempt(), 0)
+        client.settimeout(2)
+        self.assertEqual(client.recv(65536), b"", "the client was not cut when the attempt ended")
+        body = b'{"model":"m"}'
+        try:
+            client.sendall(b"Content-Length: %d\r\n\r\n%s" % (len(body), body))
+        except OSError:
+            pass
+        time.sleep(0.2)
         self.assertEqual(self.model.requests, [])
         self.assertEqual(self.proxy.refused, [])
 
