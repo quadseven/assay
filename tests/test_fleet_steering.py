@@ -8,8 +8,17 @@ checkout.
 
 from __future__ import annotations
 
+import gc
+import http.client
 import json
+import logging
 import os
+import threading
+import time
+import warnings
+from collections.abc import Callable
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import fs_corpus
@@ -381,3 +390,316 @@ def test_runner_rejects_a_corpus_below_the_minimum(tmp_path):
 @pytest.mark.parametrize("kind", ["require", "forbid", "order", "exists", "any_of"])
 def test_every_declared_check_kind_has_a_grader(kind):
     assert kind in fs_grade._GRADERS
+
+
+class _KeepAliveMockServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+    def __init__(self, handler_fn: Callable[[str, int], tuple[int, dict, bool, bool]]):
+        self.handler_fn = handler_fn
+        self.lock = threading.Lock()
+        self.accepted_connections = 0
+        self.requests_handled = 0
+        self.in_flight = 0
+        self.max_in_flight = 0
+        self.closed_connection_event = threading.Event()
+        super().__init__(("127.0.0.1", 0), _KeepAliveHandler)
+
+    def get_request(self):
+        sock, addr = super().get_request()
+        with self.lock:
+            self.accepted_connections += 1
+        return sock, addr
+
+    def shutdown_request(self, request):
+        super().shutdown_request(request)
+        self.closed_connection_event.set()
+
+
+class _KeepAliveHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, format: str, *args: object) -> None:
+        return
+
+    def do_POST(self) -> None:
+        server: _KeepAliveMockServer = self.server  # type: ignore[assignment]
+        length = int(self.headers.get("Content-Length", "0"))
+        payload = json.loads(self.rfile.read(length).decode("utf-8"))
+        prompt = payload.get("messages", [{}])[-1].get("content", "")
+
+        with server.lock:
+            server.requests_handled += 1
+            req_num = server.requests_handled
+            server.in_flight += 1
+            server.max_in_flight = max(server.max_in_flight, server.in_flight)
+        try:
+            status, body_obj, send_close, drop_after = server.handler_fn(prompt, req_num)
+        finally:
+            with server.lock:
+                server.in_flight -= 1
+
+        raw = body_obj if isinstance(body_obj, bytes) else json.dumps(body_obj).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        if send_close:
+            self.send_header("Connection", "close")
+            self.close_connection = True
+        elif drop_after:
+            # Close the socket after responding without telling the client.
+            self.close_connection = True
+        self.end_headers()
+        self.wfile.write(raw)
+        self.wfile.flush()
+
+
+@contextmanager
+def _mock_keepalive_server(handler_fn: Callable[[str, int], tuple[int, dict | bytes, bool, bool]]):
+    server = _KeepAliveMockServer(handler_fn)
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+    thread.start()
+    try:
+        host, port = server.server_address
+        yield server, f"http://{host}:{port}/v1/chat/completions"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def _synthetic_live_cases(count: int) -> list[dict]:
+    return [
+        {
+            "id": f"case-{i:02d}",
+            "title": f"Case {i:02d}",
+            "prompt": f"prompt-{i:02d}",
+            "checks": [{"kind": "exists", "path": "RULES.md"}],
+            "answer": {"require": [f"answer-{i:02d}"], "forbid": ["forbidden-token"]},
+        }
+        for i in range(count)
+    ]
+
+
+def _reply_body(text: str) -> dict:
+    return {"choices": [{"message": {"content": text}}]}
+
+
+def test_parse_args_jobs_default_and_clamping():
+    default_args = fs_runner.parse_args([])
+    assert default_args.jobs == 4
+
+    def handler(prompt: str, _req_num: int):
+        return 200, _reply_body(prompt.replace("prompt-", "answer-")), False, False
+
+    cases = _synthetic_live_cases(3)
+    index = _index(_file("fleet", "RULES.md", "rule\n"))
+    with _mock_keepalive_server(handler) as (server, url):
+        args = fs_runner.parse_args(["--engine-url", url, "--engine-model", "m", "--jobs", "0"])
+        live = fs_runner.run_live(cases, index, args)
+        assert list(live.keys()) == [c["id"] for c in cases]
+        assert all(c.ok for checks in live.values() for c in checks)
+        assert server.accepted_connections == 1
+        assert server.max_in_flight == 1
+
+
+def test_run_live_concurrent_speedup_and_connection_reuse():
+    delay = 0.04
+    cases = _synthetic_live_cases(18)
+    index = _index(_file("fleet", "RULES.md", "rule\n"))
+
+    def handler(prompt: str, _req_num: int):
+        time.sleep(delay)
+        return 200, _reply_body(prompt.replace("prompt-", "answer-")), False, False
+
+    with _mock_keepalive_server(handler) as (serial_srv, serial_url):
+        serial_args = fs_runner.parse_args(["--engine-url", serial_url, "--engine-model", "m", "--jobs", "1"])
+        t0 = time.perf_counter()
+        serial_live = fs_runner.run_live(cases, index, serial_args)
+        serial_elapsed = time.perf_counter() - t0
+        serial_conns = serial_srv.accepted_connections
+
+    with _mock_keepalive_server(handler) as (par_srv, par_url):
+        par_args = fs_runner.parse_args(["--engine-url", par_url, "--engine-model", "m", "--jobs", "6"])
+        t0 = time.perf_counter()
+        par_live = fs_runner.run_live(cases, index, par_args)
+        par_elapsed = time.perf_counter() - t0
+        par_conns = par_srv.accepted_connections
+        max_in_flight = par_srv.max_in_flight
+
+    assert serial_conns == 1
+    assert 1 <= par_conns <= 6
+    assert par_conns < len(cases)
+    assert max_in_flight >= 2
+    assert serial_elapsed / par_elapsed >= 2.5
+    assert list(par_live.keys()) == [c["id"] for c in cases]
+    assert par_live == serial_live
+
+
+def _assert_partial_http_error_results(
+    res: dict[str, list], expected_ids: list[str], failed_ids: set[str]
+) -> None:
+    assert list(res.keys()) == expected_ids
+    for case_id in expected_ids:
+        checks = res[case_id]
+        if case_id in failed_ids:
+            assert len(checks) == 1
+            assert checks[0].kind == "engine"
+            assert checks[0].ok is False
+            assert "HTTP 503" in checks[0].detail
+        else:
+            assert all(check.ok for check in checks)
+
+
+def test_run_live_deterministic_parity_with_partial_http_errors():
+    cases = _synthetic_live_cases(10)
+    index = _index(_file("fleet", "RULES.md", "rule\n"))
+    failing_prompts = {"prompt-02", "prompt-07"}
+
+    def handler(prompt: str, _req_num: int):
+        # Vary latency so out-of-order completion happens under concurrency.
+        case_num = int(prompt.split("-")[1])
+        time.sleep(0.005 * ((10 - case_num) % 4))
+        if prompt in failing_prompts:
+            return 503, {"error": "overloaded"}, False, False
+        return 200, _reply_body(prompt.replace("prompt-", "answer-")), False, False
+
+    with _mock_keepalive_server(handler) as (_srv, url):
+        args_1 = fs_runner.parse_args(["--engine-url", url, "--engine-model", "m", "--jobs", "1"])
+        args_4 = fs_runner.parse_args(["--engine-url", url, "--engine-model", "m", "--jobs", "4"])
+        res_1 = fs_runner.run_live(cases, index, args_1)
+        res_4 = fs_runner.run_live(cases, index, args_4)
+
+    assert res_4 == res_1
+    _assert_partial_http_error_results(res_4, [c["id"] for c in cases], {"case-02", "case-07"})
+
+
+def test_http_connection_pool_recovers_once_from_stale_keepalive_socket():
+    def handler(_prompt: str, req_num: int):
+        # First reply drops the TCP socket silently; second stays open.
+        return 200, _reply_body(f"ok-{req_num}"), False, req_num == 1
+
+    with _mock_keepalive_server(handler) as (server, url):
+        with fs_engine.HttpConnectionPool() as pool:
+            first = fs_engine.complete(url, "m", [{"role": "user", "content": "1"}], transport=pool.post)
+            assert first == "ok-1"
+            assert server.closed_connection_event.wait(timeout=2.0)
+            second = fs_engine.complete(url, "m", [{"role": "user", "content": "2"}], transport=pool.post)
+            assert second == "ok-2"
+        assert server.accepted_connections == 2
+
+
+def test_http_connection_pool_validates_urls():
+    with fs_engine.HttpConnectionPool() as pool:
+        with pytest.raises(ValueError, match="got scheme 'file'"):
+            pool.post("file:///tmp/canary.json", {}, {}, timeout=5)
+        with pytest.raises(ValueError, match="must include a hostname"):
+            pool.post("http:///v1/chat/completions", {}, {}, timeout=5)
+        assert len(pool._all_conns) == 0
+
+
+def test_http_connection_pool_evicts_on_connection_close():
+    def handler(prompt: str, _req_num: int):
+        closing = prompt == "close-me"
+        return 200, _reply_body("closing" if closing else "ok"), closing, False
+
+    with _mock_keepalive_server(handler) as (server, url):
+        with fs_engine.HttpConnectionPool() as pool:
+            first = fs_engine.complete(
+                url, "m", [{"role": "user", "content": "close-me"}], transport=pool.post
+            )
+            assert first == "closing"
+            assert server.accepted_connections == 1
+            second = fs_engine.complete(url, "m", [{"role": "user", "content": "ok"}], transport=pool.post)
+            assert second == "ok"
+            assert server.accepted_connections == 2
+
+
+def test_http_connection_pool_evicts_on_non_2xx():
+    def handler(prompt: str, _req_num: int):
+        if prompt == "fail-me":
+            return 502, {"error": "bad gateway"}, False, False
+        return 200, _reply_body("ok"), False, False
+
+    with _mock_keepalive_server(handler) as (server, url):
+        with fs_engine.HttpConnectionPool() as pool:
+            with pytest.raises(http.client.HTTPException, match="HTTP 502"):
+                fs_engine.complete(url, "m", [{"role": "user", "content": "fail-me"}], transport=pool.post)
+            assert server.accepted_connections == 1
+            assert len(pool._all_conns) == 0
+            reply = fs_engine.complete(url, "m", [{"role": "user", "content": "ok"}], transport=pool.post)
+            assert reply == "ok"
+            assert server.accepted_connections == 2
+
+
+def test_http_connection_pool_evicts_on_malformed_json():
+    def handler(prompt: str, _req_num: int):
+        if prompt == "bad-json":
+            return 200, b"{not-json", False, False
+        return 200, _reply_body("ok"), False, False
+
+    with _mock_keepalive_server(handler) as (server, url):
+        with fs_engine.HttpConnectionPool() as pool:
+            with pytest.raises(json.JSONDecodeError):
+                fs_engine.complete(url, "m", [{"role": "user", "content": "bad-json"}], transport=pool.post)
+            assert server.accepted_connections == 1
+            assert len(pool._all_conns) == 0
+            reply = fs_engine.complete(url, "m", [{"role": "user", "content": "ok"}], transport=pool.post)
+            assert reply == "ok"
+            assert server.accepted_connections == 2
+
+
+def test_http_connection_pool_closes_all_connections_cleanly_on_exit():
+    def handler(_prompt: str, _req_num: int):
+        return 200, _reply_body("ok"), False, False
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", ResourceWarning)
+        with _mock_keepalive_server(handler) as (_server, url):
+            cases = _synthetic_live_cases(8)
+            index = _index(_file("fleet", "RULES.md", "rule\n"))
+            args = fs_runner.parse_args(["--engine-url", url, "--engine-model", "m", "--jobs", "4"])
+            fs_runner.run_live(cases, index, args)
+
+            # Also verify cleanup when an exception exits the pool context.
+            pool = fs_engine.HttpConnectionPool()
+            with pytest.raises(RuntimeError, match="boom"):
+                with pool:
+                    pool.post(url, {"messages": [{"role": "user", "content": "x"}]}, {}, timeout=5)
+                    assert len(pool._all_conns) == 1
+                    raise RuntimeError("boom")
+            assert len(pool._all_conns) == 0
+        gc.collect()
+
+    resource_warnings = [w for w in caught if issubclass(w.category, ResourceWarning)]
+    assert resource_warnings == []
+
+
+def test_http_connection_pool_logs_close_errors_at_debug(caplog):
+    closed: list[str] = []
+
+    class _FlakyConn:
+        def __init__(self, name: str, fail: bool) -> None:
+            self.name = name
+            self.fail = fail
+
+        def close(self) -> None:
+            closed.append(self.name)
+            if self.fail:
+                raise OSError("socket already closed")
+
+    pool = fs_engine.HttpConnectionPool()
+    evict_conn = _FlakyConn("evict", fail=True)
+    bad_conn = _FlakyConn("bad", fail=True)
+    good_conn = _FlakyConn("good", fail=False)
+    conns: dict[fs_engine._PoolKey, object] = {("http", "127.0.0.1", 80, 5): evict_conn}
+    pool._all_conns.update([evict_conn, bad_conn, good_conn])  # type: ignore[arg-type]
+
+    with caplog.at_level(logging.DEBUG, logger=fs_engine.__name__):
+        pool._evict(conns, ("http", "127.0.0.1", 80, 5), evict_conn)  # type: ignore[arg-type]
+        pool.close()
+
+    assert set(closed) == {"evict", "bad", "good"}
+    assert len(caplog.records) == 2
+    assert all("ignoring error closing pooled HTTP connection" in r.message for r in caplog.records)
