@@ -43,6 +43,7 @@ dev = [
 pythonpath = ["suites/nutrition", "suites/nutrition/scripts", "suites/spark_serving", "suites/agentic_coding", "suites/review_quality", "suites/persona_chat", "suites/loom_lanes", "suites/lane_review", "suites/loom_gates", "suites/pr_review", "suites/fleet_steering", "tools"]
 testpaths = ["tests"]
 addopts = "-q"
+markers = ["integration: subprocess, socket, or sandbox integration tests"]
 
 [tool.ruff]
 line-length = 110

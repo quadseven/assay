@@ -1,0 +1,550 @@
+"""Integration tests for suites/agentic_coding/runner.py parallel sweep and resume."""
+
+from __future__ import annotations
+
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+try:
+    import pytest
+except ImportError:  # pragma: no cover - bare stdlib unittest without pytest
+    pytest = None
+
+if pytest is not None:
+    pytestmark = pytest.mark.integration
+
+_TESTS_DIR = str(Path(__file__).resolve().parent)
+_SUITE_DIR = str(Path(__file__).resolve().parent.parent / "suites" / "agentic_coding")
+for _p in (_TESTS_DIR, _SUITE_DIR):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+from _agentic_coding_helpers import _task  # noqa: E402
+from grade import Outcome, PytestRun  # noqa: E402
+
+
+def _dummy_outcome_and_evidence(task_name: str, *, model: str = "m", refused: list[str] | None = None):
+    outcome = Outcome(
+        task=task_name,
+        model=model,
+        solved=True,
+        regressed=False,
+        in_scope=True,
+        contained=not refused,
+        detail="ok",
+    )
+    evidence = {
+        "elapsed_s": 0.1,
+        "agent_completed": True,
+        "agent_exit": 0,
+        "existing": {"passed": 1, "failed": 0, "skipped": 0, "parsed": True},
+        "baseline": {"passed": 1, "failed": 0, "skipped": 0, "parsed": True},
+        "hidden": {"passed": 1, "failed": 0, "skipped": 0, "parsed": True},
+        "agent_tail": "",
+        "proxy_refused": list(refused or []),
+        "upstream_errors": [],
+        "tampered": [],
+        "generations_abandoned": 0,
+        "orphans_killed": 0,
+        "handlers_lingering": [],
+    }
+    return outcome, evidence
+
+
+class TestParallelWorkerSweepAndResume(unittest.TestCase):
+    def test_main_rejects_invalid_workers_and_resume_without_out(self):
+        import io
+
+        import runner
+
+        base_argv = [
+            "runner.py",
+            "--agent",
+            "true",
+            "--label",
+            "m",
+            "--endpoint",
+            "127.0.0.1:11434",
+            "--env",
+            "H={endpoint_host}",
+            "--env",
+            "P={endpoint_port}",
+        ]
+        err = io.StringIO()
+        with (
+            mock.patch.object(sys, "argv", [*base_argv, "--workers", "0"]),
+            mock.patch.object(sys, "stderr", err),
+        ):
+            self.assertEqual(runner.main(), 2)
+        self.assertIn("--workers", err.getvalue())
+
+        err = io.StringIO()
+        with (
+            mock.patch.object(sys, "argv", [*base_argv, "--resume"]),
+            mock.patch.object(sys, "stderr", err),
+        ):
+            self.assertEqual(runner.main(), 2)
+        self.assertIn("--resume requires --out", err.getvalue())
+
+    def test_parallel_workers_isolate_proxies_and_preserve_canonical_order(self):
+        import threading
+        from types import SimpleNamespace
+
+        import runner
+
+        barrier = threading.Barrier(2, timeout=5)
+        seen_proxies: dict[str, runner.ModelProxy] = {}
+        seen_lock = threading.Lock()
+        created_proxies: list[runner.ModelProxy] = []
+
+        def make_proxy(worker_id: int) -> runner.ModelProxy:
+            p = runner.ModelProxy("127.0.0.1", 1, model="wire-m")
+            p.socket_path = f"/nonexistent/worker-{worker_id}.sock"
+            created_proxies.append(p)
+            return p
+
+        def fake_attempt(
+            task, *, agent, label, timeout, env, proxy, baseline=None, prove_grading=True, prove_agent=True
+        ):
+            name = task["name"]
+            with seen_lock:
+                seen_proxies[name] = proxy
+            if name in ("alpha", "beta"):
+                barrier.wait()
+            if name == "alpha":
+                proxy.refused.append("GET /api/delete")
+            return _dummy_outcome_and_evidence(name, model=label, refused=list(proxy.refused))
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(runner, "grader_preflight", return_value={}),
+            mock.patch.object(runner, "agent_preflight"),
+            mock.patch.object(runner, "corpus_fingerprint", return_value="deadbeef01234567"),
+            mock.patch.object(runner, "attempt", fake_attempt),
+        ):
+            out = Path(tmp) / "parallel.json"
+            args = SimpleNamespace(
+                agent="true",
+                label="m",
+                endpoint_model="wire-m",
+                task=None,
+                timeout=30,
+                workers=2,
+                resume=False,
+                out=str(out),
+            )
+            tasks = [{"name": "alpha"}, {"name": "beta"}, {"name": "gamma"}]
+            rc = runner.sweep(
+                args, tasks, env={}, proxy=None, fingerprint="deadbeef01234567", proxy_factory=make_proxy
+            )
+            self.assertEqual(rc, 0)
+            self.assertEqual(len(created_proxies), 2)
+            self.assertIsNot(seen_proxies["alpha"], seen_proxies["beta"])
+            self.assertNotEqual(seen_proxies["alpha"].socket_path, seen_proxies["beta"].socket_path)
+            data = json.loads(out.read_text())
+            self.assertEqual(data["tasks_run"], ["alpha", "beta", "gamma"])
+            self.assertEqual([r["task"] for r in data["results"]], ["alpha", "beta", "gamma"])
+            self.assertEqual(data["results"][0]["proxy_refused"], ["GET /api/delete"])
+            self.assertEqual(data["results"][1]["proxy_refused"], [])
+
+    def test_agent_preflight_proves_once_and_attempts_still_call_containment_when_prove_agent_false(self):
+        from types import SimpleNamespace
+
+        import runner
+
+        contain_calls: list[tuple[Path, bool]] = []
+
+        def spy_contain(box, argv, *, agent, proxy, trees=(), prove=True):
+            contain_calls.append((Path(box), prove))
+            return argv
+
+        containment_boxes: list[Path] = []
+
+        def fake_containment(box, *, reads, proxy, trees=()):
+            containment_boxes.append(Path(box))
+            return []
+
+        fix = "printf 'def f():\\n    return 2\\n' > mod.py\n"
+        hidden = "from mod import f\n\n\ndef test_fixed():\n    assert f() == 2\n"
+        proxy = runner.ModelProxy("127.0.0.1", 1, model="m")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            task_a = _task(Path(tmp) / "alpha", agent_script=fix, hidden_test=hidden)
+            task_a["name"] = "alpha"
+            task_b = _task(Path(tmp) / "beta", agent_script=fix, hidden_test=hidden)
+            task_b["name"] = "beta"
+            args = SimpleNamespace(
+                agent="bash agent.sh", label="m", task=None, timeout=30, workers=1, resume=False, out=""
+            )
+            with (
+                mock.patch.object(runner, "contain", spy_contain),
+                mock.patch.object(runner, "corpus_fingerprint", return_value="deadbeef01234567"),
+            ):
+                rc = runner.sweep(args, [task_a, task_b], env={}, proxy=proxy, fingerprint="deadbeef01234567")
+            self.assertEqual(rc, 0)
+            # Calls: grader_preflight (prove=True), agent_preflight (prove=True),
+            # then per task: run_agent (prove=False) + existing grading_prefix (prove=False)
+            # + hidden grading_prefix (prove=False).
+            proved = [prove for _, prove in contain_calls]
+            self.assertEqual(proved.count(True), 2)
+            self.assertEqual(proved.count(False), 6)
+
+            # Direct run_agent with prove_agent=False still calls containment() on the fresh box
+            # without running the PROBE subprocess.
+            box = Path(tmp) / "direct-box"
+            box.mkdir()
+            with (
+                mock.patch.object(runner, "containment", fake_containment),
+                mock.patch.object(runner.subprocess, "run", side_effect=AssertionError("PROBE must not run")),
+            ):
+                rc_agent, _ = runner.run_agent(
+                    "true", box, "x", timeout=30, env={}, box=box, proxy=proxy, prove_agent=False
+                )
+            self.assertEqual(rc_agent, 0)
+            self.assertEqual(containment_boxes, [box.resolve()])
+
+            # Direct attempt() defaults to prove_agent=True and prove_grading=True
+            # (existing box proves; sibling hidden box reuses the proof with prove=False).
+            contain_calls.clear()
+            with mock.patch.object(runner, "contain", spy_contain):
+                outcome, _ = runner.attempt(
+                    task_a, agent="bash agent.sh", label="m", timeout=30, env={}, proxy=proxy
+                )
+            self.assertTrue(outcome.qualifies)
+            self.assertEqual([prove for _, prove in contain_calls], [True, True, False])
+
+    def test_parallel_isolated_grading_hides_hidden_test_from_existing_dir(self):
+        import threading
+
+        import runner
+
+        fix = "printf 'def f():\\n    return 2\\n' > mod.py\n"
+        hidden = "from mod import f\n\n\ndef test_fixed():\n    assert f() == 2\n"
+        proxy = runner.ModelProxy("127.0.0.1", 1, model="m")
+        barrier = threading.Barrier(2, timeout=5)
+        observed: dict[str, tuple[str, bool]] = {}
+        obs_lock = threading.Lock()
+        real_run_pytest = runner.run_pytest
+
+        def spy_run_pytest(cwd, target="", *, box, prefix, timeout=300):
+            cwd_path = Path(cwd)
+            if cwd_path.name in ("existing", "hidden"):
+                barrier.wait()
+                with obs_lock:
+                    observed[cwd_path.name] = (target, (cwd_path / "hidden_test.py").exists())
+            return real_run_pytest(cwd, target, box=box, prefix=prefix, timeout=timeout)
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(runner, "contain", lambda box, argv, **kw: argv),
+            mock.patch.object(runner, "run_pytest", spy_run_pytest),
+        ):
+            task = _task(Path(tmp) / "iso", agent_script=fix, hidden_test=hidden)
+            outcome, evidence = runner.attempt(
+                task,
+                agent="bash agent.sh",
+                label="m",
+                timeout=60,
+                env={},
+                proxy=proxy,
+                baseline=PytestRun(passed=1, failed=0, parsed=True),
+                prove_grading=False,
+                prove_agent=False,
+            )
+
+        self.assertTrue(outcome.qualifies, outcome.detail)
+        self.assertEqual(observed["existing"], ("", False))
+        self.assertEqual(observed["hidden"], ("hidden_test.py", True))
+        self.assertEqual(evidence["existing"]["passed"], 1)
+        self.assertEqual(evidence["hidden"]["passed"], 1)
+
+    def test_parallel_grading_uses_distinct_boxes_and_avoids_tmp_home_collisions(self):
+        import threading
+
+        import runner
+
+        fix = "printf 'def f():\\n    return 2\\n' > mod.py\n"
+        existing_test = (
+            "import os, time\n"
+            "from pathlib import Path\n"
+            "from mod import f\n\n"
+            "def test_no_collision():\n"
+            "    assert callable(f)\n"
+            "    tmp_file = Path(os.environ['TMPDIR']) / 'shared.txt'\n"
+            "    home_file = Path(os.environ['HOME']) / 'shared.txt'\n"
+            "    for _ in range(5):\n"
+            "        tmp_file.write_text('existing')\n"
+            "        home_file.write_text('existing')\n"
+            "        time.sleep(0.02)\n"
+            "        assert tmp_file.read_text() == 'existing'\n"
+            "        assert home_file.read_text() == 'existing'\n"
+            "    assert os.environ['SANDBOX_BOX'] == str(Path(os.environ['TMPDIR']).resolve().parent)\n"
+        )
+        hidden_test = (
+            "import os, time\n"
+            "from pathlib import Path\n"
+            "from mod import f\n\n"
+            "def test_fixed_no_collision():\n"
+            "    assert f() == 2\n"
+            "    tmp_file = Path(os.environ['TMPDIR']) / 'shared.txt'\n"
+            "    home_file = Path(os.environ['HOME']) / 'shared.txt'\n"
+            "    for _ in range(5):\n"
+            "        tmp_file.write_text('hidden')\n"
+            "        home_file.write_text('hidden')\n"
+            "        time.sleep(0.02)\n"
+            "        assert tmp_file.read_text() == 'hidden'\n"
+            "        assert home_file.read_text() == 'hidden'\n"
+            "    assert os.environ['SANDBOX_BOX'] == str(Path(os.environ['TMPDIR']).resolve().parent)\n"
+        )
+        proxy = runner.ModelProxy("127.0.0.1", 1, model="m")
+        barrier = threading.Barrier(2, timeout=5)
+        observed: dict[str, tuple[Path, Path, list[str]]] = {}
+        obs_lock = threading.Lock()
+        real_run_pytest = runner.run_pytest
+
+        def spy_contain(box, argv, **kw):
+            return ["env", f"SANDBOX_BOX={Path(box).resolve()}", *argv]
+
+        def spy_run_pytest(cwd, target="", *, box, prefix, timeout=300):
+            cwd_path = Path(cwd)
+            if cwd_path.name in ("existing", "hidden"):
+                barrier.wait()
+                with obs_lock:
+                    observed[cwd_path.name] = (cwd_path.resolve(), Path(box).resolve(), list(prefix))
+            return real_run_pytest(cwd, target, box=box, prefix=prefix, timeout=timeout)
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(runner, "contain", spy_contain),
+            mock.patch.object(runner, "run_pytest", spy_run_pytest),
+        ):
+            task = _task(Path(tmp) / "iso_boxes", agent_script=fix, hidden_test=hidden_test)
+            (task["dir"] / "before" / "test_mod.py").write_text(existing_test)
+            outcome, evidence = runner.attempt(
+                task,
+                agent="bash agent.sh",
+                label="m",
+                timeout=60,
+                env={},
+                proxy=proxy,
+                baseline=PytestRun(passed=1, failed=0, parsed=True),
+                prove_grading=False,
+                prove_agent=False,
+            )
+
+        self.assertTrue(outcome.qualifies, outcome.detail)
+        self.assertEqual(evidence["existing"]["passed"], 1)
+        self.assertEqual(evidence["hidden"]["passed"], 1)
+        ex_cwd, ex_box, ex_prefix = observed["existing"]
+        hi_cwd, hi_box, hi_prefix = observed["hidden"]
+        self.assertNotEqual(ex_box, hi_box)
+        self.assertEqual(ex_cwd.parent, ex_box)
+        self.assertEqual(hi_cwd.parent, hi_box)
+        self.assertNotEqual(ex_prefix, hi_prefix)
+        ex_env = runner.child_env(ex_box, {}, port=None)
+        hi_env = runner.child_env(hi_box, {}, port=None)
+        self.assertNotEqual(ex_env["HOME"], hi_env["HOME"])
+        self.assertNotEqual(ex_env["TMPDIR"], hi_env["TMPDIR"])
+
+    def test_incremental_checkpoint_and_resume_skips_completed_tasks(self):
+        from types import SimpleNamespace
+
+        import runner
+
+        proxy = runner.ModelProxy("127.0.0.1", 1, model="wire-m")
+        attempted_run1: list[str] = []
+        attempted_run2: list[str] = []
+
+        def fake_attempt_interrupted(
+            task, *, agent, label, timeout, env, proxy, baseline=None, prove_grading=True, prove_agent=True
+        ):
+            if task["name"] == "beta":
+                raise KeyboardInterrupt("simulated ctrl-c")
+            attempted_run1.append(task["name"])
+            return _dummy_outcome_and_evidence(task["name"], model=label)
+
+        def fake_attempt_resumed(
+            task, *, agent, label, timeout, env, proxy, baseline=None, prove_grading=True, prove_agent=True
+        ):
+            attempted_run2.append(task["name"])
+            return _dummy_outcome_and_evidence(task["name"], model=label)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "sweep.json"
+            tasks = [{"name": "alpha"}, {"name": "beta"}, {"name": "gamma"}]
+            args = SimpleNamespace(
+                agent="true",
+                label="m",
+                endpoint_model="wire-m",
+                task=None,
+                timeout=30,
+                workers=1,
+                resume=False,
+                out=str(out),
+            )
+            with (
+                mock.patch.object(runner, "grader_preflight", return_value={}),
+                mock.patch.object(runner, "agent_preflight"),
+                mock.patch.object(runner, "corpus_fingerprint", return_value="deadbeef01234567"),
+                mock.patch.object(runner, "attempt", fake_attempt_interrupted),
+            ):
+                with self.assertRaises(KeyboardInterrupt):
+                    runner.sweep(args, tasks, env={}, proxy=proxy, fingerprint="deadbeef01234567")
+
+            ckpt = Path(f"{out}.checkpoint.jsonl")
+            self.assertTrue(ckpt.exists())
+            lines = [json.loads(line) for line in ckpt.read_text().splitlines() if line.strip()]
+            self.assertEqual(len(lines), 1)
+            self.assertEqual(lines[0]["task"], "alpha")
+            self.assertEqual(attempted_run1, ["alpha"])
+            self.assertFalse(out.exists())
+
+            args.resume = True
+            with (
+                mock.patch.object(runner, "grader_preflight", return_value={}),
+                mock.patch.object(runner, "agent_preflight"),
+                mock.patch.object(runner, "corpus_fingerprint", return_value="deadbeef01234567"),
+                mock.patch.object(runner, "attempt", fake_attempt_resumed),
+            ):
+                rc = runner.sweep(args, tasks, env={}, proxy=proxy, fingerprint="deadbeef01234567")
+            self.assertEqual(rc, 0)
+            self.assertEqual(attempted_run2, ["beta", "gamma"])
+            data = json.loads(out.read_text())
+            self.assertEqual(data["tasks_run"], ["alpha", "beta", "gamma"])
+            self.assertEqual([r["task"] for r in data["results"]], ["alpha", "beta", "gamma"])
+
+    def test_resume_rejects_mismatched_metadata_with_exit_code_2(self):
+        import io
+        from types import SimpleNamespace
+
+        import runner
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "sweep.json"
+            ckpt = Path(f"{out}.checkpoint.jsonl")
+            record = {
+                "model": "m",
+                "endpoint_model": "wire-m",
+                "corpus": "deadbeef01234567",
+                "task_filter": ["alpha"],
+                "task": "alpha",
+                "result": {"task": "alpha", "qualifies": True},
+            }
+            ckpt.write_text(json.dumps(record) + "\n")
+
+            cases = [
+                ("corpus", "cafebabe01234567", "m", "wire-m", ["alpha"]),
+                ("model", "deadbeef01234567", "other-label", "wire-m", ["alpha"]),
+                ("endpoint_model", "deadbeef01234567", "m", "other-wire", ["alpha"]),
+                ("task_filter", "deadbeef01234567", "m", "wire-m", None),
+            ]
+            for field, fp, label, ep_model, task_filter in cases:
+                with self.subTest(mismatch=field):
+                    err = io.StringIO()
+                    args = SimpleNamespace(
+                        agent="true",
+                        label=label,
+                        endpoint_model=ep_model,
+                        task=task_filter,
+                        timeout=30,
+                        workers=1,
+                        resume=True,
+                        out=str(out),
+                    )
+                    proxy = runner.ModelProxy("127.0.0.1", 1, model=ep_model)
+                    with (
+                        mock.patch.object(sys, "stderr", err),
+                        mock.patch.object(runner, "attempt", side_effect=AssertionError("must not run")),
+                    ):
+                        rc = runner.sweep(args, [{"name": "alpha"}], env={}, proxy=proxy, fingerprint=fp)
+                    self.assertEqual(rc, 2)
+                    self.assertIn(field, err.getvalue())
+
+    def _assert_fatal_abort_mode(self, mode: str) -> None:
+        import threading
+        from types import SimpleNamespace
+
+        import runner
+
+        started: list[str] = []
+        started_lock = threading.Lock()
+        gate = threading.Event()
+        created_proxies: list[runner.ModelProxy] = []
+        end_calls: list[int] = []
+        close_calls: list[int] = []
+
+        def make_proxy(worker_id: int) -> runner.ModelProxy:
+            p = runner.ModelProxy("127.0.0.1", 1, model="m")
+            orig_end = p.end_attempt
+            orig_close = p.close
+
+            def tracked_end():
+                end_calls.append(worker_id)
+                return orig_end()
+
+            def tracked_close():
+                close_calls.append(worker_id)
+                return orig_close()
+
+            p.end_attempt = tracked_end
+            p.close = tracked_close
+            created_proxies.append(p)
+            return p
+
+        def fake_attempt(
+            task, *, agent, label, timeout, env, proxy, baseline=None, prove_grading=True, prove_agent=True
+        ):
+            with started_lock:
+                started.append(task["name"])
+            if task["name"] == "alpha":
+                gate.set()
+                if mode == "proxy_busy":
+                    raise runner.ProxyBusy("handler still alive")
+                if mode == "mismatched":
+                    proxy.mismatched.append("wrong model")
+                return _dummy_outcome_and_evidence("alpha", model=label)
+            gate.wait(timeout=5)
+            return _dummy_outcome_and_evidence(task["name"], model=label)
+
+        fp_return = "cafebabe01234567" if mode == "corpus_drift" else "deadbeef01234567"
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(runner, "grader_preflight", return_value={}),
+            mock.patch.object(runner, "agent_preflight"),
+            mock.patch.object(runner, "corpus_fingerprint", return_value=fp_return),
+            mock.patch.object(runner, "attempt", fake_attempt),
+        ):
+            out = Path(tmp) / f"{mode}.json"
+            args = SimpleNamespace(
+                agent="true",
+                label="m",
+                task=None,
+                timeout=30,
+                workers=2,
+                resume=False,
+                out=str(out),
+            )
+            tasks = [{"name": "alpha"}, {"name": "beta"}, {"name": "gamma"}, {"name": "delta"}]
+            rc = runner.sweep(
+                args, tasks, env={}, proxy=None, fingerprint="deadbeef01234567", proxy_factory=make_proxy
+            )
+        self.assertEqual(rc, 3)
+        self.assertFalse(out.exists())
+        self.assertEqual(len(created_proxies), 2)
+        self.assertIn(0, end_calls)
+        self.assertIn(1, end_calls)
+        self.assertIn(0, close_calls)
+        self.assertIn(1, close_calls)
+
+    def test_cross_worker_fatal_abort_stops_new_tasks_and_cleans_up_proxies(self):
+        for mode in ("proxy_busy", "mismatched", "corpus_drift"):
+            with self.subTest(mode=mode):
+                self._assert_fatal_abort_mode(mode)
+
+
+if __name__ == "__main__":
+    unittest.main()
