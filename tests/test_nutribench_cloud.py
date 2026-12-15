@@ -6,9 +6,11 @@ import json
 import math
 import sys
 import threading
+import time
 import types
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
+import httpx
 import nutribench_core as core
 import nutribench_judge as judge
 import nutribench_provider as provider_mod
@@ -31,6 +33,7 @@ class _FakeResponse:
 class _RecordingClient:
     def __init__(self, contents: list[str] | None = None) -> None:
         self._contents = list(contents or ['{"energy": 400, "protein": 30, "carb": 40, "fat": 12}'])
+        self._lock = threading.Lock()
         self.calls: list[dict] = []
         self.closed = False
 
@@ -39,8 +42,9 @@ class _RecordingClient:
         return self.closed
 
     def post(self, url: str, *, headers: dict, json: dict, timeout: float) -> _FakeResponse:
-        idx = min(len(self.calls), len(self._contents) - 1)
-        self.calls.append({"url": url, "headers": headers, "json": json, "timeout": timeout})
+        with self._lock:
+            idx = min(len(self.calls), len(self._contents) - 1)
+            self.calls.append({"url": url, "headers": headers, "json": json, "timeout": timeout})
         return _FakeResponse(self._contents[idx])
 
     def close(self) -> None:
@@ -125,8 +129,10 @@ def test_cloud_generate_uses_shared_client_and_closes_cleanly(monkeypatch):
 
 def test_cloud_runner_main_reuses_one_client_and_closes_on_exit(monkeypatch, capsys):
     created: list[_RecordingClient] = []
+    client_kwargs: list[dict] = []
 
-    def make_client() -> _RecordingClient:
+    def make_client(*args, **kwargs) -> _RecordingClient:
+        client_kwargs.append(kwargs)
         c = _RecordingClient()
         created.append(c)
         return c
@@ -149,6 +155,10 @@ def test_cloud_runner_main_reuses_one_client_and_closes_on_exit(monkeypatch, cap
     assert len(created) == 1
     assert len(created[0].calls) == 3
     assert created[0].closed is True
+    limits = client_kwargs[0]["limits"]
+    assert isinstance(limits, httpx.Limits)
+    assert limits.max_connections == 100
+    assert limits.max_keepalive_connections == 20
     assert "parse rate: 100.0%  (3/3)" in capsys.readouterr().out
 
 
@@ -744,16 +754,19 @@ def test_cloud_runner_pass_rate_denominator_matches_judge_with_parse_failures(mo
     raw_outputs = ["not valid json"] * 8 + ['{"energy": 400, "protein": 30, "carb": 40, "fat": 12}'] * 2
 
     class _PerRowClient(_RecordingClient):
-        def __init__(self, row_outputs: list[str]) -> None:
-            # Each parse-fail triggers 1 retry (2 calls), each valid row takes 1 call.
-            expanded: list[str] = []
-            for item in row_outputs:
-                expanded.append(item)
-                if item == "not valid json":
-                    expanded.append(item)
-            super().__init__(contents=expanded)
+        def __init__(self, outputs_by_meal: dict[str, str]) -> None:
+            super().__init__()
+            self._outputs_by_meal = outputs_by_meal
 
-    monkeypatch.setattr(cloud_runner.httpx, "Client", lambda: _PerRowClient(raw_outputs))
+        def post(self, url: str, *, headers: dict, json: dict, timeout: float) -> _FakeResponse:
+            with self._lock:
+                self.calls.append({"url": url, "headers": headers, "json": json, "timeout": timeout})
+            user_content = json["messages"][-1]["content"]
+            meal = user_content.split("Meal description:\n", 1)[1].split("\n\nReturn", 1)[0]
+            return _FakeResponse(self._outputs_by_meal[meal])
+
+    outputs_by_meal = {row["meal_description"]: raw for row, raw in zip(rows, raw_outputs, strict=True)}
+    monkeypatch.setattr(cloud_runner.httpx, "Client", lambda *args, **kwargs: _PerRowClient(outputs_by_meal))
     monkeypatch.setenv("OPENAI_API_KEY", "example-auth")
     monkeypatch.setattr(cloud_runner, "load_split", lambda split, max_rows: rows)
     monkeypatch.setattr(
@@ -796,12 +809,12 @@ def test_cloud_runner_handles_negative_zero_target_and_bad_axis_values_without_c
         {"energy": math.nan, "protein": math.inf, "carb": 35.0, "fat": 10.0},
     ]
 
-    idx = {"n": 0}
+    outputs_by_meal = {
+        row["meal_description"]: out_dict for row, out_dict in zip(rows, parsed_outputs, strict=True)
+    }
 
     def fake_cloud_generate(**kwargs):
-        out_dict = parsed_outputs[idx["n"]]
-        idx["n"] += 1
-        return out_dict, 0.25, "stub"
+        return outputs_by_meal[kwargs["meal_description"]], 0.25, "stub"
 
     monkeypatch.setattr(cloud_runner, "cloud_generate", fake_cloud_generate)
     monkeypatch.setenv("OPENAI_API_KEY", "example-auth")
@@ -918,3 +931,323 @@ def test_provider_call_api_returns_error_for_oversized_meal_description(monkeypa
     assert "error" in res
     assert "meal_description" in res["error"]
     assert client.calls == []
+
+
+def _sample_rows(count: int) -> list[dict]:
+    return [
+        {
+            "meal_description": f"meal {i}",
+            "energy": 100.0 * (i + 1),
+            "protein": 10.0 * (i + 1),
+            "carb": 20.0 * (i + 1),
+            "fat": 5.0 * (i + 1),
+        }
+        for i in range(count)
+    ]
+
+
+def test_cloud_runner_concurrency_bounds_in_flight_requests(monkeypatch, capsys):
+    rows = _sample_rows(9)
+    lock = threading.Lock()
+    in_flight = 0
+    max_in_flight = 0
+    first_wave = threading.Barrier(3, timeout=5)
+
+    def fake_cloud_generate(**kwargs):
+        nonlocal in_flight, max_in_flight
+        idx = int(kwargs["meal_description"].split()[1])
+        with lock:
+            in_flight += 1
+            max_in_flight = max(max_in_flight, in_flight)
+        if idx < 3:
+            first_wave.wait()
+        time.sleep(0.01)
+        with lock:
+            in_flight -= 1
+        return {"energy": 400, "protein": 30, "carb": 40, "fat": 12}, 0.1, "stub"
+
+    monkeypatch.setattr(cloud_runner, "cloud_generate", fake_cloud_generate)
+    monkeypatch.setattr(cloud_runner.httpx, "Client", lambda *args, **kwargs: _RecordingClient())
+    monkeypatch.setenv("OPENAI_API_KEY", "example-auth")
+    monkeypatch.setattr(cloud_runner, "load_split", lambda split, max_rows: rows)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["nutribench_runner_cloud.py", "--provider", "openai", "--max-rows", "9", "--concurrency", "3"],
+    )
+
+    assert cloud_runner.main() == 0
+    assert 1 < max_in_flight <= 3
+    assert "parse rate: 100.0%  (9/9)" in capsys.readouterr().out
+
+
+def test_cloud_runner_scales_httpx_limits_for_high_concurrency(monkeypatch):
+    seen_limits: list[httpx.Limits] = []
+
+    def make_client(*args, **kwargs) -> _RecordingClient:
+        seen_limits.append(kwargs["limits"])
+        return _RecordingClient()
+
+    monkeypatch.setattr(cloud_runner.httpx, "Client", make_client)
+    monkeypatch.setenv("OPENAI_API_KEY", "example-auth")
+    monkeypatch.setattr(cloud_runner, "load_split", lambda split, max_rows: _sample_rows(2))
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["nutribench_runner_cloud.py", "--provider", "openai", "--max-rows", "2", "--concurrency", "150"],
+    )
+
+    assert cloud_runner.main() == 0
+    assert len(seen_limits) == 1
+    assert seen_limits[0].max_connections == 150
+    assert seen_limits[0].max_keepalive_connections == 150
+
+
+def test_cloud_runner_preserves_row_order_when_later_rows_finish_first(monkeypatch, capsys):
+    rows = _sample_rows(4)
+    wait_for = {0: threading.Event(), 1: threading.Event()}
+    signal_on = {3: wait_for[0], 2: wait_for[1]}
+    completion_order: list[str] = []
+    order_lock = threading.Lock()
+    enforce_reverse = False
+
+    def fake_cloud_generate(**kwargs):
+        meal = kwargs["meal_description"]
+        idx = int(meal.split()[1])
+        if enforce_reverse and idx in wait_for:
+            assert wait_for[idx].wait(timeout=5)
+        scale = idx + 1
+        parsed = {"energy": 100.0 * scale, "protein": 10.0 * scale, "carb": 20.0 * scale, "fat": 5.0 * scale}
+        with order_lock:
+            completion_order.append(meal)
+        if enforce_reverse and idx in signal_on:
+            signal_on[idx].set()
+        return parsed, 0.1 * scale, "stub"
+
+    monkeypatch.setattr(cloud_runner, "cloud_generate", fake_cloud_generate)
+    monkeypatch.setattr(cloud_runner.httpx, "Client", lambda *args, **kwargs: _RecordingClient())
+    monkeypatch.setenv("OPENAI_API_KEY", "example-auth")
+    monkeypatch.setattr(cloud_runner, "load_split", lambda split, max_rows: rows)
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["nutribench_runner_cloud.py", "--provider", "openai", "--max-rows", "4", "--concurrency", "1"],
+    )
+    assert cloud_runner.main() == 0
+    serial_out = capsys.readouterr().out
+
+    completion_order.clear()
+    enforce_reverse = True
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["nutribench_runner_cloud.py", "--provider", "openai", "--max-rows", "4", "--concurrency", "4"],
+    )
+    assert cloud_runner.main() == 0
+    concurrent_out = capsys.readouterr().out
+
+    assert completion_order.index("meal 3") < completion_order.index("meal 0")
+    assert completion_order.index("meal 2") < completion_order.index("meal 1")
+    assert concurrent_out == serial_out
+
+
+def test_cloud_runner_concurrency_one_runs_serially_without_thread_pool(monkeypatch, capsys):
+    main_tid = threading.get_ident()
+    seen_tids: list[int] = []
+
+    def forbid_pool(*args, **kwargs):
+        raise AssertionError("ThreadPoolExecutor must not be created when --concurrency 1")
+
+    def fake_cloud_generate(**kwargs):
+        seen_tids.append(threading.get_ident())
+        return {"energy": 100, "protein": 10, "carb": 20, "fat": 5}, 0.1, "stub"
+
+    monkeypatch.setattr(cloud_runner, "ThreadPoolExecutor", forbid_pool)
+    monkeypatch.setattr(cloud_runner, "cloud_generate", fake_cloud_generate)
+    monkeypatch.setattr(cloud_runner.httpx, "Client", lambda *args, **kwargs: _RecordingClient())
+    monkeypatch.setenv("OPENAI_API_KEY", "example-auth")
+    monkeypatch.setattr(cloud_runner, "load_split", lambda split, max_rows: _sample_rows(3))
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["nutribench_runner_cloud.py", "--provider", "openai", "--max-rows", "3", "--concurrency", "1"],
+    )
+
+    assert cloud_runner.main() == 0
+    assert seen_tids == [main_tid, main_tid, main_tid]
+    assert "parse rate: 100.0%  (3/3)" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("bad_value", ["0", "-1"])
+def test_cloud_runner_rejects_invalid_concurrency(monkeypatch, capsys, bad_value):
+    load_called = False
+
+    def fail_load_split(*args, **kwargs):
+        nonlocal load_called
+        load_called = True
+        return []
+
+    monkeypatch.setattr(cloud_runner, "load_split", fail_load_split)
+    monkeypatch.setenv("OPENAI_API_KEY", "example-auth")
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["nutribench_runner_cloud.py", "--provider", "openai", "--concurrency", bad_value],
+    )
+
+    with pytest.raises(SystemExit) as exc_info:
+        cloud_runner.main()
+
+    assert exc_info.value.code == 2
+    assert "--concurrency" in capsys.readouterr().err
+    assert load_called is False
+
+
+def test_cloud_runner_handles_empty_rows_with_concurrency(monkeypatch, capsys):
+    def forbid_pool(*args, **kwargs):
+        raise AssertionError("ThreadPoolExecutor must not be created for empty rows")
+
+    monkeypatch.setattr(cloud_runner, "ThreadPoolExecutor", forbid_pool)
+    monkeypatch.setattr(cloud_runner.httpx, "Client", lambda *args, **kwargs: _RecordingClient())
+    monkeypatch.setenv("OPENAI_API_KEY", "example-auth")
+    monkeypatch.setattr(cloud_runner, "load_split", lambda split, max_rows: [])
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["nutribench_runner_cloud.py", "--provider", "openai", "--max-rows", "0", "--concurrency", "4"],
+    )
+
+    assert cloud_runner.main() == 0
+    assert "parse rate: 0.0%  (0/0)" in capsys.readouterr().out
+
+
+def test_maybe_init_llmobs_is_thread_safe_under_concurrent_calls(monkeypatch):
+    stub = _install_stub_llmobs(monkeypatch)
+    _set_llmobs_env(monkeypatch, "1")
+    orig_enable = stub.enable
+    enable_lock = threading.Lock()
+
+    def slow_enable(**kwargs) -> None:
+        time.sleep(0.02)
+        with enable_lock:
+            orig_enable(**kwargs)
+
+    monkeypatch.setattr(stub, "enable", slow_enable)
+    barrier = threading.Barrier(8, timeout=5)
+    errors: list[BaseException] = []
+
+    def worker() -> None:
+        try:
+            barrier.wait()
+            cloud_runner._maybe_init_llmobs()
+        except BaseException as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker) for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=5)
+
+    assert errors == []
+    assert len(stub.enable_calls) == 1
+    assert cloud_runner._LLMOBS is stub
+
+
+def test_cloud_runner_parse_retry_runs_concurrently_without_blocking_other_rows(monkeypatch, capsys):
+    rows = _sample_rows(2)
+    row0_attempts = 0
+    row0_lock = threading.Lock()
+    row1_finished = threading.Event()
+
+    class _RetryConcurrentClient(_RecordingClient):
+        def post(self, url: str, *, headers: dict, json: dict, timeout: float) -> _FakeResponse:
+            nonlocal row0_attempts
+            user_content = json["messages"][-1]["content"]
+            if "meal 0" in user_content:
+                with row0_lock:
+                    row0_attempts += 1
+                    attempt = row0_attempts
+                if attempt == 1:
+                    return _FakeResponse("not valid json")
+                assert row1_finished.wait(timeout=5), "row 1 was blocked by row 0 retry"
+                return _FakeResponse('{"energy": 100, "protein": 10, "carb": 20, "fat": 5}')
+            row1_finished.set()
+            return _FakeResponse('{"energy": 200, "protein": 20, "carb": 40, "fat": 10}')
+
+    monkeypatch.setattr(cloud_runner.httpx, "Client", lambda *args, **kwargs: _RetryConcurrentClient())
+    monkeypatch.setenv("OPENAI_API_KEY", "example-auth")
+    monkeypatch.setattr(cloud_runner, "load_split", lambda split, max_rows: rows)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["nutribench_runner_cloud.py", "--provider", "openai", "--max-rows", "2", "--concurrency", "2"],
+    )
+
+    assert cloud_runner.main() == 0
+    out = capsys.readouterr().out
+    assert row0_attempts == 2
+    assert "parse rate: 100.0%  (2/2)" in out
+    assert out.index("  1/2 ") < out.index("  2/2 ")
+    assert "g=100 pred=100" in out
+    assert "g=200 pred=200" in out
+
+
+@pytest.mark.parametrize(("row_count", "concurrency", "expected_cap"), [(6, 3, 3), (2, 8, 2)])
+def test_iter_row_results_gates_shared_client_calls_with_semaphore(
+    monkeypatch, row_count, concurrency, expected_cap
+):
+    rows = _sample_rows(row_count)
+    created: list[dict[str, int]] = []
+    real_semaphore = threading.Semaphore
+
+    class _TrackingSemaphore(real_semaphore):
+        def __init__(self, value: int = 1) -> None:
+            super().__init__(value)
+            self._lock = threading.Lock()
+            self._stats = {"capacity": value, "acquires": 0, "releases": 0, "active": 0, "max_active": 0}
+            if value > 0:
+                created.append(self._stats)
+
+        def __enter__(self) -> _TrackingSemaphore:
+            self.acquire()
+            with self._lock:
+                self._stats["acquires"] += 1
+                self._stats["active"] += 1
+                self._stats["max_active"] = max(self._stats["max_active"], self._stats["active"])
+            return self
+
+        def __exit__(self, exc_type, exc, tb) -> None:
+            with self._lock:
+                self._stats["active"] -= 1
+                self._stats["releases"] += 1
+            self.release()
+
+    def fake_cloud_generate(**kwargs):
+        time.sleep(0.01)
+        return {"energy": 100, "protein": 10, "carb": 20, "fat": 5}, 0.1, kwargs["meal_description"]
+
+    monkeypatch.setattr(cloud_runner.threading, "Semaphore", _TrackingSemaphore)
+    monkeypatch.setattr(cloud_runner, "cloud_generate", fake_cloud_generate)
+
+    results = list(
+        cloud_runner._iter_row_results(
+            rows,
+            provider=core.PROVIDERS["openai"],
+            model="gpt-4o-mini",
+            api_key="example-auth",
+            enable_thinking=False,
+            concurrency=concurrency,
+            client=_RecordingClient(),
+        )
+    )
+
+    assert [raw for _, _, raw in results] == [row["meal_description"] for row in rows]
+    assert len(created) == 1
+    stats = created[0]
+    assert stats["capacity"] == expected_cap
+    assert stats["acquires"] == row_count
+    assert stats["releases"] == row_count
+    assert stats["active"] == 0
+    assert 1 <= stats["max_active"] <= expected_cap

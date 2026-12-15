@@ -37,6 +37,8 @@ import os
 import sys
 import threading
 import time
+from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import httpx
@@ -119,6 +121,7 @@ def close_http_client() -> None:
 # If DD_LLMOBS_ENABLED is unset/0, the wrapper becomes a no-op.
 
 _LLMOBS = None
+_LLMOBS_LOCK = threading.Lock()
 _LLMOBS_TRUTHY_VALUES = frozenset({"1", "true", "yes", "on"})
 
 
@@ -128,19 +131,22 @@ def _is_llmobs_enabled() -> bool:
 
 
 def _maybe_init_llmobs() -> None:
-    """Lazily initialize ddtrace.llmobs if env opts in. Idempotent."""
+    """Lazily initialize ddtrace.llmobs if env opts in. Idempotent and thread-safe."""
     global _LLMOBS
     if _LLMOBS is not None or not _is_llmobs_enabled():
         return
-    from ddtrace.llmobs import LLMObs
+    with _LLMOBS_LOCK:
+        if _LLMOBS is not None or not _is_llmobs_enabled():
+            return
+        from ddtrace.llmobs import LLMObs
 
-    LLMObs.enable(
-        ml_app=os.getenv("DD_LLMOBS_ML_APP", "nutribench-eval"),
-        api_key=os.getenv("DD_API_KEY"),
-        site=os.getenv("DD_SITE", "datadoghq.com"),
-        agentless_enabled=True,
-    )
-    _LLMOBS = LLMObs
+        LLMObs.enable(
+            ml_app=os.getenv("DD_LLMOBS_ML_APP", "nutribench-eval"),
+            api_key=os.getenv("DD_API_KEY"),
+            site=os.getenv("DD_SITE", "datadoghq.com"),
+            agentless_enabled=True,
+        )
+        _LLMOBS = LLMObs
 
 
 SYSTEM_PROMPT = """You are a nutrition expert. Given a description of a meal,
@@ -326,6 +332,68 @@ def cloud_generate(
         _exit_ctx()
 
 
+def _iter_row_results(
+    rows: list[dict],
+    *,
+    provider: CloudProvider,
+    model: str,
+    api_key: str,
+    enable_thinking: bool,
+    concurrency: int,
+    client: httpx.Client,
+) -> Iterator[tuple[dict | None, float, str]]:
+    """Evaluate rows serially or via a bounded ThreadPoolExecutor in original row order."""
+    if not rows:
+        return
+
+    def _eval_row(row: dict) -> tuple[dict | None, float, str]:
+        return cloud_generate(
+            provider=provider,
+            model=model,
+            api_key=api_key,
+            meal_description=row["meal_description"],
+            enable_thinking=enable_thinking,
+            client=client,
+        )
+
+    if concurrency == 1:
+        for row in rows:
+            yield _eval_row(row)
+        return
+
+    max_workers = max(1, min(concurrency, len(rows)))
+    sem = threading.Semaphore(max_workers)
+
+    def _bounded_eval_row(row: dict) -> tuple[dict | None, float, str]:
+        with sem:
+            return _eval_row(row)
+
+    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+        yield from executor.map(_bounded_eval_row, rows)
+
+
+def _record_and_print_row(
+    index: int,
+    total: int,
+    row: dict,
+    result: tuple[dict | None, float, str],
+    metrics: RunMetrics,
+) -> None:
+    """Record one row's metrics and print its formatted progress line on the main thread."""
+    parsed, elapsed, raw = result
+    if parsed is None:
+        metrics.record_parse_failure(elapsed)
+        print(f"  {index:3d}/{total} PARSE-FAIL  {elapsed:5.1f}s  {raw[:80]}")
+        return
+    row_grade = grade_row(row, parsed, tol=TOLERANCE)
+    metrics.record_row(row_grade, elapsed)
+    line = [f"{axis[0]}={'ok' if row_grade.axes[axis].passed else 'X'}" for axis in AXES]
+    pred_energy = format_axis_value(row_grade.axes["energy"].predicted, ".0f")
+    print(
+        f"  {index:3d}/{total} {' '.join(line)}  {elapsed:5.1f}s  | g={row['energy']:.0f} pred={pred_energy}"
+    )
+
+
 def main() -> int:
     p = argparse.ArgumentParser()
     p.add_argument("--provider", required=True, choices=list(PROVIDERS))
@@ -333,11 +401,19 @@ def main() -> int:
     p.add_argument("--split", default="v2", choices=list(SPLIT_PATHS))
     p.add_argument("--max-rows", type=int, default=30)
     p.add_argument(
+        "--concurrency",
+        type=int,
+        default=4,
+        help="Maximum concurrent cloud requests (default: 4; use 1 for serial execution)",
+    )
+    p.add_argument(
         "--no-thinking",
         action="store_true",
         help="Disable hidden-CoT for reasoning models (Poolside `enable_thinking=False`)",
     )
     args = p.parse_args()
+    if args.concurrency < 1:
+        p.error("--concurrency must be >= 1")
     enable_thinking = not args.no_thinking
 
     provider = PROVIDERS[args.provider]
@@ -362,28 +438,23 @@ def main() -> int:
     )
 
     metrics = RunMetrics()
+    limits = httpx.Limits(
+        max_connections=max(100, args.concurrency),
+        max_keepalive_connections=max(20, args.concurrency),
+    )
 
-    with httpx.Client() as client:
-        for i, row in enumerate(rows):
-            parsed, elapsed, raw = cloud_generate(
-                provider=provider,
-                model=model,
-                api_key=api_key,
-                meal_description=row["meal_description"],
-                enable_thinking=enable_thinking,
-                client=client,
-            )
-            if parsed is None:
-                metrics.record_parse_failure(elapsed)
-                print(f"  {i + 1:3d}/{len(rows)} PARSE-FAIL  {elapsed:5.1f}s  {raw[:80]}")
-                continue
-            row_grade = grade_row(row, parsed, tol=TOLERANCE)
-            metrics.record_row(row_grade, elapsed)
-            line = [f"{axis[0]}={'ok' if row_grade.axes[axis].passed else 'X'}" for axis in AXES]
-            pred_energy = format_axis_value(row_grade.axes["energy"].predicted, ".0f")
-            print(
-                f"  {i + 1:3d}/{len(rows)} {' '.join(line)}  {elapsed:5.1f}s  | g={row['energy']:.0f} pred={pred_energy}"
-            )
+    with httpx.Client(limits=limits) as client:
+        results = _iter_row_results(
+            rows,
+            provider=provider,
+            model=model,
+            api_key=api_key,
+            enable_thinking=enable_thinking,
+            concurrency=args.concurrency,
+            client=client,
+        )
+        for i, (row, result) in enumerate(zip(rows, results, strict=True), start=1):
+            _record_and_print_row(i, len(rows), row, result, metrics)
 
     print()
     print("=" * 60)
