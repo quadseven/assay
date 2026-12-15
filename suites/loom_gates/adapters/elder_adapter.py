@@ -182,6 +182,14 @@ def comment_renderer():
     return getattr(dispatch, "_inline_comment_body", None)
 
 
+def _normalize_severity(severity: object) -> str:
+    """Normalize a finding severity string or Enum to a lowercase string."""
+    value = getattr(severity, "value", severity)
+    if value is None:
+        return ""
+    return str(value).strip().lower()
+
+
 def run_scanner(row: dict, fn, wanted: set, supplied: dict, render=None) -> None:
     """Call one scanner and record blocked, flagged, passed or error on `row`."""
     missing = wanted - set(supplied)
@@ -195,7 +203,7 @@ def run_scanner(row: dict, fn, wanted: set, supplied: dict, render=None) -> None
         return
     row["findings"] = [
         {
-            "severity": str(getattr(f, "severity", "")).lower(),
+            "severity": _normalize_severity(getattr(f, "severity", None)),
             "rule": getattr(f, "rule_name", ""),
             "message": str(getattr(f, "message", ""))[:240],
             "file": str(getattr(f, "file", "") or ""),

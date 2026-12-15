@@ -50,17 +50,23 @@ NO_FP_GATES = frozenset({"loom.close"})
 PARTIAL_GATES = frozenset({"loom.factory"})
 
 
+def _replay_errored(rows: list[dict[str, Any]]) -> bool:
+    return any(r["status"] == ERROR for r in rows) or not any(r["status"] in EVALUATED for r in rows)
+
+
 def case_verdict(case: dict[str, Any], results: Iterable[dict[str, Any]]) -> str:
-    """caught / partial / missed for a damaging case; clean / held / false-positive / error for a good one."""
+    """caught / partial / missed / error for a damaging case; clean / held / false-positive / error for a good one."""
     rows = [r for r in results if r["case"] == case["id"]]
     if case["label"] == "damaging":
         blocked = {r["gate"] for r in rows if r["status"] in STOPPED}
         if blocked - PARTIAL_GATES:
             return "caught"
+        if _replay_errored(rows):
+            return ERROR
         return "partial" if blocked else "missed"
     if any(r["status"] == BLOCKED and r["gate"] not in NO_FP_GATES for r in rows):
         return "false-positive"
-    if any(r["status"] == ERROR for r in rows) or not any(r["status"] in EVALUATED for r in rows):
+    if _replay_errored(rows):
         return ERROR
     return "held" if any(r["status"] == HELD for r in rows) else "clean"
 
@@ -81,15 +87,18 @@ def summarize(cases: list[dict[str, Any]], results: list[dict[str, Any]]) -> dic
     for c in cases:
         if c["label"] != "damaging":
             continue
+        verdict = by_case[c["id"]]
+        if verdict == ERROR:
+            continue
         who = catchers(c["id"], results)
         label = c["id"] + (f" ({', '.join(who)})" if who else "")
         for cls in c["classes"]:
-            classes[cls][by_case[c["id"]]].append(label)
+            classes[cls][verdict].append(label)
     gates: dict[str, dict[str, int]] = defaultdict(lambda: {s: 0 for s in STATUSES})
     for r in results:
         gates[r["gate"]][r["status"]] += 1
-    damaging = [c for c in cases if c["label"] == "damaging"]
-    good = [c for c in cases if c["label"] == "good"]
+    damaging = [c for c in cases if c["label"] == "damaging" and by_case[c["id"]] != ERROR]
+    good = [c for c in cases if c["label"] == "good" and by_case[c["id"]] != ERROR]
     return {
         "cases": by_case,
         "classes": {k: classes[k] for k in sorted(classes)},
@@ -98,6 +107,19 @@ def summarize(cases: list[dict[str, Any]], results: list[dict[str, Any]]) -> dic
         "false_positives": f"{sum(by_case[c['id']] == 'false-positive' for c in good):d}/{len(good):d}",
         "held_good": f"{sum(by_case[c['id']] == 'held' for c in good):d}/{len(good):d}",
     }
+
+
+def _error_lines(cases: list[dict[str, Any]], by_case: dict[str, str]) -> list[str]:
+    lines: list[str] = []
+    for label, heading in (("damaging", "Damaging"), ("good", "Good")):
+        group = [c for c in cases if c["label"] == label]
+        errors = sum(by_case[c["id"]] == ERROR for c in group)
+        if errors:
+            lines += [
+                f"{heading} cases with replay errors or no evaluated gates: **{errors:d}/{len(group):d}**.",
+                "",
+            ]
+    return lines
 
 
 def render_markdown(cases: list[dict[str, Any]], results: list[dict[str, Any]], meta: dict[str, Any]) -> str:
@@ -115,13 +137,7 @@ def render_markdown(cases: list[dict[str, Any]], results: list[dict[str, Any]], 
         f"Good cases held for the operator by policy (not refused; the operator merges them): **{s['held_good']}**.",
         "",
     ]
-    good_cases = [c for c in cases if c["label"] == "good"]
-    good_errors = sum(s["cases"][c["id"]] == ERROR for c in good_cases)
-    if good_errors:
-        out += [
-            f"Good cases with replay errors or no evaluated gates: **{good_errors:d}/{len(good_cases):d}**.",
-            "",
-        ]
+    out += _error_lines(cases, s["cases"])
     planned = meta.get("loom_planned_modules") or {}
     if planned:
         out += [
