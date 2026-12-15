@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Replay today's reviewer on each pr_review case and write a findings file.
 
-    LR_GATEWAY_URL=<gateway base url> python3 prr_replay.py --grug ../grug --live --out replay.json
-    python3 prr_runner.py --findings replay.json --grug-sha <grug sha> --out results/<date>-<sha7>.json
+    LR_GATEWAY_URL=<gateway base url> uv run python prr_replay.py --grug ../../../grug --live --out replay.json [--only <id1,id2>] [--workers 2] [--seed 0] [--cache .cache/pr_review] [--gh-workers 6] [--no-cache]
+    uv run python prr_runner.py --findings replay.json --grug-sha <grug sha> --out results/<date>-<sha7>.json [--allow-partial]
 
 Historical mode (`prr_history.py`) scores what each deployed reviewer version
 posted at the time. This command runs the reviewer checked out at `--grug` on
@@ -14,13 +14,22 @@ shapes the output.
 
 Each case's diff is fetched at run time from its base and head sha
 (`compare`), together with the pull request's title and body, so no diff is
-committed. A case whose diff cannot be read is recorded as an error.
+committed. Before calling the reviewer, `_verify_replay_digests` checks the
+fetched diff and pull request text against `replay_digests` (`diff_sha256` and
+`pr_text_sha256`) and writes `status: error` with an `input drift:` message on
+mismatch. A case whose diff cannot be read is also recorded as an error.
+
+Flags: `--only` replays comma-separated case ids (score subsets with
+`prr_runner.py --findings ... --allow-partial`), `--workers` sets concurrent
+case reviews, `--seed` sets the deterministic replay seed, `--cache` sets the
+model reply cache directory, `--gh-workers` sets concurrent GitHub fetches,
+and `--no-cache` bypasses and refreshes GitHub disk cache entries.
 
 Cost: the replay runs on the routes the reviewer can reach without a paid
 key (`lr_pipeline.py` blanks every keyed tier and blocks every host but the
 inference gateway), at batch priority. It is a live replay and a long one,
 so it is off unless asked: without `--live` this command exits 2 and does
-nothing. Model replies are cached, so a rerun calls no model.
+nothing. Model replies are cached under `--cache`, so a rerun calls no model.
 
 Output, the shape `prr_runner.py --findings` reads:
 
@@ -29,9 +38,10 @@ Output, the shape `prr_runner.py --findings` reads:
                "<case id>": {"status": "error", "error": "degraded: ...", "findings": []}}}
 
 `verdict_seconds` is the wall time of that case's review call. A degraded or
-partial review, a review that published nothing, a crashed dispatch and an
-unreadable diff are all `status: error`: the runner leaves them out of every
-denominator and exits 1, so none of them can read as a miss.
+partial review, a review that published nothing, a crashed dispatch, an
+unreadable diff, and an `input drift:` mismatch are all `status: error`: the
+runner leaves them out of every denominator and exits 1, so none of them can
+read as a miss.
 
 Private repositories are not replayed: the corpus's private overlay stays on
 the historical path.

@@ -1,28 +1,35 @@
 #!/usr/bin/env python3
 """Score the review bot on the pr_review corpus.
 
-    python3 prr_runner.py --historical --grug-sha <sha> --out results/<date>-<sha>.json
-    python3 prr_runner.py --historical --private ...     # add the gitignored private overlay
-    python3 prr_runner.py --findings replay.json --grug-sha <sha> --out results/x.json
-    python3 prr_runner.py --rescore results/<date>-<sha>.json
+    uv run python prr_runner.py --historical --grug-sha <sha> --out results/<date>-<sha>.json [--gh-workers 6] [--no-cache]
+    uv run python prr_runner.py --historical --private ...     # add the gitignored private overlay
+    uv run python prr_runner.py --findings replay.json --grug-sha <sha> --out results/x.json [--allow-partial]
+    uv run python prr_runner.py --rescore results/<date>-<sha>.json
 
 `--historical` reads what the bot posted on each corpus pull request before
-it merged (`prr_history.py`). `--findings` scores a findings file from any
-replay of the reviewer, in this shape:
+it merged (`prr_history.py`). Use `--gh-workers` to control concurrent GitHub
+reads and `--no-cache` to bypass and refresh GitHub disk cache entries. A
+historical degraded verdict is mapped to `status: error` with a `degraded:`
+message and left out of every denominator.
+
+`--findings` scores a findings file from any replay of the reviewer, in this
+shape:
 
     {"cases": {"<case id>": {"findings": [{"path", "line", "severity", "text"}],
                               "verdict_seconds": 41}}}
 
 A case may instead carry `"status": "error"` and an `"error"` line (a replay
-that was degraded, partial or unreadable): it is listed, left out of every
-denominator and makes the run exit 1. `prr_replay.py` writes this file.
+that was degraded, partial, unreadable, or hit `input drift:`): it is listed,
+left out of every denominator and makes the run exit 1. Any corpus case absent
+from the findings file is marked `not-replayed` and exits 1 unless
+`--allow-partial` is set. `prr_replay.py` writes this file.
 
 `--rescore` re-grades a stored result from the findings it recorded and the
 current corpus, and exits 1 when the summary differs from the stored one.
 
 Exit status: 0 when every case was read, 1 when any case could not be read
-(the case is listed and left out of every denominator, never scored as a
-miss), 2 on bad arguments.
+or was `not-replayed` without `--allow-partial` (the case is listed and left
+out of every denominator, never scored as a miss), 2 on bad arguments.
 
 The written file holds per-case detail for public repositories only. Cases
 from the private overlay are summarized in aggregate; their detail goes to a
