@@ -28,7 +28,6 @@ Usage:
 from __future__ import annotations
 
 import argparse
-import json
 import logging
 import os
 import sys
@@ -41,13 +40,20 @@ _HERE = Path(__file__).resolve().parent
 if str(_HERE) not in sys.path:
     sys.path.insert(0, str(_HERE))
 
+from nutribench_core import (  # noqa: E402 -- must follow the sys.path insert above
+    AXES,
+    TOLERANCE,
+    RunMetrics,
+    format_axis_summary_lines,
+    format_axis_value,
+    grade_row,
+    parse_json,
+)
 from nutribench_runner import (  # noqa: E402 -- must follow the sys.path insert above
     SPLIT_PATHS,
-    TOLERANCE,
     _post_json,
     _validate_http_url,
     load_split,
-    within_tolerance,
 )
 
 log = logging.getLogger("assay.nutrition.nutribench_cot")
@@ -109,15 +115,14 @@ def ollama_generate_cot(*, model: str, meal_description: str) -> tuple[dict | No
     try:
         data = _post_json(url, body, timeout=OLLAMA_TIMEOUT)
     except Exception as e:
+        log.warning("CoT runner request failed: %s", e)
         return None, time.time() - t0, f"http_error: {e}"
     elapsed = time.time() - t0
     text = data.get("response") or ""
-    try:
-        parsed = json.loads(text)
-        if isinstance(parsed, dict):
-            return parsed, elapsed, text
-    except json.JSONDecodeError as e:
-        log.debug("CoT runner JSON parse failed (returning raw text): %s", e)
+    parsed = parse_json(text)
+    if parsed is not None:
+        return parsed, elapsed, text
+    log.debug("CoT runner JSON parse failed (raw=%r)", text[:120])
     return None, elapsed, text
 
 
@@ -132,63 +137,45 @@ def main() -> int:
     rows = load_split(args.split, args.max_rows)
     print(f"\n=== NutriBench CoT eval  --  model={args.model} split={args.split} rows={len(rows)} ===\n")
 
-    pass_counts = {"energy": 0, "protein": 0, "carb": 0, "fat": 0}
-    abs_errors = {"energy": [], "protein": [], "carb": [], "fat": []}
-    rel_errors = {"energy": [], "protein": [], "carb": [], "fat": []}
-    fail_parse = 0
-    latencies: list[float] = []
+    metrics = RunMetrics()
     reasoning_tokens: list[int] = []
 
     for i, row in enumerate(rows):
         parsed, elapsed, raw = ollama_generate_cot(model=args.model, meal_description=row["meal_description"])
-        latencies.append(elapsed)
         if parsed is None:
-            fail_parse += 1
+            metrics.record_parse_failure(elapsed)
             print(f"  {i + 1:3d}/{len(rows)} PARSE-FAIL  {elapsed:5.1f}s  {raw[:80]}")
             continue
-        reasoning = parsed.get("reasoning", "") or ""
+        reasoning_raw = parsed.get("reasoning")
+        reasoning = reasoning_raw if isinstance(reasoning_raw, str) else ""
         reasoning_tokens.append(len(reasoning.split()))
-        line = []
-        for axis in ("energy", "protein", "carb", "fat"):
-            actual = float(row[axis])
-            pred = float(parsed.get(axis, 0))
-            ok = within_tolerance(actual, pred)
-            if ok:
-                pass_counts[axis] += 1
-            abs_errors[axis].append(abs(pred - actual))
-            if actual > 0:
-                rel_errors[axis].append(abs(pred - actual) / actual)
-            line.append(f"{axis[0]}={'ok' if ok else 'X'}")
+        row_grade = grade_row(row, parsed, tol=TOLERANCE)
+        metrics.record_row(row_grade, elapsed)
+        line = [f"{axis[0]}={'ok' if row_grade.axes[axis].passed else 'X'}" for axis in AXES]
+        pred_energy = format_axis_value(row_grade.axes["energy"].predicted, ".0f")
         print(
-            f"  {i + 1:3d}/{len(rows)} {' '.join(line)}  {elapsed:5.1f}s  rsn={len(reasoning.split()):3d}w  | g={row['energy']:.0f} pred={parsed.get('energy', 0):.0f}"
+            f"  {i + 1:3d}/{len(rows)} {' '.join(line)}  {elapsed:5.1f}s  rsn={len(reasoning.split()):3d}w  "
+            f"| g={row['energy']:.0f} pred={pred_energy}"
         )
         if args.show_reasoning:
             print(f"    +- {reasoning[:200]}")
 
-    n = len(rows)
-    n_parsed = n - fail_parse
     print()
     print("=" * 60)
     print(f"  RESULTS  --  {args.model} on {args.split} (CoT)")
     print("=" * 60)
-    print(f"  parse rate: {100 * n_parsed / n:.1f}%  ({n_parsed}/{n})")
+    print(f"  parse rate: {100 * metrics.parse_rate():.1f}%  ({metrics.parsed_rows}/{metrics.total_rows})")
     if reasoning_tokens:
         print(
             f"  reasoning length (words): mean={sum(reasoning_tokens) / len(reasoning_tokens):.0f}, max={max(reasoning_tokens)}"
         )
-    if n_parsed > 0:
-        print(f"  pass rate by axis (within +/-{int(TOLERANCE * 100)}% of ground truth):")
-        for axis in ("energy", "protein", "carb", "fat"):
-            denom = n_parsed
-            print(
-                f"    {axis:8s}  {100 * pass_counts[axis] / denom:5.1f}%   "
-                f"MAE={sum(abs_errors[axis]) / max(len(abs_errors[axis]), 1):.1f}   "
-                f"MAPE={100 * sum(rel_errors[axis]) / max(len(rel_errors[axis]), 1):.1f}%"
-            )
-    if latencies:
-        latencies.sort()
-        print(f"  p95 latency: {latencies[int(0.95 * len(latencies))]:.1f}s")
-        print(f"  mean latency: {sum(latencies) / len(latencies):.1f}s")
+    for line in format_axis_summary_lines(metrics, tol=TOLERANCE):
+        print(line)
+    p95 = metrics.p95_latency()
+    mean_lat = metrics.mean_latency()
+    if p95 is not None and mean_lat is not None:
+        print(f"  p95 latency: {p95:.1f}s")
+        print(f"  mean latency: {mean_lat:.1f}s")
     print()
     return 0
 
