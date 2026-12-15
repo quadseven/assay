@@ -16,10 +16,22 @@ import math
 from dataclasses import dataclass
 
 REQUIRED_SIZES = ("10k", "40k")
+POLICY_VERSIONS = ("v1", "v2")
 MIN_CATCH = 0.70
 MAX_TIMEOUT = 0.10
 MAX_ERROR = 0.10
 MAX_EMPTY_ON_BUG = 0.25
+MAX_FP_CLEAN_V2 = 0.25
+
+_UPPER_LIMITS_V1 = (
+    ("error", "error", MAX_ERROR),
+    ("timeout", "timeout", MAX_TIMEOUT),
+    ("empty_on_bug", "empty on bug", MAX_EMPTY_ON_BUG),
+)
+_UPPER_LIMITS_V2 = (
+    *_UPPER_LIMITS_V1,
+    ("fp_clean", "FP on clean", MAX_FP_CLEAN_V2),
+)
 
 
 class NoChain(ValueError):
@@ -51,18 +63,18 @@ def _non_finite_sizes(sizes: dict[str, dict], field: str) -> list[str]:
     return [s for s in REQUIRED_SIZES if not _is_finite_number(sizes[s].get(field))]
 
 
-def _faults(sizes: dict[str, dict]) -> list[str]:
-    """Every limit the model breaks, worst size first; empty when eligible."""
-    missing = [s for s in REQUIRED_SIZES if s not in sizes]
-    if missing:
-        return [f"not measured at {', '.join(missing)}"]
-    rows = [sizes[s] for s in REQUIRED_SIZES]
+def _validate_policy(policy: str) -> None:
+    if policy not in POLICY_VERSIONS:
+        raise ValueError(f"unknown policy: {policy!r}")
+
+
+def _upper_limit_faults(
+    sizes: dict[str, dict],
+    rows: list[dict],
+    limits: tuple[tuple[str, str, float], ...],
+) -> list[str]:
     faults = []
-    for field, label, limit in (
-        ("error", "error", MAX_ERROR),
-        ("timeout", "timeout", MAX_TIMEOUT),
-        ("empty_on_bug", "empty on bug", MAX_EMPTY_ON_BUG),
-    ):
+    for field, label, limit in limits:
         bad = _non_finite_sizes(sizes, field)
         if bad:
             faults.append(f"non-finite {label} at {', '.join(bad)}")
@@ -70,36 +82,59 @@ def _faults(sizes: dict[str, dict]) -> list[str]:
         worst = _worst(rows, field)
         if worst > limit:
             faults.append(f"{label} {worst:.0%} > {limit:.0%}")
-    bad_catch = _non_finite_sizes(sizes, "catch")
-    if bad_catch:
-        faults.append(f"non-finite catch at {', '.join(bad_catch)}")
-    else:
-        catch = min(r["catch"] for r in rows)
-        if catch < MIN_CATCH:
-            faults.append(f"catch {catch:.0%} < {MIN_CATCH:.0%}")
+    return faults
+
+
+def _catch_fault(sizes: dict[str, dict], rows: list[dict]) -> list[str]:
+    bad = _non_finite_sizes(sizes, "catch")
+    if bad:
+        return [f"non-finite catch at {', '.join(bad)}"]
+    catch = min(r["catch"] for r in rows)
+    if catch < MIN_CATCH:
+        return [f"catch {catch:.0%} < {MIN_CATCH:.0%}"]
+    return []
+
+
+def _faults(sizes: dict[str, dict], policy: str = "v1") -> list[str]:
+    """Every limit the model breaks, worst size first; empty when eligible."""
+    _validate_policy(policy)
+    missing = [s for s in REQUIRED_SIZES if s not in sizes]
+    if missing:
+        return [f"not measured at {', '.join(missing)}"]
+    rows = [sizes[s] for s in REQUIRED_SIZES]
+    limits = _UPPER_LIMITS_V2 if policy == "v2" else _UPPER_LIMITS_V1
+    faults = _upper_limit_faults(sizes, rows, limits)
+    faults.extend(_catch_fault(sizes, rows))
     bad_cost = _non_finite_sizes(sizes, "cost")
     if bad_cost:
         faults.append(f"non-finite cost at {', '.join(bad_cost)}")
     return faults
 
 
-def _rank_key(name: str, sizes: dict[str, dict]) -> tuple[float, float, float, str]:
+def _rank_key(name: str, sizes: dict[str, dict], policy: str = "v1") -> tuple[float | str, ...]:
+    _validate_policy(policy)
     rows = [sizes[s] for s in REQUIRED_SIZES]
-    return (-min(r["catch"] for r in rows), _worst(rows, "timeout"), sizes["40k"]["cost"], name)
+    worst_catch = -min(r["catch"] for r in rows)
+    worst_timeout = _worst(rows, "timeout")
+    cost_40k = sizes["40k"]["cost"]
+    if policy == "v2":
+        return (worst_catch, _worst(rows, "fp_clean"), worst_timeout, cost_40k, name)
+    return (worst_catch, worst_timeout, cost_40k, name)
 
 
-def recommend(summary: list[dict], free_models: set[str]) -> Recommendation:
+def recommend(summary: list[dict], free_models: set[str], policy: str = "v1") -> Recommendation:
     """The chain to run, primary first. Raises NoChain when no paid model qualifies."""
+    _validate_policy(policy)
     measured = _by_model(summary)
     rejected: dict[str, str] = {}
     eligible = []
     for name in sorted(measured):
-        faults = _faults(measured[name])
+        faults = _faults(measured[name], policy=policy)
         if faults:
             rejected[name] = "; ".join(faults)
         else:
             eligible.append(name)
-    chain = sorted(eligible, key=lambda n: _rank_key(n, measured[n]))
+    chain = sorted(eligible, key=lambda n: _rank_key(n, measured[n], policy=policy))
     while chain and chain[-1] in free_models:
         rejected[chain.pop()] = "free tier with no paid fallback behind it"
     if not chain:

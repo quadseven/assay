@@ -190,3 +190,45 @@ def test_non_finite_metrics_are_rejected_with_explicit_reason(field, bad_value):
     assert rec.chain == ("good",)
     assert "broken" in rec.rejected
     assert "non-finite" in rec.rejected["broken"]
+
+
+def test_v1_policy_is_default_and_allows_high_fp_clean():
+    rows = both("noisy", catch=1.0, fp=1.0) + both("clean", catch=0.8, fp=0.0)
+    default_rec = rq_recommend.recommend(rows, set())
+    v1_rec = rq_recommend.recommend(rows, set(), policy="v1")
+    assert default_rec == v1_rec
+    assert default_rec.chain == ("noisy", "clean")
+
+
+@pytest.mark.parametrize("bad_policy", ["v3", "", "V2"])
+def test_invalid_policy_raises_value_error(bad_policy):
+    with pytest.raises(ValueError, match="unknown policy"):
+        rq_recommend.recommend(both("a"), set(), policy=bad_policy)
+
+
+@pytest.mark.parametrize("bad_fp", [1.0, 0.26, float("nan"), float("inf"), float("-inf")])
+def test_v2_rejects_high_or_non_finite_fp_clean(bad_fp):
+    bad_rows = [row("noisy", "10k", fp=0.0), row("noisy", "40k", fp=bad_fp)]
+    rec = rq_recommend.recommend(both("clean", fp=0.0) + bad_rows, set(), policy="v2")
+    assert rec.chain == ("clean",)
+    assert "noisy" in rec.rejected
+    assert "FP on clean" in rec.rejected["noisy"]
+
+
+def test_v2_allows_fp_clean_at_boundary():
+    rows = [row("boundary", "10k", fp=0.0), row("boundary", "40k", fp=rq_recommend.MAX_FP_CLEAN_V2)]
+    rec = rq_recommend.recommend(rows, set(), policy="v2")
+    assert rec.chain == ("boundary",)
+    assert rec.rejected == {}
+
+
+def test_v2_breaks_catch_ties_by_lower_worst_size_fp_clean():
+    rows = [
+        row("quieter", "10k", catch=0.9, fp=0.10, timeout=0.05, cost=0.05),
+        row("quieter", "40k", catch=0.9, fp=0.10, timeout=0.05, cost=0.05),
+    ] + [
+        row("noisier", "10k", catch=0.9, fp=0.0, timeout=0.0, cost=0.001),
+        row("noisier", "40k", catch=0.9, fp=0.20, timeout=0.0, cost=0.001),
+    ]
+    rec = rq_recommend.recommend(rows, set(), policy="v2")
+    assert rec.chain == ("quieter", "noisier")
