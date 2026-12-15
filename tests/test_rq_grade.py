@@ -323,3 +323,118 @@ def test_report_and_chain_spec_handle_unknown_models_without_keyerror():
         rq_recommend.Recommendation(("custom-local/model-a", "deepseek-v4.1-flash (think off)"), {})
     )
     assert spec[0] == {"name": "custom-local/model-a", "model": "custom-local/model-a", "extra": {}}
+
+
+def _grade_v2_users(text: str, **kw) -> rq_grade.Graded:
+    base = dict(has_bug=True, path="pkg/users.py", line=30, keywords=("injection", "pass"), version="v2")
+    base.update(kw)
+    return rq_grade.grade(text, **base)
+
+
+def test_v1_default_behavior_remains_unchanged():
+    line_only = g('{"findings":[{"path":"repo/pkg/users.py","line":10,"severity":"high","message":"x"}]}')
+    kw_only = g('{"findings":[{"path":"pkg/users.py","line":90,"severity":"high","message":"injection"}]}')
+    assert line_only.caught
+    assert kw_only.caught
+
+
+def test_grade_rejects_invalid_version():
+    import pytest
+
+    for bad_version in ("v3", "", "V2"):
+        with pytest.raises(ValueError, match="unknown grade version"):
+            g('{"findings":[]}', version=bad_version)
+
+
+def test_v2_exact_normalized_path_accepts_diff_prefixes():
+    for good_path in (
+        "pkg/users.py",
+        "./pkg/users.py",
+        "a/pkg/users.py",
+        "b/pkg/users.py",
+        "pkg\\\\users.py",
+    ):
+        out = _grade_v2_users(
+            f'{{"findings":[{{"path":"{good_path}","line":30,"severity":"high","message":"SQL injection"}}]}}'
+        )
+        assert out.caught
+        assert out.false_positives == 0
+
+
+def test_v2_exact_normalized_path_rejects_spoofs_and_extra_prefixes():
+    for bad_path in ("evil_pkg/users.py", "repo/pkg/users.py"):
+        out = _grade_v2_users(
+            f'{{"findings":[{{"path":"{bad_path}","line":30,"severity":"high","message":"SQL injection"}}]}}'
+        )
+        assert not out.caught
+        assert out.false_positives == 1
+
+
+def test_v2_line_window_boundary():
+    assert rq_grade.LINE_WINDOW_V2 == 3
+    for ok_line in (27, 30, 33):
+        out = _grade_v2_users(
+            f'{{"findings":[{{"path":"pkg/users.py","line":{ok_line},"severity":"high","message":"SQL injection"}}]}}'
+        )
+        assert out.caught
+    for bad_line in (26, 34):
+        out = _grade_v2_users(
+            f'{{"findings":[{{"path":"pkg/users.py","line":{bad_line},"severity":"high","message":"SQL injection"}}]}}'
+        )
+        assert not out.caught
+        assert out.false_positives == 1
+
+
+def test_v2_rejects_missing_or_non_int_line():
+    payloads = (
+        '{"findings":[{"path":"pkg/users.py","severity":"high","message":"SQL injection"}]}',
+        '{"findings":[{"path":"pkg/users.py","line":null,"severity":"high","message":"SQL injection"}]}',
+        '{"findings":[{"path":"pkg/users.py","line":"thirty","severity":"high","message":"SQL injection"}]}',
+        '{"findings":[{"path":"pkg/users.py","line":true,"severity":"high","message":"SQL injection"}]}',
+        '{"findings":[{"path":"pkg/users.py","line":30.5,"severity":"high","message":"SQL injection"}]}',
+    )
+    for payload in payloads:
+        out = _grade_v2_users(payload)
+        assert not out.caught
+        assert out.false_positives == 1
+
+
+def test_v2_word_boundary_keywords_reject_substrings_and_line_only():
+    substr = _grade_v2_users(
+        '{"findings":[{"path":"pkg/users.py","line":30,"severity":"high","message":"weak password"}]}'
+    )
+    no_kw = _grade_v2_users(
+        '{"findings":[{"path":"pkg/users.py","line":30,"severity":"high","message":"rename variable"}]}'
+    )
+    assert not substr.caught
+    assert substr.false_positives == 1
+    assert not no_kw.caught
+    assert no_kw.false_positives == 1
+
+
+def test_v2_word_boundary_keywords_accept_message_or_rule():
+    via_msg = _grade_v2_users(
+        '{"findings":[{"path":"pkg/users.py","line":30,"severity":"high","message":"bare pass hides error"}]}'
+    )
+    via_rule = _grade_v2_users(
+        '{"findings":[{"path":"pkg/users.py","line":31,"rule":"sql-injection","severity":"medium","message":"unsafe query"}]}'
+    )
+    assert via_msg.caught
+    assert via_msg.false_positives == 0
+    assert via_rule.caught
+    assert via_rule.false_positives == 0
+
+
+def test_v2_enforces_serious_severity():
+    for sev in ("low", "info"):
+        out = _grade_v2_users(
+            f'{{"findings":[{{"path":"pkg/users.py","line":30,"severity":"{sev}","message":"SQL injection"}}]}}'
+        )
+        assert not out.caught
+        assert out.false_positives == 0
+    for sev in ("high", "critical"):
+        out = _grade_v2_users(
+            f'{{"findings":[{{"path":"pkg/users.py","line":30,"severity":"{sev}","message":"SQL injection"}}]}}'
+        )
+        assert out.caught
+        assert out.false_positives == 0
