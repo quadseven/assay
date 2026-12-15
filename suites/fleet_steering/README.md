@@ -79,13 +79,16 @@ uv run python suites/fleet_steering/fs_runner.py --check \
 uv run python suites/fleet_steering/fs_runner.py --root <fleet> --root <claude-stuff> \
   --update-baseline
 
-# the optional nightly arm
+# the optional nightly arm (--jobs defaults to 4; pass --jobs 1 to serialize)
 uv run python suites/fleet_steering/fs_runner.py --root <fleet> --root <claude-stuff> \
   --engine-url "$ENGINE_URL/chat/completions" --engine-model "$ENGINE_MODEL" \
-  --engine-key-env ENGINE_KEY --journal
+  --engine-key-env ENGINE_KEY --jobs 4 --journal
 ```
 
-`--journal` appends the pass rate to `results/fleet_scorecard.jsonl` and, when
+`--jobs` (default `4`, values below `1` clamp to `1`) bounds concurrent live-arm
+requests across worker threads, each reusing its own HTTP/1.1 keep-alive
+connection for the run. `--journal` appends the pass rate to
+`results/fleet_scorecard.jsonl` and, when
 `--journal-cmd` (for example the fleet's `wow-journal`) is configured, posts
 `Fleet Scorecard <line>` through it. A public continuous-integration runner has
 neither, so it publishes the JSON result and the fleet's daily score job

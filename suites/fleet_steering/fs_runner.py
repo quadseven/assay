@@ -29,6 +29,8 @@ import os
 import shlex
 import subprocess
 import sys
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -89,28 +91,48 @@ def context_for(case: dict, index: list[fs_grade.File]) -> str:
     return "\n\n".join(chunks)
 
 
+def _run_live_case(
+    case: dict,
+    index: list[fs_grade.File],
+    args: argparse.Namespace,
+    key: str | None,
+    transport: Callable[..., dict],
+) -> tuple[str, list]:
+    messages = fs_engine.build_messages(case, context_for(case, index))
+    try:
+        reply = fs_engine.complete(
+            args.engine_url,
+            args.engine_model,
+            messages,
+            key=key,
+            timeout=args.engine_timeout,
+            transport=transport,
+        )
+    except Exception as exc:  # noqa: BLE001 - one bad reply must not hide the rest
+        return (
+            case["id"],
+            [fs_grade.CheckResult("engine", False, f"engine call failed: {type(exc).__name__}: {exc}")],
+        )
+    return case["id"], fs_grade.grade_answer(case, reply)
+
+
 def run_live(cases: list[dict], index: list[fs_grade.File], args: argparse.Namespace) -> dict[str, list]:
     key = fs_engine.key_from_env(args.engine_key_env)
-    out: dict[str, list] = {}
-    for case in cases:
-        if not case.get("answer"):
-            continue
-        messages = fs_engine.build_messages(case, context_for(case, index))
-        try:
-            reply = fs_engine.complete(
-                args.engine_url,
-                args.engine_model,
-                messages,
-                key=key,
-                timeout=args.engine_timeout,
-            )
-        except Exception as exc:  # noqa: BLE001 - one bad reply must not hide the rest
-            out[case["id"]] = [
-                fs_grade.CheckResult("engine", False, f"engine call failed: {type(exc).__name__}: {exc}")
-            ]
-            continue
-        out[case["id"]] = fs_grade.grade_answer(case, reply)
-    return out
+    live_cases = [case for case in cases if case.get("answer")]
+    if not live_cases:
+        return {}
+    jobs = max(1, int(getattr(args, "jobs", 4)))
+    with fs_engine.HttpConnectionPool() as pool:
+        if jobs == 1 or len(live_cases) == 1:
+            pairs = [_run_live_case(case, index, args, key, pool.post) for case in live_cases]
+        else:
+            workers = min(jobs, len(live_cases))
+            with ThreadPoolExecutor(max_workers=workers) as executor:
+                futures = [
+                    executor.submit(_run_live_case, case, index, args, key, pool.post) for case in live_cases
+                ]
+                pairs = [future.result() for future in futures]
+    return dict(pairs)
 
 
 def load_baseline(path: Path) -> dict:
@@ -221,6 +243,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--engine-model", default="", help="model name for the live arm")
     ap.add_argument("--engine-key-env", default=None, help="environment variable holding the engine key")
     ap.add_argument("--engine-timeout", type=int, default=fs_engine.DEFAULT_TIMEOUT)
+    ap.add_argument(
+        "--jobs",
+        type=int,
+        default=4,
+        help="concurrent live-arm requests (default: 4; values below 1 clamp to 1)",
+    )
     return ap.parse_args(argv)
 
 
