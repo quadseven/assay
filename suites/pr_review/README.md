@@ -20,7 +20,10 @@ and frozen behind `corpus.sha256`:
 | `id`, `repo`, `pr` | the merged pull request |
 | `kind` | `bug` (later reverted or fixed) or `clean` (a control) |
 | `base_sha`, `head_sha`, `merged_at` | what was reviewed and when it merged |
+| `size` | `additions`, `deletions`, `files` (pull request diff size) |
 | `defects[]` | `scope`, `description`, `evidence` (the fixing or reverting pull request), `localized_by`, `locations[]` of `path`, `start`, `end` on the head side |
+| `note` | short description on `clean` controls |
+| `replay_digests` | `diff_sha256` and `pr_text_sha256` of the compared diff and pull request title/body; populated by `prr_corpus.py build` for public cases only |
 
 How a defect is located: the lines the fix removed or rewrote are matched by
 content against the lines the pull request added, per file; a file the fix
@@ -80,17 +83,26 @@ as a second, noisier sample.
 
 ```
 cd suites/pr_review
-uv run python prr_runner.py --historical --grug-sha <sha> --out results/<date>-<sha7>.json [--private]
-uv run python prr_runner.py --findings replay.json --grug-sha <sha> --out results/<date>-<sha7>.json
+uv run python prr_runner.py --historical --grug-sha <sha> --out results/<date>-<sha7>.json [--private] [--gh-workers 6] [--no-cache]
+uv run python prr_runner.py --findings replay.json --grug-sha <sha> --out results/<date>-<sha7>.json [--allow-partial]
 uv run python prr_runner.py --rescore results/<date>-<sha7>.json
 ```
 
 `--historical` reads the bot's inline findings posted before merge and its
-verdict check (`prr_history.py`, authenticated `gh`). `--findings` scores a
-replay's output. `--rescore` re-grades a stored run from its own findings;
-`tests/test_pr_review_corpus.py` does that for every tracked run. The runner
-exits 1 when any case could not be read and leaves that case out of every
+verdict check (`prr_history.py`, authenticated `gh`). `--gh-workers` sets the
+number of concurrent GitHub reads in `--historical` mode, and `--no-cache`
+bypasses GitHub disk cache reads and refreshes cached entries. When a
+historical verdict is degraded, `--historical` maps the case to
+`status: error` with a `degraded:` message and leaves it out of every
 denominator.
+
+`--findings` scores a replay's output. Any corpus case absent from the
+findings file is marked `not-replayed` and causes the runner to exit 1 unless
+`--allow-partial` is set (for example when scoring a subset replay).
+`--rescore` re-grades a stored run from its own findings;
+`tests/test_pr_review_corpus.py` does that for every tracked run. The runner
+exits 1 when any case could not be read (or was `not-replayed` without
+`--allow-partial`) and leaves that case out of every denominator.
 
 ### Replay of today's reviewer
 
@@ -102,20 +114,34 @@ review logic lives here and no diff is committed.
 
 ```
 cd suites/pr_review
-LR_GATEWAY_URL=<gateway base url> uv run python prr_replay.py --grug ../../../grug --live --out replay.json
-uv run python prr_runner.py --findings replay.json --grug-sha <grug sha> --out results/<date>-<sha7>.json
+LR_GATEWAY_URL=<gateway base url> uv run python prr_replay.py --grug ../../../grug --live --out replay.json [--only <id1,id2>] [--workers 2] [--seed 0] [--cache .cache/pr_review] [--gh-workers 6] [--no-cache]
+uv run python prr_runner.py --findings replay.json --grug-sha <grug sha> --out results/<date>-<sha7>.json [--allow-partial]
 ```
 
 - Off unless asked: without `--live` the command exits 2 and does nothing. A
   full corpus takes hours.
+- Subset and execution controls: `--only` restricts the replay to
+  comma-separated case ids (pass `--allow-partial` to `prr_runner.py
+  --findings` when scoring a subset), `--workers` sets how many cases are
+  reviewed concurrently, `--seed` sets the deterministic replay seed,
+  `--cache` sets the model reply cache directory (default `.cache/pr_review`),
+  `--gh-workers` sets concurrent GitHub fetches, and `--no-cache` bypasses
+  GitHub disk cache reads and refreshes cached entries.
 - No paid key: only the routes the reviewer reaches without one run (the
   gateway's free pool and the GPU hosts behind it), at batch priority. Model
-  replies are cached under `.cache/pr_review`, so a rerun calls no model.
+  replies are cached under `--cache` (default `.cache/pr_review`), so a rerun
+  calls no model.
+- Input drift protection: before calling the reviewer, `_verify_replay_digests`
+  compares each fetched diff and pull request title/body against the case's
+  `replay_digests` (`diff_sha256` and `pr_text_sha256`). If either digest
+  mismatches, `prr_replay.py` writes `status: error` with an `input drift:`
+  message without calling the reviewer.
 - `verdict_seconds` is the wall time of the case's review call, queueing at the
   gateway included, so it is not comparable with historical time to verdict.
-- A degraded or partial review, a review that published nothing and an
-  unreadable diff are written as `status: error`. The runner lists them, leaves
-  them out of every denominator and exits 1; none reads as a miss.
+- A degraded or partial review, a review that published nothing, an unreadable
+  diff, and an `input drift:` mismatch are written as `status: error`. The
+  runner lists them, leaves them out of every denominator and exits 1; none
+  reads as a miss.
 - Public corpus only: the private overlay stays on the historical path.
 
 ## Results

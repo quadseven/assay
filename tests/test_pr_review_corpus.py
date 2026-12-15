@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import ast
 import json
+import re
 import threading
 import time
+from pathlib import Path
 
 import gh_client
 import prr_corpus as corpus
@@ -634,3 +637,131 @@ def test_controls_cli_passes_workers_and_shared_cache_flags(tmp_path, monkeypatc
     assert seen_controls[0]["cache"] is seen_controls[1]["cache"]
     assert isinstance(seen_controls[0]["cache"], gh_client.DiskCache)
     assert all(c["gh_workers"] == 2 and c["no_cache"] is True for c in seen_controls)
+
+
+# --- README CLI flag and corpus schema sync ----------------------------------
+
+PR_REVIEW_DIR = Path(corpus.__file__).resolve().parent
+PR_REVIEW_README = PR_REVIEW_DIR / "README.md"
+
+
+def _extract_cli_flags_from_source(source: str, filename: str = "<string>") -> set[str]:
+    """Extract all option flags from `*.add_argument(...)` calls via AST."""
+    tree = ast.parse(source, filename=filename)
+    flags: set[str] = set()
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "add_argument"
+        ):
+            for arg in node.args:
+                if isinstance(arg, ast.Constant) and isinstance(arg.value, str) and arg.value.startswith("-"):
+                    flags.add(arg.value)
+    return flags
+
+
+def _extract_build_case_keys_from_source(source: str, filename: str = "<string>") -> set[str]:
+    """Extract top-level string keys assigned to `case` in `build_case` via AST."""
+    tree = ast.parse(source, filename=filename)
+    keys: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef) and node.name == "build_case":
+            for inner in ast.walk(node):
+                if isinstance(inner, ast.Assign):
+                    for target in inner.targets:
+                        if (
+                            isinstance(target, ast.Name)
+                            and target.id == "case"
+                            and isinstance(inner.value, ast.Dict)
+                        ):
+                            for key in inner.value.keys:
+                                if isinstance(key, ast.Constant) and isinstance(key.value, str):
+                                    keys.add(key.value)
+                        elif (
+                            isinstance(target, ast.Subscript)
+                            and isinstance(target.value, ast.Name)
+                            and target.value.id == "case"
+                            and isinstance(target.slice, ast.Constant)
+                            and isinstance(target.slice.value, str)
+                        ):
+                            keys.add(target.slice.value)
+    return keys
+
+
+def _corpus_table_fields(readme_text: str) -> set[str]:
+    """Extract backtick-quoted field names from the markdown table under `## Corpus`."""
+    in_corpus = False
+    fields: set[str] = set()
+    for line in readme_text.splitlines():
+        if line.startswith("## "):
+            if in_corpus:
+                break
+            in_corpus = line.strip() == "## Corpus"
+            continue
+        if in_corpus and line.lstrip().startswith("|"):
+            cells = [c.strip() for c in line.strip().strip("|").split("|")]
+            if cells:
+                for token in re.findall(r"`([A-Za-z_][A-Za-z0-9_]*)(?:\[\])?`", cells[0]):
+                    fields.add(token)
+    return fields
+
+
+def _find_missing_readme_cli_flags(readme_text: str, script_sources: dict[str, str]) -> list[tuple[str, str]]:
+    """Return sorted (script_name, flag) pairs present in code but absent from readme_text."""
+    missing: list[tuple[str, str]] = []
+    for script_name, source in sorted(script_sources.items()):
+        for flag in sorted(_extract_cli_flags_from_source(source, filename=script_name)):
+            if flag not in readme_text:
+                missing.append((script_name, flag))
+    return missing
+
+
+def _find_missing_readme_corpus_keys(readme_text: str, corpus_keys: set[str]) -> list[str]:
+    """Return sorted top-level corpus case keys absent from the `## Corpus` table."""
+    documented = _corpus_table_fields(readme_text)
+    return sorted(key for key in corpus_keys if key not in documented)
+
+
+def test_pr_review_readme_documents_all_runner_and_replay_cli_flags():
+    readme_text = PR_REVIEW_README.read_text(encoding="utf-8")
+    assert readme_text.isascii(), "suites/pr_review/README.md must remain ASCII-only"
+    script_sources = {
+        name: (PR_REVIEW_DIR / name).read_text(encoding="utf-8")
+        for name in ("prr_runner.py", "prr_replay.py")
+    }
+    missing = _find_missing_readme_cli_flags(readme_text, script_sources)
+    assert missing == [], f"Undocumented pr_review CLI flags: {missing}"
+
+
+def test_pr_review_readme_documents_all_public_corpus_case_keys():
+    readme_text = PR_REVIEW_README.read_text(encoding="utf-8")
+    case_keys = {key for case in CASES for key in case}
+    built_keys = _extract_build_case_keys_from_source(
+        (PR_REVIEW_DIR / "prr_corpus.py").read_text(encoding="utf-8"),
+        filename="prr_corpus.py",
+    )
+    assert "replay_digests" in built_keys
+    missing = _find_missing_readme_corpus_keys(readme_text, case_keys | built_keys)
+    assert missing == [], f"Undocumented pr_review corpus keys: {missing}"
+
+
+def test_pr_review_readme_sync_helpers_catch_synthetic_undocumented_flag_and_key():
+    readme_text = PR_REVIEW_README.read_text(encoding="utf-8")
+    synthetic_cli = (
+        "import argparse\n"
+        "ap = argparse.ArgumentParser()\n"
+        'ap.add_argument("--synthetic-undocumented-flag", action="store_true")\n'
+    )
+    assert _find_missing_readme_cli_flags(readme_text, {"synthetic.py": synthetic_cli}) == [
+        ("synthetic.py", "--synthetic-undocumented-flag")
+    ]
+
+    synthetic_corpus = (
+        "def build_case(seed):\n"
+        '    case = {"id": "x-1"}\n'
+        '    case["synthetic_undocumented_key"] = True\n'
+        "    return case\n"
+    )
+    synthetic_keys = _extract_build_case_keys_from_source(synthetic_corpus, filename="synthetic.py")
+    assert _find_missing_readme_corpus_keys(readme_text, synthetic_keys) == ["synthetic_undocumented_key"]
