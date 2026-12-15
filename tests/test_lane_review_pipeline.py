@@ -858,3 +858,113 @@ def test_lr_runner_seed_flag_defaults_to_zero_and_threads_to_pipeline(tmp_path, 
     monkeypatch.setattr(lr_pipeline, "replay_pipeline", fake_replay_pipeline)
     lr_runner._replay_pipeline(seeded_args, [])
     assert captured["seed"] == 42
+
+
+def test_drive_uses_fixture_pr_number_and_falls_back_to_one_based_index(grug, tmp_path):
+    lr_pipeline._prepare(grug, "https://gw.invalid")
+    from personas.code_reviewer import dispatch as cr
+
+    orig_dispatch = cr.dispatch_code_review
+    seen: dict[str, int] = {}
+
+    def capture_dispatch(payload, *, blocking):
+        pr = payload["pull_request"]
+        diff = cr.fetch_pr_diff("t", "o", "r", pr["number"])
+        assert "def new" in diff
+        seen[lr_pipeline._CURRENT.run.fixture["id"]] = pr["number"]
+        cr.plan_publish(types.SimpleNamespace(findings=[], degraded_reason=None))
+        return {"result": "ok"}
+
+    corpus = [
+        _fixture("no-pr"),
+        {**_fixture("explicit-pr"), "pr_number": 99},
+        {**_fixture("none-pr"), "pr_number": None},
+    ]
+    cr.dispatch_code_review = capture_dispatch
+    try:
+        reviews, _ = lr_pipeline.replay_reviews(
+            grug, corpus, gateway_url="https://gw.invalid", cache_dir=tmp_path / "c", workers=1
+        )
+    finally:
+        cr.dispatch_code_review = orig_dispatch
+
+    assert [r.error for r in reviews] == ["", "", ""]
+    assert seen == {"no-pr": 1, "explicit-pr": 99, "none-pr": 3}
+
+
+def test_duplicate_pr_numbers_are_isolated_under_concurrent_execution(grug, tmp_path):
+    lr_pipeline._prepare(grug, "https://gw.invalid")
+    from personas.code_reviewer import dispatch as cr
+
+    orig_dispatch = cr.dispatch_code_review
+    barrier = threading.Barrier(2, timeout=5.0)
+    seen_numbers: dict[str, int] = {}
+    lock = threading.Lock()
+
+    def concurrent_dispatch(payload, *, blocking):
+        pr = payload["pull_request"]
+        barrier.wait()
+        diff = cr.fetch_pr_diff("t", "o", "r", pr["number"])
+        marker = "repo_a_only" if "repo_a_only" in diff else "repo_b_only"
+        with lock:
+            seen_numbers[lr_pipeline._CURRENT.run.fixture["id"]] = pr["number"]
+        finding = types.SimpleNamespace(rule_name=marker, severity="high")
+        cr.plan_publish(types.SimpleNamespace(findings=[finding], degraded_reason=None))
+        return {"result": "ok"}
+
+    fx_a = {
+        **_fixture("repo-a-1"),
+        "repo": "example/repo-a",
+        "pr_number": 1,
+        "diff": (
+            "diff --git a/a.py b/a.py\nnew file mode 100644\n--- /dev/null\n+++ b/a.py\n"
+            "@@ -0,0 +1,1 @@\n+def repo_a_only(): pass\n"
+        ),
+    }
+    fx_b = {
+        **_fixture("repo-b-1"),
+        "repo": "example/repo-b",
+        "pr_number": 1,
+        "diff": (
+            "diff --git a/b.py b/b.py\nnew file mode 100644\n--- /dev/null\n+++ b/b.py\n"
+            "@@ -0,0 +1,1 @@\n+def repo_b_only(): pass\n"
+        ),
+    }
+
+    cr.dispatch_code_review = concurrent_dispatch
+    try:
+        reviews, _ = lr_pipeline.replay_reviews(
+            grug,
+            [fx_a, fx_b],
+            gateway_url="https://gw.invalid",
+            cache_dir=tmp_path / "c",
+            workers=2,
+        )
+    finally:
+        cr.dispatch_code_review = orig_dispatch
+
+    assert seen_numbers == {"repo-a-1": 1, "repo-b-1": 1}
+    assert [(r.fixture_id, [f.rule_name for f in r.findings], r.error) for r in reviews] == [
+        ("repo-a-1", ["repo_a_only"], ""),
+        ("repo-b-1", ["repo_b_only"], ""),
+    ]
+
+
+def test_fetch_diff_prefers_current_run_and_falls_back_to_run_of(grug, tmp_path):
+    lr_pipeline._prepare(grug, "https://gw.invalid")
+    run_a = lr_pipeline._Run(1, {**_fixture("a"), "diff": "diff-a"})
+    run_b = lr_pipeline._Run(1, {**_fixture("b"), "diff": "diff-b"})
+
+    with (
+        lr_pipeline.ReplyCache(tmp_path / "replies.jsonl") as cache,
+        lr_pipeline._patched("gw.invalid", {1: run_a}, cache),
+    ):
+        from personas.code_reviewer import dispatch as cr
+
+        lr_pipeline._CURRENT.run = run_b
+        try:
+            assert cr.fetch_pr_diff("t", "o", "r", 1) == "diff-b"
+        finally:
+            del lr_pipeline._CURRENT.run
+
+        assert cr.fetch_pr_diff("t", "o", "r", 1) == "diff-a"

@@ -472,6 +472,9 @@ def _patched(
         return _lookup_run(runs, int(number), runs_lock)
 
     def fetch_diff(_token, _owner, _repo, number, **_k):
+        run = getattr(_CURRENT, "run", None)
+        if run is not None:
+            return run.fixture["diff"]
         return run_of(number).fixture["diff"]
 
     def fetch_contents(_token, _owner, _repo, paths, ref, *_a, **_k):
@@ -642,9 +645,10 @@ def _drive(
     ):
         futures = []
         for idx, fixture in enumerate(corpus, start=1):
-            run = _Run(idx, fixture, seed=seed)
+            pr_number = int(fixture["pr_number"]) if fixture.get("pr_number") is not None else idx
+            run = _Run(pr_number, fixture, seed=seed)
             with runs_lock:
-                runs[idx] = run
+                runs[pr_number] = run
             futures.append(pool.submit(review, run))
         return [future.result() for future in futures], cache
 
