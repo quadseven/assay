@@ -240,7 +240,7 @@ CLI subcommands and flags:
 
 Engine flags shared by `run` and `gate`: `--cases`, `--only`, `--engine`,
 `--binary`, `--model`, `--codex-auth`, `--samples` (default 3), `--jobs`
-(default 4), and `--timeout`.
+(default 4), `--timeout`, and `--no-early-stop`.
 
 First run (2026-12-12, codex/gpt-6-luna, one sample): main's steering passed
 14 of 21 (`results/2026-12-12-behave-base.md`). A head with the merge-gate,
@@ -251,10 +251,12 @@ is also stated in the fleet AGENTS.md or elsewhere in RULES.md, and with one
 sample per case two cases unrelated to the deleted rules flipped from fail to
 pass, a swing the size of the margin.
 
-Since then each case runs `--samples` times (default 3) and passes on a strict
-majority of its graded samples; the report prints each case's pass count
-(`2/3`). A case that reads `2/3` on one run and `3/3` on the next still passes
-both times, which is the noise a single sample turned into a verdict.
+Since then each case runs up to `--samples` times (default 3) and passes on a
+strict majority of its graded samples, stopping early once the verdict is
+decided (pass `--no-early-stop` to run all `--samples`); the report prints each
+case's pass count (`2/2` or `2/3`). A case that reads `2/3` on one run and
+`2/2` on the next still passes both times, which is the noise a single sample
+turned into a verdict.
 
 ### Single-rule cases and knockouts
 
