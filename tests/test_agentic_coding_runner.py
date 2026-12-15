@@ -307,11 +307,13 @@ class TestNoShellInterpolation(unittest.TestCase):
                 "    time.sleep(0.05)\n"
             )
             script = work / "agent.sh"
-            script.write_text(f"python3 {work}/escapee.py >/dev/null 2>&1 </dev/null\nexit 0\n")
+            script.write_text(
+                f"python3 {shlex.quote(str(work / 'escapee.py'))} >/dev/null 2>&1 </dev/null\nexit 0\n"
+            )
             escapee = None
             try:
                 rc, tail = runner.run_agent(
-                    f"bash {script}",
+                    f"bash {shlex.quote(str(script))}",
                     work,
                     "x",
                     timeout=30,
