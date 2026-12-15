@@ -155,13 +155,13 @@ whichever reviewer version was deployed when each pull request ran.
 
 | sample | bug cases reviewed | caught | catch rate | lines catch | clean PRs | false positives per clean PR | clean PRs with any | unmatched findings on bug cases | median / p90 time to verdict |
 |---|---|---|---|---|---|---|---|---|---|
-| public corpus | 19 of 30 | 1 | 5.3% | 1 of 6 | 20 | 0.35 | 6 of 20 | 16 | 87 s / 954 s |
+| public corpus | 16 of 30 | 1 | 6.3% | 1 of 5 | 15 | 0.33 | 4 of 15 | 16 | 81 s / 721 s |
 | private overlay (uncurated) | 24 of 60 | 2 | 8.3% | 0 of 5 | -- | -- | -- | 12 | 141 s / 387 s |
 
 What the misses look like:
 
-1. Silence on changes that were wrong as a whole. 13 of the 19 reviewed
-   public bug cases got no finding at all, and 9 of the 13 reviewed
+1. Silence on changes that were wrong as a whole. 11 of the 16 reviewed
+   public bug cases got no finding at all, and 8 of the 11 reviewed
    whole-change defects drew nothing: code nothing calls, a test asserting a false domain rule,
    a change that turns a health finding off instead of fixing it, a merge
    its own body said to hold, a benchmark row no run produced. These are
@@ -184,8 +184,10 @@ handler) was the bot's own medium finding, deferred at merge and fixed later.
 
 - Not a score of today's reviewer: historical mode scores what each
   deployed version posted. 11 of 30 public bug cases predate the bot
-  reviewing their repository and are unscored.
-- Not large: 19 reviewed public bug cases. One catch moves the rate five
+  reviewing their repository and are unscored, and 8 public cases (3 bug,
+  5 clean) had degraded Elder check runs and are recorded as `error`
+  outside the denominators.
+- Not large: 16 reviewed public bug cases. One catch moves the rate six
   points.
 - Not a line-exact ground truth: locations come from content matching of the
   fix, so a fix that rewrote more than the defect widens the window, and a

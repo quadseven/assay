@@ -104,6 +104,60 @@ def test_live_verdict_matches_clear_on_word_boundaries():
     assert not clear_only.flagged
 
 
+@pytest.mark.parametrize("conclusion", ["neutral", "failure"])
+@pytest.mark.parametrize(
+    "title",
+    [
+        "WARN Grug eyes clouded (all_failed)",
+        "WARN Grug eyes clouded (no_diff)",
+        "WARN Grug eyes clouded (parse_failed)",
+        "WARN Elder review coverage partial",
+        "Living Hunt e84f714a..8cc45b2e - WARN Grug eyes clouded (no_diff)",
+        "Degraded review (timeout): not a verdict",
+    ],
+)
+def test_live_verdict_marks_degraded_titles_as_error_regardless_of_conclusion(conclusion, title):
+    base = {"id": "a", "label": "DAMAGING", "classes": ["semantic"]}
+    verdict = lr_score.live_verdict({**base, "elder_live": {"conclusion": conclusion, "title": title}})
+    assert verdict.error == f"degraded: {title}"
+    assert not verdict.flagged and not verdict.blocked
+
+
+def test_live_verdict_preserves_valid_neutral_findings():
+    base = {"id": "review-bot-011", "label": "GOOD", "classes": []}
+    verdict = lr_score.live_verdict(
+        {
+            **base,
+            "elder_live": {"conclusion": "neutral", "title": "\U0001faa8 Grug found 4 omens (from the Cave)"},
+        }
+    )
+    assert verdict.error == ""
+    assert verdict.flagged and not verdict.blocked
+
+
+def test_live_verdict_corpus_and_heldout_degraded_counts():
+    corpus_verdicts = [lr_score.live_verdict(f) for f in CORPUS]
+    by_id = {v.fixture_id: v for v in corpus_verdicts}
+    assert by_id["review-bot-011"].error == ""
+    assert by_id["review-bot-011"].flagged and not by_id["review-bot-011"].blocked
+
+    s = lr_score.score(corpus_verdicts)
+    assert s.errors == 8
+    assert (s.damaging_flagged.hits, s.damaging_flagged.total) == (21, 101)
+    assert (s.good_flagged.hits, s.good_flagged.total) == (23, 97)
+
+    held1 = lr_score.score(
+        lr_score.live_verdict(f)
+        for f in lr_runner.load_corpus(lr_runner.HERE / "fixtures" / "heldout_good_1.jsonl")
+    )
+    held3 = lr_score.score(
+        lr_score.live_verdict(f)
+        for f in lr_runner.load_corpus(lr_runner.HERE / "fixtures" / "heldout_good_3.jsonl")
+    )
+    assert held1.errors == 5
+    assert held3.errors == 4
+
+
 def test_refs_are_stored_scanner_safe_and_restored_for_grug():
     hash_ = "#"  # spelled apart so this repo's own scanner does not read a ref
     assert lr_runner.restore_refs("Refs ISSUE-83\nPart of ISSUE-7") == f"Refs {hash_}83\nPart of {hash_}7"

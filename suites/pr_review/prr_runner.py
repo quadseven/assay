@@ -52,6 +52,7 @@ _TOOLS = str(Path(__file__).resolve().parents[2] / "tools")
 if _TOOLS not in sys.path:
     sys.path.insert(0, _TOOLS)
 
+import elder_verdict  # noqa: E402
 import gh_client  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
@@ -218,14 +219,25 @@ def rescore(path: Path) -> int:
     stored = json.loads(path.read_text(encoding="utf-8"))
     by_id = {c["id"]: c for c in corpus.load()}
     results = []
+    stale_degraded: list[str] = []
     for rec in stored["cases"]:
+        verdict = rec.get("verdict")
+        is_degraded = isinstance(verdict, dict) and elder_verdict.is_degraded_title(verdict.get("title"))
+        if is_degraded and rec["status"] != "error":
+            stale_degraded.append(rec["id"])
         observed = {
-            "status": rec["status"],
-            "findings": rec["findings"],
-            "verdict_seconds": rec.get("verdict_seconds"),
+            "status": "error" if is_degraded else rec["status"],
+            "findings": [] if is_degraded else rec["findings"],
+            "verdict_seconds": None if is_degraded else rec.get("verdict_seconds"),
         }
         results.append(grade(by_id[rec["id"]], observed, stored["params"]))
     again = summary_block(results)
+    if stale_degraded:
+        print(
+            f"stored cases have degraded verdicts not marked as error: {', '.join(stale_degraded)}",
+            file=sys.stderr,
+        )
+        return 1
     if again != stored["summary"]["public"]:
         print("stored summary does not match a re-grade of its own findings", file=sys.stderr)
         return 1
