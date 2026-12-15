@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import os
+import shlex
 import shutil
 import socket
 import subprocess
@@ -103,6 +105,56 @@ class TestNoShellInterpolation(unittest.TestCase):
             self.assertEqual(rc, 0)
             # argv means the shell never ran, so nothing was created.
             self.assertEqual(sorted(p.name for p in work.iterdir()), [])
+
+    def test_shell_metacharacters_reach_agent_as_literal_argv(self):
+        """Shell metacharacters in quoted agent arguments and in the
+        instruction must reach the spawned process as literal argv entries
+        without shell interpretation or command execution."""
+        import runner
+
+        with tempfile.TemporaryDirectory() as tmp:
+            box = Path(tmp)
+            work = box / "work"
+            work.mkdir()
+            script_dir = work / "dir with spaces; $(touch dir-pwned)"
+            script_dir.mkdir()
+            script = script_dir / "record argv | `touch script-pwned`.py"
+            argv_out = work / "argv.json"
+            script.write_text(
+                "import json, pathlib, sys\n"
+                f"pathlib.Path({str(argv_out)!r}).write_text(json.dumps(sys.argv))\n"
+            )
+            extra_arg = "semi;touch arg-pwned | cat $(touch sub-pwned) `touch tick-pwned`"
+            instruction = "fix; touch inst-pwned | $(touch inst-sub) `touch inst-tick`"
+            agent = f"{shlex.quote(sys.executable)} {shlex.quote(str(script))} {shlex.quote(extra_arg)}"
+            with mock.patch.object(runner, "contain", lambda box, argv, **kw: argv):
+                rc, tail = runner.run_agent(
+                    agent,
+                    work,
+                    instruction,
+                    timeout=30,
+                    env={},
+                    box=box,
+                    proxy=runner.ModelProxy("127.0.0.1", 1, model="m"),
+                )
+            self.assertEqual(rc, 0, tail)
+            received = json.loads(argv_out.read_text())
+            self.assertEqual(
+                received,
+                [
+                    str(script),
+                    extra_arg,
+                    "--",
+                    "--print",
+                    "--dangerously-skip-permissions",
+                    instruction,
+                ],
+            )
+            self.assertEqual(
+                sorted(p.name for p in work.iterdir()),
+                sorted([argv_out.name, script_dir.name]),
+            )
+            self.assertEqual(sorted(p.name for p in script_dir.iterdir()), [script.name])
 
     def test_an_interrupt_kills_the_agents_whole_group_before_propagating(self):
         """The timeout path killed the process group; a KeyboardInterrupt
@@ -447,7 +499,7 @@ class TestNoShellInterpolation(unittest.TestCase):
                 f"pbpaste >/dev/null 2>&1 && echo pasteboard-reachable >> {report}\n"
                 f"echo $HOME >> {report}\necho done >> {report}\n"
             )
-            agent = f"bash {script}"
+            agent = f"bash {shlex.quote(str(script))}"
             try:
                 with mock.patch.dict(
                     os.environ, {"ASSAY_TEST_SENTINEL": "s3cret", "SSH_AUTH_SOCK": "/nowhere"}
