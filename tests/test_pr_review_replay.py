@@ -15,6 +15,7 @@ import prr_corpus as corpus
 import prr_replay as replay
 import prr_runner as runner
 import pytest
+import replay_digests
 
 DIFF = (
     "diff --git a/new.py b/new.py\nnew file mode 100644\n--- /dev/null\n+++ b/new.py\n"
@@ -26,6 +27,10 @@ DIFF = (
     "diff --git a/gone.py b/gone.py\ndeleted file mode 100644\n--- a/gone.py\n+++ /dev/null\n"
     "@@ -1,1 +0,0 @@\n-bye\n"
 )
+
+# Precomputed SHA-256 digests for DIFF and canonicalized {"body":"B","title":"T7"}.
+DIFF_SHA256 = "d933a0fc9e9fee5646ccbc556fb91918edff020d9ed062f2927547105b4a391f"
+T7_B_TEXT_SHA256 = "1a74c2980d7a9ea8711b8f833b8670bfe4fa0795f3623ffce3e6a2bd1b28293d"
 
 
 def _case(cid="c1", kind="bug", line=1):
@@ -328,12 +333,10 @@ def test_replay_detects_diff_and_pr_text_digest_drift():
 
 def test_replay_fails_closed_when_expected_digests_are_missing_or_incomplete():
     diff, text = _fetchers()
-    pinned_diff = hashlib.sha256(DIFF.encode("utf-8")).hexdigest()
-    pinned_text = hashlib.sha256(b'{"body":"B","title":"T7"}').hexdigest()
 
     missing = _case("missing")
-    incomplete = {**_case("incomplete"), "replay_digests": {"diff_sha256": pinned_diff}}
-    ok = {**_case("ok"), "replay_digests": {"diff_sha256": pinned_diff, "pr_text_sha256": pinned_text}}
+    incomplete = {**_case("incomplete"), "replay_digests": {"diff_sha256": DIFF_SHA256}}
+    ok = {**_case("ok"), "replay_digests": {"diff_sha256": DIFF_SHA256, "pr_text_sha256": T7_B_TEXT_SHA256}}
     reviewed_ids: list[str] = []
 
     def review(fixtures):
@@ -367,11 +370,12 @@ def test_replay_allow_unverified_opt_in_and_cli_flag(tmp_path):
 def test_replay_main_loads_committed_sidecar_by_default(tmp_path, monkeypatch):
     (tmp_path / "services" / "_shared" / "personas" / "code_reviewer").mkdir(parents=True)
     sidecar = tmp_path / "replay_digests.json"
-    pinned_diff = hashlib.sha256(DIFF.encode("utf-8")).hexdigest()
-    pinned_text = hashlib.sha256(b'{"body":"B","title":"T7"}').hexdigest()
     sidecar.write_text(
         json.dumps(
-            {"version": 1, "digests": {"c1": {"diff_sha256": pinned_diff, "pr_text_sha256": pinned_text}}}
+            {
+                "version": 1,
+                "digests": {"c1": {"diff_sha256": DIFF_SHA256, "pr_text_sha256": T7_B_TEXT_SHA256}},
+            }
         ),
         encoding="utf-8",
     )
@@ -399,9 +403,58 @@ def test_replay_main_loads_committed_sidecar_by_default(tmp_path, monkeypatch):
     rc = replay.main(["--grug", str(tmp_path), "--out", str(out), "--live"])
     assert rc == 0
     assert seen["allow_unverified"] is False
-    assert seen["digests"] == {"c1": {"diff_sha256": pinned_diff, "pr_text_sha256": pinned_text}}
+    assert seen["digests"] == {"c1": {"diff_sha256": DIFF_SHA256, "pr_text_sha256": T7_B_TEXT_SHA256}}
     written = json.loads(out.read_text(encoding="utf-8"))
     assert written["cases"]["c1"]["status"] == "scored"
+
+
+def test_replay_main_fails_closed_on_sidecar_diff_digest_mismatch(tmp_path, monkeypatch):
+    (tmp_path / "services" / "_shared" / "personas" / "code_reviewer").mkdir(parents=True)
+    sidecar = tmp_path / "replay_digests.json"
+    sidecar.write_text(
+        json.dumps(
+            {"version": 1, "digests": {"c1": {"diff_sha256": "0" * 64, "pr_text_sha256": T7_B_TEXT_SHA256}}}
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("LR_GATEWAY_URL", "http://127.0.0.1:9999")
+    monkeypatch.setattr(corpus, "REPLAY_DIGESTS", sidecar)
+    monkeypatch.setattr(corpus, "verify", lambda: None)
+    monkeypatch.setattr(corpus, "load", lambda path=corpus.CASES: [_case("c1")])
+    monkeypatch.setattr(corpus, "PRIVATE_CASES", tmp_path / "none.json")
+    monkeypatch.setattr(replay, "grug_sha", lambda _path: "deadbeef")
+
+    reviewed: list[str] = []
+    monkeypatch.setattr(
+        replay,
+        "_pipeline_review",
+        lambda args: lambda fixtures: reviewed.extend(fx["id"] for fx in fixtures) or [],
+    )
+    orig_replay = replay.replay
+
+    def spy_replay(*args, **kwargs):
+        kwargs["fetch_diff"] = _fetchers()[0]
+        kwargs["fetch_text"] = _fetchers()[1]
+        return orig_replay(*args, **kwargs)
+
+    monkeypatch.setattr(replay, "replay", spy_replay)
+    out = tmp_path / "out.json"
+    rc = replay.main(["--grug", str(tmp_path), "--out", str(out), "--live"])
+    assert rc == 0
+    assert reviewed == []
+    written = json.loads(out.read_text(encoding="utf-8"))
+    row = written["cases"]["c1"]
+    assert row["status"] == "error"
+    assert "input drift" in row["error"] and "diff_sha256" in row["error"]
+    assert row["findings"] == []
+
+
+def test_verify_case_digests_handles_none_text_without_attribute_error():
+    case = _case("c1")
+    digests = {"c1": {"diff_sha256": DIFF_SHA256, "pr_text_sha256": T7_B_TEXT_SHA256}}
+    err = replay_digests.verify_case_digests(case, DIFF, text=None, digests=digests, require_pr_text=True)
+    assert err is not None
+    assert "input drift" in err and "pr_text_sha256" in err
 
 
 class _ConcurrencyTracker:

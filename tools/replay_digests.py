@@ -175,8 +175,9 @@ def verify_case_digests(
         mismatches.append(f"diff_sha256 expected {expected_diff[:12]}, got {actual_diff[:12]}")
     if require_pr_text:
         expected_text = expected["pr_text_sha256"]
-        title = text.get("title") if isinstance(text, Mapping) else None
-        body = text.get("body") if isinstance(text, Mapping) else None
+        # Guard against text=None (or any non-Mapping) so callers never hit AttributeError.
+        title = None if not isinstance(text, Mapping) else text.get("title")
+        body = None if not isinstance(text, Mapping) else text.get("body")
         actual_text = pr_text_digest(title, body)
         if actual_text != expected_text:
             mismatches.append(f"pr_text_sha256 expected {expected_text[:12]}, got {actual_text[:12]}")
