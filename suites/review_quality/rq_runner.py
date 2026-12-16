@@ -20,6 +20,7 @@ import os
 import statistics
 import sys
 import time
+import traceback
 import uuid
 from pathlib import Path
 
@@ -256,6 +257,18 @@ def estimate_plan_share(
     return dollars, share
 
 
+def _report_warm_result(name: str, res: object) -> None:
+    if isinstance(res, BaseException) and not isinstance(res, Exception):
+        raise res
+    if isinstance(res, Exception):
+        tb = "".join(traceback.format_exception(type(res), res, res.__traceback__))
+        print(f"warmup error ({name}):\n{tb}", file=sys.stderr, end="")
+    elif isinstance(res, dict) and res.get("failure"):
+        detail = res.get("detail")
+        msg = f"{res['failure']} ({detail})" if detail else res["failure"]
+        print(f"warmup warning ({name}): {msg}", file=sys.stderr)
+
+
 async def _warm(
     names: list[str],
     key: str,
@@ -271,15 +284,19 @@ async def _warm(
     if not names:
         return
     probe = rq_corpus.build_case("off_by_one", "10k").diff
+    # When `sem` is passed (e.g. from `run`), it overrides `concurrency`;
+    # `concurrency` is used when `_warm` is called standalone.
     limit = sem if sem is not None else asyncio.Semaphore(concurrency)
 
     async def _run_probes(active_client: httpx.AsyncClient) -> None:
-        async def one(name: str) -> None:
+        async def one(name: str) -> dict:
             model, extra, *_ = MODELS[name]
             async with limit:
-                await call(active_client, key, model, extra, probe, system)
+                return await call(active_client, key, model, extra, probe, system)
 
-        await asyncio.gather(*(one(name) for name in names), return_exceptions=True)
+        results = await asyncio.gather(*(one(name) for name in names), return_exceptions=True)
+        for name, res in zip(names, results, strict=True):
+            _report_warm_result(name, res)
 
     if client is not None:
         await _run_probes(client)

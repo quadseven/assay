@@ -690,7 +690,7 @@ def test_run_warmup_bounds_concurrency_at_four_and_one(monkeypatch):
     assert probed_serial == [rq_runner.MODELS[m][0] for m in models[:4]]
 
 
-def test_run_warmup_probe_failure_does_not_abort_other_probes_or_scored_calls(monkeypatch):
+def test_run_warmup_probe_failure_does_not_abort_other_probes_or_scored_calls(monkeypatch, capsys):
     import asyncio
     import json
 
@@ -729,6 +729,9 @@ def test_run_warmup_probe_failure_does_not_abort_other_probes_or_scored_calls(mo
     models = ["hy3", "glm-5.2", "kimi-k2.7-code"]
 
     rows = asyncio.run(rq_runner.run(models, reps=1, concurrency=4, key="k", cases=cases, warmup=True))
+    stderr = capsys.readouterr().err
+    assert "hy3" in stderr
+    assert "ConnectError" in stderr
     assert len(rows) == len(models)
     assert all(r["status"] == "empty" for r in rows)
     # 3 warmup calls + 3 scored calls = 6 total requests
@@ -738,35 +741,73 @@ def test_run_warmup_probe_failure_does_not_abort_other_probes_or_scored_calls(mo
     assert seen_models.count("kimi-k2.7-code") == 2
 
 
-def test_run_warmup_isolates_uncaught_probe_exception(monkeypatch):
+def test_run_warmup_isolates_uncaught_probe_exception(monkeypatch, capsys):
     import asyncio
+    import json
 
     import httpx
     import rq_runner
 
     probe_diff = rq_corpus.build_case("off_by_one", "10k").diff
     seen: list[tuple[str, bool]] = []
-    seen_clients: list[httpx.AsyncClient] = []
+    clients_created: list[httpx.AsyncClient] = []
 
-    async def fake_call(client, _key, model, _extra, diff, _system=rq_runner.SYSTEM):
-        is_probe = diff == probe_diff
+    def handler(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content.decode())
+        model = payload["model"]
+        is_probe = payload["messages"][1]["content"] == probe_diff
         seen.append((model, is_probe))
-        seen_clients.append(client)
         if is_probe and model == "hy3":
-            raise httpx.ConnectError("simulated uncaught warmup failure")
-        await asyncio.sleep(0.01)
-        return {"text": '{"findings":[]}', "seconds": 0.01, "in_tok": 1, "out_tok": 1}
+            raise RuntimeError("simulated transport crash")
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"content": '{"findings":[]}'}}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 5},
+            },
+        )
 
-    monkeypatch.setattr(rq_runner, "call", fake_call)
+    transport = httpx.MockTransport(handler)
+    real_async_client = httpx.AsyncClient
+
+    class TrackingMockClient(real_async_client):
+        def __init__(self, *args, **kwargs):
+            kwargs["transport"] = transport
+            super().__init__(*args, **kwargs)
+            clients_created.append(self)
+
+    monkeypatch.setattr(httpx, "AsyncClient", TrackingMockClient)
     models = ["hy3", "glm-5.2", "kimi-k2.7-code"]
     cases = [rq_corpus.build_case("sql_injection", "10k")]
 
     rows = asyncio.run(rq_runner.run(models, reps=1, concurrency=4, key="k", cases=cases, warmup=True))
+    stderr = capsys.readouterr().err
+    assert "hy3" in stderr
+    assert "RuntimeError" in stderr
+    assert "simulated transport crash" in stderr
+    assert "Traceback (most recent call last):" in stderr
+    assert len(clients_created) == 1
     assert len(rows) == len(models)
     assert all(r["status"] == "empty" for r in rows)
-    assert len(set(seen_clients)) == 1
-    assert [m for m, is_probe in seen if is_probe] == [rq_runner.MODELS[m][0] for m in models]
-    assert [m for m, is_probe in seen if not is_probe] == [rq_runner.MODELS[m][0] for m in models]
+    expected_models = [rq_runner.MODELS[m][0] for m in models]
+    probes = [m for m, is_probe in seen if is_probe]
+    scored = [m for m, is_probe in seen if not is_probe]
+    assert set(probes) == set(expected_models) and len(probes) == len(expected_models)
+    assert set(scored) == set(expected_models) and len(scored) == len(expected_models)
+
+
+def test_warm_reraises_non_exception_base_exception(monkeypatch):
+    import asyncio
+
+    import pytest
+    import rq_runner
+
+    async def cancelling_call(_client, _key, _model, _extra, _diff, _system=rq_runner.SYSTEM):
+        raise asyncio.CancelledError("cancelled warmup")
+
+    monkeypatch.setattr(rq_runner, "call", cancelling_call)
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(rq_runner._warm(["hy3"], "k", rq_runner.SYSTEM, concurrency=1))
 
 
 def test_main_warmup_uses_single_event_loop_single_client_and_deterministic_order(monkeypatch, tmp_path):
