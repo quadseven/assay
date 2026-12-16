@@ -464,6 +464,16 @@ def test_search_many_matches_sequential_search_with_regex_metacharacters(monkeyp
             ([{"lang": "en", "text": "Oat Cereal"}], "GrainCo", "3006", nutr),
             ([{"lang": "en", "text": "100% Pure A.B* Juice"}], "JuiceCo", "3007", nutr),
             ([{"lang": "en", "text": "100% Pure AxB Juice"}], "JuiceCo", "3008", nutr),
+            ([{"lang": "en", "text": r"Trail\Mix \d Pack"}], "TrailCo", "3009", nutr),
+            ([{"lang": "en", "text": "TrailMix 5 Pack"}], "TrailCo", "3010", nutr),
+            ([{"lang": "en", "text": "Cheese [Aged] Block"}], "DairyCo", "3011", nutr),
+            ([{"lang": "en", "text": "Cheese a Block"}], "DairyCo", "3012", nutr),
+            ([{"lang": "en", "text": "Tea {2,3} Steep"}], "TeaCo", "3013", nutr),
+            ([{"lang": "en", "text": "Tea  Steep"}], "TeaCo", "3014", nutr),
+            ([{"lang": "en", "text": "Prefix ^Apple$ Suffix"}], "FruitCo", "3015", nutr),
+            ([{"lang": "en", "text": "Apple"}], "FruitCo", "3016", nutr),
+            ([{"lang": "en", "text": "Why? Sauce"}], "SauceCo", "3017", nutr),
+            ([{"lang": "en", "text": "Wh Sauce"}], "SauceCo", "3018", nutr),
         ]
         con.executemany("INSERT INTO items VALUES (?, ?, ?, ?)", records)
         con.table("items").write_parquet(str(parquet_file))
@@ -471,7 +481,17 @@ def test_search_many_matches_sequential_search_with_regex_metacharacters(monkeyp
         con.close()
 
     monkeypatch.setattr(off_parquet, "PARQUET_PATH", parquet_file)
-    queries = ["sugar (brown)", "chicken+drumstick", "oat|barley", "a.b*"]
+    queries = [
+        "sugar (brown)",
+        "chicken+drumstick",
+        "oat|barley",
+        "a.b*",
+        r"trail\mix \d",
+        "cheese [aged]",
+        "tea {2,3}",
+        "^apple$",
+        "why?",
+    ]
 
     off_parquet.clear_search_cache()
     sequential = {q: off_parquet.search(q, k=5) for q in queries}
@@ -480,10 +500,19 @@ def test_search_many_matches_sequential_search_with_regex_metacharacters(monkeyp
     batched = off_parquet.search_many(queries, k=5)
 
     assert batched == sequential
-    assert [p.barcode for p in batched["sugar (brown)"]] == ["3001"]
-    assert [p.barcode for p in batched["chicken+drumstick"]] == ["3003"]
-    assert [p.barcode for p in batched["oat|barley"]] == ["3005"]
-    assert [p.barcode for p in batched["a.b*"]] == ["3007"]
+    expected_barcodes = {
+        "sugar (brown)": ["3001"],
+        "chicken+drumstick": ["3003"],
+        "oat|barley": ["3005"],
+        "a.b*": ["3007"],
+        r"trail\mix \d": ["3009"],
+        "cheese [aged]": ["3011"],
+        "tea {2,3}": ["3013"],
+        "^apple$": ["3015"],
+        "why?": ["3017"],
+    }
+    got_barcodes = {q: [p.barcode for p in batched[q]] for q in queries}
+    assert got_barcodes == expected_barcodes
 
 
 def test_missing_parquet_error_message_and_optional_fallback(monkeypatch, tmp_path):
@@ -775,3 +804,92 @@ def test_retrieve_for_rows_empty_and_invalid_chunk_size():
     assert nutribench_runner_rag.retrieve_for_rows([]) == []
     with pytest.raises(ValueError, match="chunk_size must be positive"):
         nutribench_runner_rag.retrieve_for_rows(["chicken"], chunk_size=0)
+
+
+class _RecordingConnection:
+    def __init__(self, real_con: duckdb.DuckDBPyConnection, *, fail_first_re2: bool = False) -> None:
+        self._real_con = real_con
+        self._fail_first_re2 = fail_first_re2
+        self.executed_sql: list[str] = []
+
+    def execute(self, sql: str, params=None):
+        self.executed_sql.append(sql)
+        if self._fail_first_re2 and "regexp_matches" in sql:
+            self._fail_first_re2 = False
+            raise duckdb.InvalidInputException("Invalid Input Error: simulated RE2 compile failure")
+        return self._real_con.execute(sql, params)
+
+
+def test_batch_query_uses_re2_prefilter_and_defers_nutriments_past_qualify(monkeypatch, tmp_path):
+    parquet_file = tmp_path / "rich.parquet"
+    _write_rich_parquet(parquet_file)
+
+    real_con = duckdb.connect(":memory:")
+    recording_con = _RecordingConnection(real_con)
+    monkeypatch.setattr(off_parquet, "PARQUET_PATH", parquet_file)
+    monkeypatch.setattr(off_parquet, "_connection", lambda: recording_con)
+
+    try:
+        res = off_parquet.search_many(["broccoli", "carrots"], k=4)
+        assert len(res["broccoli"]) == 1
+        assert len(res["carrots"]) == 1
+        assert len(recording_con.executed_sql) == 1
+
+        sql = recording_con.executed_sql[0]
+        assert "regexp_matches(lower(coalesce(x.text, '')), ?)" in sql
+        assert "top_matches AS (" in sql
+        top_matches_select = sql.split("top_matches AS (", 1)[1].split("FROM name_matched m", 1)[0]
+        assert "nutriments" not in top_matches_select
+        outer_select = sql.rsplit("SELECT", 1)[1]
+        assert "m.nutriments" in outer_select
+        assert "JOIN name_matched m ON m.row_id = t.row_id" in outer_select
+    finally:
+        real_con.close()
+
+
+def test_batch_query_falls_back_to_contains_on_re2_compile_error(monkeypatch, tmp_path):
+    parquet_file = tmp_path / "rich.parquet"
+    _write_rich_parquet(parquet_file)
+    monkeypatch.setattr(off_parquet, "PARQUET_PATH", parquet_file)
+
+    queries = ["broccoli", "carrots", "brown sugar"]
+    expected = {q: off_parquet.search(q, k=4) for q in queries}
+    off_parquet.clear_search_cache()
+
+    real_con = duckdb.connect(":memory:")
+    recording_con = _RecordingConnection(real_con, fail_first_re2=True)
+    monkeypatch.setattr(off_parquet, "_connection", lambda: recording_con)
+
+    try:
+        batched = off_parquet.search_many(queries, k=4)
+        assert batched == expected
+        assert len(recording_con.executed_sql) == 2
+        assert "regexp_matches" in recording_con.executed_sql[0]
+        assert "regexp_matches" not in recording_con.executed_sql[1]
+        assert "contains(t, q)" in recording_con.executed_sql[1]
+    finally:
+        real_con.close()
+
+
+def test_batch_query_falls_back_to_contains_when_pattern_exceeds_limit(monkeypatch, tmp_path):
+    parquet_file = tmp_path / "rich.parquet"
+    _write_rich_parquet(parquet_file)
+    monkeypatch.setattr(off_parquet, "PARQUET_PATH", parquet_file)
+
+    queries = ["broccoli", "carrots", "brown sugar"]
+    expected = {q: off_parquet.search(q, k=4) for q in queries}
+    off_parquet.clear_search_cache()
+
+    real_con = duckdb.connect(":memory:")
+    recording_con = _RecordingConnection(real_con)
+    monkeypatch.setattr(off_parquet, "_connection", lambda: recording_con)
+    monkeypatch.setattr(off_parquet, "_MAX_RE2_PATTERN_LEN", 5)
+
+    try:
+        batched = off_parquet.search_many(queries, k=4)
+        assert batched == expected
+        assert len(recording_con.executed_sql) == 1
+        assert "regexp_matches" not in recording_con.executed_sql[0]
+        assert "contains(t, q)" in recording_con.executed_sql[0]
+    finally:
+        real_con.close()
