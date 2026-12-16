@@ -133,7 +133,10 @@ async def run(
     key: str,
     cases: list[rq_corpus.Case],
     system: str = SYSTEM,
+    warmup: bool = False,
 ) -> list[dict]:
+    if concurrency < 1:
+        raise ValueError("concurrency must be >= 1")
     sem = asyncio.Semaphore(concurrency)
 
     async def one(name: str, case: rq_corpus.Case, rep: int) -> dict:
@@ -169,6 +172,8 @@ async def run(
         }
 
     async with httpx.AsyncClient(timeout=TIMEOUT_S + 5) as client:
+        if warmup:
+            await _warm(models, key, system, concurrency, client=client, sem=sem)
         rows = await asyncio.gather(*(one(m, c, r) for m in models for c in cases for r in range(reps)))
     return list(rows)
 
@@ -251,23 +256,36 @@ def estimate_plan_share(
     return dollars, share
 
 
-async def _warm(names: list[str], key: str, system: str, concurrency: int = 4) -> None:
+async def _warm(
+    names: list[str],
+    key: str,
+    system: str,
+    concurrency: int = 4,
+    *,
+    client: httpx.AsyncClient | None = None,
+    sem: asyncio.Semaphore | None = None,
+) -> None:
     """One unscored call per model so a cold load is not scored as latency."""
     if concurrency < 1:
         raise ValueError("concurrency must be >= 1")
     if not names:
         return
     probe = rq_corpus.build_case("off_by_one", "10k").diff
-    sem = asyncio.Semaphore(concurrency)
+    limit = sem if sem is not None else asyncio.Semaphore(concurrency)
 
-    async with httpx.AsyncClient(timeout=TIMEOUT_S + 5) as client:
-
+    async def _run_probes(active_client: httpx.AsyncClient) -> None:
         async def one(name: str) -> None:
             model, extra, *_ = MODELS[name]
-            async with sem:
-                await call(client, key, model, extra, probe, system)
+            async with limit:
+                await call(active_client, key, model, extra, probe, system)
 
         await asyncio.gather(*(one(name) for name in names))
+
+    if client is not None:
+        await _run_probes(client)
+    else:
+        async with httpx.AsyncClient(timeout=TIMEOUT_S + 5) as owned_client:
+            await _run_probes(owned_client)
 
 
 def apply_prices(overrides: list[str]) -> None:
@@ -420,9 +438,7 @@ def main() -> None:
         cases += rq_history.load_cases(gh_workers=args.gh_workers, no_cache=args.no_cache)
     _check_plan(names, args.reps, cases, args.max_plan_share)
     system = Path(args.system_file).read_text() if args.system_file else SYSTEM
-    if args.warmup:
-        asyncio.run(_warm(names, key, system, args.concurrency))
-    rows = asyncio.run(run(names, args.reps, args.concurrency, key, cases, system))
+    rows = asyncio.run(run(names, args.reps, args.concurrency, key, cases, system, warmup=args.warmup))
     text = report(rows, args.chain_out)
     print(text)
     if args.out:
