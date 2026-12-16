@@ -438,3 +438,115 @@ def test_v2_enforces_serious_severity():
         )
         assert out.caught
         assert out.false_positives == 0
+
+
+def test_warm_runs_probes_concurrently_up_to_limit(monkeypatch):
+    import asyncio
+
+    import rq_runner
+
+    models = ["hy3", "glm-5.2", "kimi-k2.7-code", "longcat-2.0"]
+    in_flight = 0
+    peak = 0
+    probed: list[str] = []
+    gate = asyncio.Event()
+
+    async def fake_call(_client, _key, model, _extra, _diff, _system=rq_runner.SYSTEM):
+        nonlocal in_flight, peak
+        in_flight += 1
+        peak = max(peak, in_flight)
+        probed.append(model)
+        if peak >= 2:
+            gate.set()
+        try:
+            await asyncio.wait_for(gate.wait(), timeout=2.0)
+            await asyncio.sleep(0.01)
+        finally:
+            in_flight -= 1
+        return {"text": '{"findings":[]}', "seconds": 0.01, "in_tok": 1, "out_tok": 1}
+
+    monkeypatch.setattr(rq_runner, "call", fake_call)
+    asyncio.run(rq_runner._warm(models, "k", rq_runner.SYSTEM, concurrency=2))
+    assert 1 < peak <= 2
+    assert set(probed) == set(models)
+
+
+def test_warm_runs_probes_serially_when_concurrency_is_one(monkeypatch):
+    import asyncio
+
+    import rq_runner
+
+    models = ["hy3", "glm-5.2", "kimi-k2.7-code"]
+    in_flight = 0
+    peak = 0
+    probed: list[str] = []
+
+    async def fake_call(_client, _key, model, _extra, _diff, _system=rq_runner.SYSTEM):
+        nonlocal in_flight, peak
+        in_flight += 1
+        peak = max(peak, in_flight)
+        probed.append(model)
+        try:
+            await asyncio.sleep(0.01)
+        finally:
+            in_flight -= 1
+        return {"text": '{"findings":[]}', "seconds": 0.01, "in_tok": 1, "out_tok": 1}
+
+    monkeypatch.setattr(rq_runner, "call", fake_call)
+    asyncio.run(rq_runner._warm(models, "k", rq_runner.SYSTEM, concurrency=1))
+    assert peak == 1
+    assert probed == models
+
+
+def test_warm_rejects_non_positive_concurrency():
+    import asyncio
+
+    import pytest
+    import rq_runner
+
+    for bad in (0, -1):
+        with pytest.raises(ValueError, match="concurrency must be >= 1"):
+            asyncio.run(rq_runner._warm(["hy3"], "k", rq_runner.SYSTEM, concurrency=bad))
+
+
+def test_args_validates_concurrency(monkeypatch):
+    import sys
+
+    import pytest
+    import rq_runner
+
+    monkeypatch.setattr(sys, "argv", ["rq_runner.py"])
+    assert rq_runner._args().concurrency == 4
+
+    monkeypatch.setattr(sys, "argv", ["rq_runner.py", "--concurrency", "2"])
+    assert rq_runner._args().concurrency == 2
+
+    for bad in ("0", "-1"):
+        monkeypatch.setattr(sys, "argv", ["rq_runner.py", "--concurrency", bad])
+        with pytest.raises(SystemExit) as exc_info:
+            rq_runner._args()
+        assert exc_info.value.code != 0
+
+
+def test_main_passes_concurrency_to_warm(monkeypatch):
+    import sys
+
+    import rq_runner
+
+    seen: list[tuple[list[str], int]] = []
+
+    async def fake_warm(names, _key, _system, concurrency=4):
+        seen.append((list(names), concurrency))
+
+    async def fake_run(*_args, **_kwargs):
+        return [_row("hy3", "off_by_one", "10k")]
+
+    monkeypatch.setenv("OPENCODE_GO_API_KEY", "test-key")
+    monkeypatch.setattr(
+        sys, "argv", ["rq_runner.py", "--models", "hy3", "--reps", "1", "--warmup", "--concurrency", "3"]
+    )
+    monkeypatch.setattr(rq_runner, "_warm", fake_warm)
+    monkeypatch.setattr(rq_runner, "run", fake_run)
+    monkeypatch.setattr(rq_runner, "_check_plan", lambda *_args: None)
+    rq_runner.main()
+    assert seen == [(["hy3"], 3)]
