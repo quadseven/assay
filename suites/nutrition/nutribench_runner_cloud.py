@@ -1,11 +1,12 @@
 """NutriBench cloud-LLM runner  --  OpenAI-compatible providers.
 
 Generic runner for any OpenAI-compat backend (Poolside, OpenRouter,
-Anthropic, Together, Groq, etc.). Reads provider config (base URL +
-default model + SSM key path) from a small registry below.
+Anthropic, Gemini, OpenAI, etc.). Reads provider config (base URL,
+default model, and API key env var) from `nutribench_core.PROVIDERS`.
 
 Differs from `nutribench_runner.py` (Ollama):
-  - Uses `openai` SDK over HTTPS
+  - Sends raw `httpx` requests over HTTPS with bounded concurrency
+    (`--concurrency`, default 4; 1 for serial execution)
   - `response_format={"type": "json_object"}` (no GBNF  --  most cloud
     providers don't expose token-level grammar; relies on system-prompt
     discipline + schema-shape validation post-parse)

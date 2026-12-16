@@ -112,7 +112,7 @@ measure; these are the settings the suites read:
 | `DD_LLMOBS_ML_APP`, `DD_SITE` | environment | Optional telemetry app and site (defaults `nutribench-eval` and `datadoghq.com`). |
 | `OPENROUTER_REFERER` | environment | Optional cloud-arm request attribution (defaults to this public repository URL). |
 | `LEAKSCAN_TERMS` | environment | Optional local terms file path for `tools/leakscan.py` when `--terms` is omitted (defaults to gitignored `tools/leakscan.local.txt`). |
-| `--provider`, `--model` | command line | Nutrition cloud runs require `--provider` to select its key and default model; `--model` overrides that model. |
+| `--provider`, `--model`, `--concurrency`, `--no-thinking` | command line | Nutrition cloud runs require `--provider` to select its key and default model; `--model` overrides that model, `--concurrency` sets concurrent requests (default `4`, `1` for serial), and `--no-thinking` disables hidden-CoT on reasoning models. |
 | `--url`, `--model`, `--trials`, `--context-tokens` | command line | Endpoint and model for the spark_serving and persona_chat probes; optional `--trials` (default `3`) and `--context-tokens` (default `8192`) for spark_serving. |
 | `--agent`, `--label`, `--endpoint` | command line | Required agent command, result label and model-server `HOST:PORT` for agentic_coding. |
 | `--env`, `--endpoint-model` | command line | Pass the agent its proxy address through `{endpoint_host}` and `{endpoint_port}` in `--env` values; set the wire model when it differs from the label. |
