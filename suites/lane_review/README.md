@@ -65,6 +65,24 @@ that checkout, the same function its review dispatch calls, so the replay is
 the shipped code. A checkout from before that module replays its
 `criteria_coverage` check the way its dispatch ran it. No model runs.
 
+### CLI options and environment
+
+| Option / variable | Meaning |
+|---|---|
+| `--grug PATH` | Local grug checkout to replay (mutually exclusive with `--live`; one is required). |
+| `--live` | Score Elder's recorded verdict at merge from each fixture (mutually exclusive with `--grug`). |
+| `--corpus PATH` | Corpus JSONL file to replay (default `fixtures/corpus.jsonl`). |
+| `--out PATH` | Write the aggregate score and per-fixture verdicts as JSON. |
+| `--show {missed,fp,all}` | Print matching fixtures: `missed` (unblocked DAMAGING), `fp` (blocked GOOD), or `all`. |
+| `--pipeline` | With `--grug`, replay the whole review including model calls via `lr_pipeline.py` (needs `LR_GATEWAY_URL`). |
+| `--cache PATH` | Model reply cache directory for `--pipeline` (default `.cache/lane_review`). |
+| `--workers N` | Concurrent fixtures reviewed at once in `--pipeline` mode (default `2`). |
+| `--seed N` | Deterministic replay seed for `--pipeline` mode (default `0`). |
+| `--only IDS` | Comma-separated fixture IDs to replay. |
+| `--sample N` | Replay a fixed hash-ordered sample of `N` fixtures of each label. |
+| `LR_GATEWAY_URL` | Inference gateway base URL (required by `--pipeline`). |
+| `LR_DEBUG` | When set to a non-empty value, prints per-call model trace lines (`LRDBG ...`) to stderr. |
+
 ### The whole review, model included
 
 ```
@@ -87,18 +105,26 @@ example `uv run --with-requirements ../grug/services/webhook/requirements.txt
   Only keyless routes run: the inference gateway's free provider pool and
   the GPU hosts behind it. Keyed tiers get an empty key and are skipped, so
   no paid key is read. The gateway address is private and never committed:
-  pass it in `LR_GATEWAY_URL`.
+  pass it in `LR_GATEWAY_URL`. Set `LR_DEBUG=1` to print per-call model
+  traces to stderr.
 - Isolation: every HTTP request to a host other than the gateway fails as a
   connection error, which dispatch already treats as missing context. No
   GitHub token, database or cloud credential is used.
-- Cache: each model call's outcome, failures included, is stored under
-  `.cache/lane_review/` (ignored by git), keyed by the tier (backend and
-  route), the exact messages and their occurrence. A rerun with the same
-  prompts walks the review chain exactly as the first run did and calls no
-  model, so a change to the deterministic checks is scored against the
-  same model output. Keying by messages alone let one tier's stored reply
-  answer another tier's call and changed what a rerun reviewed. `--cache`
-  moves it; `--workers` sets how many fixtures are reviewed at once.
+- Cache: each model call's outcome is stored under `.cache/lane_review/`
+  (ignored by git) using schema v2 keyed by
+  `(scope, tier, config, messages, occurrence)`. `scope` is the fixture ID
+  (so concurrent workers never share or race on occurrence counters),
+  `tier` is the backend and route, `config` uses `_config_fingerprint`
+  (canonicalized model and sampling parameters), `messages` is the exact
+  prompt payload, and `occurrence` counts prior calls for that
+  `(scope, digest)` pair. HTTP error statuses and `httpx` transport errors
+  are cached and replayed so a rerun walks the review chain exactly as the
+  first run did without calling a model; `_replayable()` skips non-`httpx`
+  `RequestError` subclasses (such as a local rate limiter's error) from
+  caching and replay so those calls run again instead of being replayed.
+  `--cache` moves the cache directory; `--workers` (default `2`) sets how
+  many fixtures are reviewed at once; `--seed` (default `0`) sets the
+  per-fixture deterministic replay seed.
 - A fixture whose review degraded (every model failed, partial coverage)
   is an error, left out of every denominator and counted apart.
 - The fixtures' repositories were private, so the replay marks them

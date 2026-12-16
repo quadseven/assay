@@ -205,3 +205,35 @@ def test_corpus_is_ascii_json_lines():
     raw.decode("ascii")
     for line in raw.decode().splitlines():
         json.loads(line)
+
+
+def test_cli_flags_and_debug_env_documented_in_readmes():
+    parser = lr_runner._parser()
+    flags = sorted(
+        opt
+        for action in parser._actions
+        for opt in action.option_strings
+        if opt.startswith("--") and opt != "--help"
+    )
+    assert flags, "expected CLI flags from lr_runner._parser()"
+
+    suite_readme = (lr_runner.HERE / "README.md").read_text(encoding="utf-8")
+    root_readme = (lr_runner.HERE.parents[1] / "README.md").read_text(encoding="utf-8")
+    lane_review_rows = [
+        line for line in root_readme.splitlines() if line.startswith("|") and "lr_runner.py" in line
+    ]
+    assert len(lane_review_rows) == 1, "expected a dedicated lane_review CLI row in root README.md"
+    lane_review_row = lane_review_rows[0]
+
+    for flag in flags:
+        assert flag in suite_readme, f"{flag} missing from suites/lane_review/README.md"
+        assert flag in root_readme, f"{flag} missing from README.md"
+        assert flag in lane_review_row, f"{flag} missing from lane_review Configuration row in README.md"
+
+    show_action = next(a for a in parser._actions if "--show" in a.option_strings)
+    for choice in show_action.choices or ():
+        assert choice in suite_readme, f"--show choice {choice!r} missing from suites/lane_review/README.md"
+
+    for env_var in ("LR_GATEWAY_URL", "LR_DEBUG"):
+        assert env_var in suite_readme, f"{env_var} missing from suites/lane_review/README.md"
+        assert env_var in root_readme, f"{env_var} missing from README.md"

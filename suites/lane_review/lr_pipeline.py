@@ -28,12 +28,17 @@ reviewed at once. The GPU hosts run one generation at a time; a full
 corpus takes hours. `--sample N` replays a fixed sample of N damaging and N
 good fixtures.
 
-Cache: every model call's outcome, failures included, is stored under
-`--cache` (default `.cache/lane_review`, not committed), keyed by the tier
-(backend and route), the exact messages sent, and how many calls to that
-tier with those messages came before. A rerun with the same prompts walks
-the chain exactly as the first run did and calls no model, so a change to
-the deterministic checks is measured against the same model output.
+Cache: model call outcomes are stored under `--cache` (default
+`.cache/lane_review`, not committed) using schema v2 keyed by
+`(scope, tier, config, messages, occurrence)`. `scope` is the active fixture
+ID (so concurrent workers never share or race on occurrence counters), `tier`
+is the backend and route, `config` uses `_config_fingerprint` (model and
+sampling settings), `messages` is the exact prompt list sent, and
+`occurrence` counts prior calls for that `(scope, digest)` pair. HTTP error
+statuses and `httpx` transport errors are cached and replayed so a rerun
+walks the chain exactly as the first run did without calling a model;
+`_replayable()` excludes non-`httpx` `RequestError` subclasses from caching
+and replay so those local failures run again on their own.
 """
 
 from __future__ import annotations
