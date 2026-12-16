@@ -10,15 +10,19 @@
 
     python3 fs_runner.py --fingerprint
 
-The deterministic arm reads the steering tree(s), grades every case, and exits
-non-zero when a case fails or when a baseline case that used to pass now
-fails. The optional live arm (`--engine-url`) asks an OpenAI-compatible
-endpoint each case's prompt and grades the reply with the case's `answer`.
+The deterministic arm reads the steering tree(s), grades every case, prints
+failed cases and baseline regressions to stderr, and exits 1 when `--check` is
+set and any case fails or any baseline regression is detected (without
+`--check`, grading exits 0; setup or corpus errors exit 2). The optional live
+arm (`--engine-url`) asks an OpenAI-compatible endpoint each case's prompt and
+grades the reply with the case's `answer`.
 
-Journaling is a seam, not a dependency: `--journal` appends the pass rate to
-`results/fleet_scorecard.jsonl`, and runs `--journal-cmd "Fleet Scorecard"
-<line>` when one is configured (the fleet pod's `wow-journal`). A public CI
-runner has neither, so it publishes the artifact and the fleet job journals it.
+Journaling is a seam, not a dependency: when `--journal-cmd` is configured (for
+example the fleet pod's `wow-journal`), `--journal` runs `--journal-cmd
+"Fleet Scorecard" <line>` and returns once it succeeds; it appends to
+`results/fleet_scorecard.jsonl` only as a fallback when `--journal-cmd` is
+unset or fails. A public CI runner has no journal command, so it publishes the
+artifact and the fleet job journals it.
 """
 
 from __future__ import annotations

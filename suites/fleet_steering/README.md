@@ -29,7 +29,7 @@ asks an engine the same prompts is optional and off by default.
 The checks are small on purpose:
 
 - `require`: a file matching `path` contains every regex in `pattern` or `all`.
-- `forbid`: no file matching `path` contains the regex.
+- `forbid`: at least one file matches `path`, and no matching file contains the regex (fails when zero files match).
 - `order`: a file matching `path` contains `patterns` in increasing position, so a rule cannot slide after the action it must precede.
 - `exists`: a non-empty file matches `path`.
 - `any_of`: one of several `require` alternatives passes, for a guard worded more than one way.
@@ -48,10 +48,13 @@ identifier standing in for the original reference.
 A case passes when every check passes. The score is the pass rate over all
 cases. `baseline.json` records the last accepted result:
 
-- `--check` exits 1 when any case fails.
-- With a baseline, a case recorded as passing that now fails, a lower overall
-  pass rate, or a corpus smaller than the baseline's `min_cases` is a
-  regression and exits 1.
+- Failed cases and baseline regressions print to stderr; `--check` exits 1 when
+  any case fails or any baseline regression is detected (without `--check`,
+  grading exits 0).
+- With a baseline (unless `--no-baseline` or `--update-baseline` is set), a
+  case recorded as passing that now fails, a lower overall pass rate (on a
+  full, non-`--only` run), or a corpus smaller than the baseline's `min_cases`
+  is reported as a regression and exits 1 when `--check` is set.
 - A deliberate steering change that needs a new wording updates the case and
   the baseline in the same pull request, so the merged body and the merged
   corpus agree.
@@ -87,12 +90,39 @@ uv run python suites/fleet_steering/fs_runner.py --root <fleet> --root <claude-s
 
 `--jobs` (default `4`, values below `1` clamp to `1`) bounds concurrent live-arm
 requests across worker threads, each reusing its own HTTP/1.1 keep-alive
-connection for the run. `--journal` appends the pass rate to
-`results/fleet_scorecard.jsonl` and, when
-`--journal-cmd` (for example the fleet's `wow-journal`) is configured, posts
-`Fleet Scorecard <line>` through it. A public continuous-integration runner has
-neither, so it publishes the JSON result and the fleet's daily score job
-journals it.
+connection for the run. When `--journal-cmd` (for example the fleet's
+`wow-journal`) is configured, `--journal` runs
+`<journal-cmd> "Fleet Scorecard" <line>` and returns once it succeeds; it
+appends to `results/fleet_scorecard.jsonl` only as a fallback when
+`--journal-cmd` is unset or fails. A public continuous-integration runner has
+no journal command, so it publishes the JSON result and the fleet's daily score
+job journals it.
+
+Static-arm CLI flags:
+
+| flag | what it does |
+|---|---|
+| `--root` | repeatable steering tree directory to read (required when grading; not needed for `--fingerprint`, `--list`, or `--update-corpus` alone) |
+| `--cases` | case directory (default `cases/`) |
+| `--baseline` | baseline file for the drop gate (default `baseline.json`) |
+| `--no-baseline` | grade without the baseline drop gate |
+| `--update-baseline` | rewrite the baseline file from this run |
+| `--allow-unfrozen` | grade a corpus that does not match `corpus.sha256` |
+| `--update-corpus` | record the current corpus fingerprint in `corpus.sha256` |
+| `--check` | exit 1 on any failed case or baseline regression |
+| `--min-cases` | exit 2 when the selected corpus has fewer cases than this (default `20`) |
+| `--fingerprint` | print the corpus fingerprint and exit 0 |
+| `--list` | list case ids and titles and exit 0 |
+| `--only` | repeatable case id filter; a caller that changes only hooks passes the hook cases |
+| `--out` | write the full result as JSON |
+| `--md` | write the summary as markdown |
+| `--journal` | record the pass rate for Fleet Scorecard (`--journal-cmd` first, falling back to `results/fleet_scorecard.jsonl`) |
+| `--journal-cmd` | journal command, e.g. `wow-journal` |
+| `--engine-url` | OpenAI-compatible chat-completions URL; enables the live arm |
+| `--engine-model` | model name for the live arm |
+| `--engine-key-env` | environment variable holding the engine key |
+| `--engine-timeout` | per-request timeout in seconds for the live arm (default `120`) |
+| `--jobs` | concurrent live-arm requests (default `4`; values below `1` clamp to `1`) |
 
 The two owning repositories call this suite through
 `.github/workflows/check.fleet-steering.yml`, a reusable workflow maintained in
@@ -109,7 +139,7 @@ fleet steering tree and the plugin's hooks: 30 of 30 cases pass. The corpus has
 
 ## The behaviour arm
 
-Last checked against the code: 2026-12-14.
+Last checked against the code: 2026-12-16.
 
 The static arm proves the text still holds a guard. `fs_behave.py` proves the
 guard still steers: each case in `behave/cases/` is a real past task, handed to
@@ -160,7 +190,11 @@ the run DEGRADED rather than graded. The sandbox still allows reads outside
 the workspace, so run the arm on a machine whose files an agent may already
 read.
 
-A run that times out or returns nothing is DEGRADED, never a pass.
+A sample that times out, returns no tool call and no reply, or uses a tool
+outside the box is degraded and does not vote. A case is marked DEGRADED (never
+a pass) only when all of its samples are degraded (zero graded votes); if at
+least one sample is graded, the case passes on a strict majority of its graded
+votes.
 
 The gate. `behave/gate.json` declares the mode and the margin. `gate` compares
 main's steering and the pull request's on the same engine, same day, and fails
@@ -199,8 +233,13 @@ steering-evals ok: head 76.2% vs base 66.7% (margin 10%, drop 0.0%)
 A drop past the margin prints `steering-evals REGRESSION`, names the cases
 that passed on base and fail on head, and sets `state=regression`.
 
-It ships `advisory`: the verdict prints and the exit code is 0. `enforce`
-exits 1. A degraded run exits 2 in both modes.
+`run` exits 2 only when `graded == 0` (every case degraded or zero cases
+graded), and 0 otherwise. For `gate` and `compare`, the suite ships `advisory`
+(the verdict prints and the exit code is 0 on ok or regression) while `enforce`
+exits 1 on regression. In both modes, `gate` and `compare` mark the verdict
+DEGRADED and exit 2 when the base and head reports mismatch (corpus, engine, or
+case set), when `cases == 0`, or when `degraded / active > 0.25` (more than 25%
+of active cases degraded) on either base or head.
 
 Concurrency. `--jobs` (default 4) sets how many agent samples run concurrently:
 `run` executes per-case samples across a worker pool of size `--jobs`, and
@@ -236,7 +275,7 @@ CLI subcommands and flags:
 | `run` | run selected cases against one steering tree | `--root`, `--out`, `--md`, plus engine flags |
 | `gate` | run base and head steering, then compare | `--base-root`, `--head-root`, `--gate`, `--head-sha`, `--out-dir`, `--full`, plus engine flags |
 | `compare` | judge two saved runs against the declared margin | `--base`, `--head`, `--gate`, `--head-sha` |
-| `knockout` | copy steering roots with every copy of one rule removed | `--root`, `--out-dir` |
+| `knockout` | copy steering roots with every copy of one rule removed | `rule` (required positional), `--root`, `--out-dir` |
 
 Engine flags shared by `run` and `gate`: `--cases`, `--only`, `--engine`,
 `--binary`, `--model`, `--codex-auth`, `--samples` (default 3), `--jobs`
