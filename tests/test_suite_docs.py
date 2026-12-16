@@ -20,21 +20,71 @@ import re
 from pathlib import Path
 
 import pytest
-
-ROOT = Path(__file__).resolve().parent.parent
-
-# Public quadseven repositories that suite READMEs are permitted to link to.
-PUBLIC_REPOS = frozenset({"assay", "infra-public"})
+from _doc_guard import (
+    EXCLUDED_CONFIG_PATHS as EXCLUDED_SUITE_SCRIPT_PREFIXES,
+)
+from _doc_guard import (
+    PUBLIC_REPOS,
+    ROOT,
+    SHARED_ROOT_ENV_VARS,
+    contains_setting_token,
+    discover_suite_dirs,
+    discover_suite_readmes,
+    extract_heading_slugs,
+)
+from _doc_guard import (
+    extract_literal_env_reads as _extract_env_vars,
+)
+from _doc_guard import (
+    extract_provider_env_keys as _extract_provider_env_keys,
+)
+from _doc_guard import (
+    extract_required_cli_flags as _extract_required_cli_flags,
+)
+from _doc_guard import (
+    iter_suite_scripts as _iter_suite_scripts,
+)
+from _doc_guard import (
+    strip_fenced_blocks as _strip_fenced_blocks,
+)
 
 # Standard OS / system environment variables excluded from suite README parity.
 # - PATH: standard OS executable search path used by subprocess helpers.
 ALLOWED_SYSTEM_ENV_VARS = frozenset({"PATH"})
 
-# Internal container adapter scripts invoked by lg_replay.py inside the
-# replay container rather than directly by users.
-EXCLUDED_SUITE_SCRIPT_PREFIXES = ("suites/loom_gates/adapters/",)
+# Gitignored repo-relative files referenced in documentation by design.
+_GITIGNORED_REPO_REFS = frozenset({"tools/leakscan.local.txt"})
 
-_PROVIDER_KEY_FIELDS = frozenset({"api_key_env", "key_env"})
+# Explicit, minimal allowlist of backticked filenames in suite READMEs that
+# intentionally name external-repo files, runtime-generated outputs, negative
+# examples, or files owned by concurrent open PRs (assay#190, assay#201) that
+# this PR must not edit.
+_NONLOCAL_BACKTICK_REFS: frozenset[tuple[str, str]] = frozenset(
+    {
+        # suites/agentic_coding/README.md (open in assay#190; task fixtures live under tasks/<name>/):
+        ("suites/agentic_coding/README.md", "record_store.py"),
+        ("suites/agentic_coding/README.md", "serializer.py"),
+        ("suites/agentic_coding/README.md", "cache.py"),
+        ("suites/agentic_coding/README.md", "conftest.py"),
+        # suites/fleet_steering/README.md (external fleet checkout files & runtime fallback log):
+        ("suites/fleet_steering/README.md", "RULES.md"),
+        ("suites/fleet_steering/README.md", "FLEET.md"),
+        ("suites/fleet_steering/README.md", "hooks/hooks.json"),
+        ("suites/fleet_steering/README.md", "results/fleet_scorecard.jsonl"),
+        # suites/lane_review/README.md (external PR diff target example):
+        ("suites/lane_review/README.md", "k8s/consumer-deployment.yaml"),
+        # suites/loom_gates/README.md (external loom checkout files):
+        ("suites/loom_gates/README.md", "bus/criteria_gate.py"),
+        ("suites/loom_gates/README.md", "run_lane.sh"),
+        # suites/persona_chat/README.md (explicit negative example: "not `contracts.py` / `prompts.py`"):
+        ("suites/persona_chat/README.md", "contracts.py"),
+        ("suites/persona_chat/README.md", "prompts.py"),
+        # suites/review_quality/README.md (open in assay#201):
+        ("suites/review_quality/README.md", "cases.json"),
+        # suites/spark_serving/README.md (external consumer smoke script):
+        ("suites/spark_serving/README.md", "smoke_test_consumers.py"),
+    }
+)
 
 _NUMBER_WORDS: dict[str, int] = {
     "zero": 0,
@@ -86,45 +136,8 @@ _ORG_REPO_RE = re.compile(r"github\.com/quadseven/([A-Za-z0-9_.-]+)")
 _INLINE_LINK_RE = re.compile(r"!?\[[^\]]*\]\(([^)]+)\)")
 _REF_LINK_DEF_RE = re.compile(r"^\s*\[[^\]]+\]:\s*(\S+)", re.MULTILINE)
 _BACKTICK_REPO_REF_RE = re.compile(r"`((?:suites|tools|tests)/[^`\s]+)`")
+_BACKTICK_SUITE_FILE_RE = re.compile(r"`([A-Za-z0-9_./-]+\.(?:py|json|ya?ml|sh|md|txt|toml|sql|jsonl|csv))`")
 _PLACEHOLDER_CHARS = frozenset("*<>?{}[]$")
-
-
-def discover_suite_dirs(root: Path = ROOT) -> list[str]:
-    """Return sorted suite directory names under `suites/`."""
-    suites_dir = root / "suites"
-    if not suites_dir.is_dir():
-        return []
-    return sorted(
-        p.name
-        for p in suites_dir.iterdir()
-        if p.is_dir() and not p.name.startswith(".") and not p.name.startswith("__")
-    )
-
-
-def discover_suite_readmes(root: Path = ROOT) -> list[Path]:
-    """Return `suites/README.md` (if present) and every `suites/<name>/README.md`."""
-    readmes: list[Path] = []
-    index_readme = root / "suites" / "README.md"
-    if index_readme.is_file():
-        readmes.append(index_readme)
-    for name in discover_suite_dirs(root):
-        readme = root / "suites" / name / "README.md"
-        if readme.is_file():
-            readmes.append(readme)
-    return readmes
-
-
-def _strip_fenced_blocks(text: str) -> str:
-    """Return markdown text with fenced code blocks removed."""
-    lines: list[str] = []
-    fenced = False
-    for line in text.splitlines():
-        if line.strip().startswith(("```", "~~~")):
-            fenced = not fenced
-            continue
-        if not fenced:
-            lines.append(line)
-    return "\n".join(lines)
 
 
 def _parse_count_token(token: str) -> int | None:
@@ -181,18 +194,23 @@ def find_hygiene_errors(root: Path = ROOT) -> list[str]:
     return errors
 
 
-def _clean_link_target(raw_target: str) -> str | None:
-    """Normalize a Markdown link target; return None for external or anchor-only links."""
+def _parse_link_target(raw_target: str) -> tuple[str | None, str | None]:
+    """Return `(path_part, anchor)` for local Markdown links, or `(None, None)` for external URLs."""
     target = raw_target.strip()
     if target.startswith("<") and target.endswith(">"):
         target = target[1:-1].strip()
     if not target:
-        return None
+        return None, None
     target = target.split()[0]
-    if target.startswith(("http://", "https://", "mailto:", "#")):
-        return None
-    path_part = target.split("#", 1)[0].split("?", 1)[0]
-    return path_part or None
+    if target.startswith(("http://", "https://", "mailto:")):
+        return None, None
+    if "#" in target:
+        path_raw, fragment = target.split("#", 1)
+    else:
+        path_raw, fragment = target, None
+    path_part = path_raw.split("?", 1)[0] or None
+    anchor = fragment or None
+    return path_part, anchor
 
 
 def _is_gitignored_data_ref(ref: str) -> bool:
@@ -201,156 +219,108 @@ def _is_gitignored_data_ref(ref: str) -> bool:
     return len(parts) >= 4 and parts[0] == "suites" and parts[2] == "data" and parts[3] != "README.md"
 
 
-def _check_relative_links(root: Path, readme: Path, prose: str) -> list[str]:
+def _check_relative_links(
+    root: Path,
+    readme: Path,
+    prose: str,
+    slug_cache: dict[Path, set[str]] | None = None,
+) -> list[str]:
     errors: list[str] = []
     rel = readme.relative_to(root).as_posix()
     root_resolved = root.resolve()
+    if slug_cache is None:
+        slug_cache = {}
 
     raw_targets = [m.group(1) for m in _INLINE_LINK_RE.finditer(prose)]
     raw_targets.extend(m.group(1) for m in _REF_LINK_DEF_RE.finditer(prose))
 
     for raw_target in raw_targets:
-        path_part = _clean_link_target(raw_target)
-        if path_part is None:
+        path_part, anchor = _parse_link_target(raw_target)
+        if path_part is None and anchor is None:
             continue
-        resolved = (readme.parent / path_part).resolve()
-        if not resolved.is_relative_to(root_resolved) or not resolved.exists():
-            errors.append(f"{rel}: broken relative link `{path_part}`")
+
+        if path_part is None:
+            target_path = readme.resolve()
+        else:
+            target_path = (readme.parent / path_part).resolve()
+            if not target_path.is_relative_to(root_resolved) or not target_path.exists():
+                errors.append(f"{rel}: broken relative link `{path_part}`")
+                continue
+
+        if anchor is not None:
+            if not target_path.is_file():
+                errors.append(f"{rel}: broken anchor `#{anchor}` (target `{path_part or rel}` is not a file)")
+                continue
+            slugs = slug_cache.get(target_path)
+            if slugs is None:
+                slugs = extract_heading_slugs(target_path.read_text(encoding="utf-8"))
+                slug_cache[target_path] = slugs
+            if anchor.lower() not in slugs:
+                target_label = f"{path_part}#{anchor}" if path_part else f"#{anchor}"
+                errors.append(f"{rel}: broken anchor link `{target_label}`")
     return errors
 
 
 def _check_backtick_refs(root: Path, readme: Path, prose: str) -> list[str]:
     errors: list[str] = []
     rel = readme.relative_to(root).as_posix()
+    is_individual_suite_readme = (
+        readme.name == "README.md"
+        and readme.parent.parent == (root / "suites")
+        and readme.parent != (root / "suites")
+    )
+
     for match in _BACKTICK_REPO_REF_RE.finditer(prose):
         ref = match.group(1).rstrip(".,;:)")
         ref = ref.split("::", 1)[0]
         if any(ch in _PLACEHOLDER_CHARS for ch in ref):
             continue
-        if _is_gitignored_data_ref(ref):
+        if _is_gitignored_data_ref(ref) or ref in _GITIGNORED_REPO_REFS:
             continue
         if not (root / ref).exists():
             errors.append(f"{rel}: broken local file reference `{ref}`")
+
+    if is_individual_suite_readme:
+        for match in _BACKTICK_SUITE_FILE_RE.finditer(prose):
+            ref = match.group(1).rstrip(".,;:)")
+            if ref.startswith(("suites/", "tools/", "tests/", ".")):
+                continue
+            if any(ch in _PLACEHOLDER_CHARS for ch in ref):
+                continue
+            if ref.endswith(".private.json") or (rel, ref) in _NONLOCAL_BACKTICK_REFS:
+                continue
+            if (readme.parent / ref).exists() or (root / ref).exists():
+                continue
+            errors.append(f"{rel}: broken suite-relative file reference `{ref}`")
     return errors
 
 
 def find_broken_link_errors(root: Path = ROOT) -> list[str]:
-    """Verify relative links and backtick repo-relative path refs resolve on disk."""
+    """Verify relative links, `#anchor` fragments, and backtick file refs resolve on disk."""
     errors: list[str] = []
-    for readme in discover_suite_readmes(root):
-        prose = _strip_fenced_blocks(readme.read_text(encoding="utf-8"))
-        errors.extend(_check_relative_links(root, readme, prose))
-        errors.extend(_check_backtick_refs(root, readme, prose))
+    slug_cache: dict[Path, set[str]] = {}
+    docs: list[Path] = []
+    for top_doc in (root / "README.md", root / "AGENTS.md"):
+        if top_doc.is_file():
+            docs.append(top_doc)
+    docs.extend(discover_suite_readmes(root))
+
+    for doc in docs:
+        prose = _strip_fenced_blocks(doc.read_text(encoding="utf-8"))
+        errors.extend(_check_relative_links(root, doc, prose, slug_cache=slug_cache))
+        errors.extend(_check_backtick_refs(root, doc, prose))
     return errors
 
 
-def _is_os_environ(node: ast.AST) -> bool:
-    return (
-        isinstance(node, ast.Attribute)
-        and node.attr == "environ"
-        and isinstance(node.value, ast.Name)
-        and node.value.id == "os"
-    )
+def find_ast_parity_errors(
+    root: Path = ROOT,
+    shared_env_vars: frozenset[str] = SHARED_ROOT_ENV_VARS,
+) -> list[str]:
+    """Verify required CLI flags and suite-specific env vars appear in each suite's own README.
 
-
-def _extract_env_vars(tree: ast.AST) -> set[str]:
-    """Extract literal environment variable names read via `os.getenv` / `os.environ`."""
-    found: set[str] = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
-            is_getenv = (
-                node.func.attr == "getenv"
-                and isinstance(node.func.value, ast.Name)
-                and node.func.value.id == "os"
-            )
-            is_environ_get = node.func.attr == "get" and _is_os_environ(node.func.value)
-            if (
-                (is_getenv or is_environ_get)
-                and node.args
-                and isinstance(node.args[0], ast.Constant)
-                and isinstance(node.args[0].value, str)
-            ):
-                found.add(node.args[0].value)
-        elif (
-            isinstance(node, ast.Subscript)
-            and isinstance(node.ctx, ast.Load)
-            and _is_os_environ(node.value)
-            and isinstance(node.slice, ast.Constant)
-            and isinstance(node.slice.value, str)
-        ):
-            found.add(node.slice.value)
-        elif (
-            isinstance(node, ast.Compare)
-            and isinstance(node.left, ast.Constant)
-            and isinstance(node.left.value, str)
-        ):
-            for op, comp in zip(node.ops, node.comparators, strict=True):
-                if isinstance(op, (ast.In, ast.NotIn)) and _is_os_environ(comp):
-                    found.add(node.left.value)
-    return found
-
-
-def _extract_provider_env_keys(tree: ast.AST) -> set[str]:
-    """Extract env var names from structured provider key tables (`api_key_env` / `key_env`)."""
-    found: set[str] = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Call):
-            for kw in node.keywords:
-                if (
-                    kw.arg in _PROVIDER_KEY_FIELDS
-                    and isinstance(kw.value, ast.Constant)
-                    and isinstance(kw.value.value, str)
-                ):
-                    found.add(kw.value.value)
-        elif isinstance(node, ast.Dict):
-            for key, value in zip(node.keys, node.values, strict=True):
-                if (
-                    isinstance(key, ast.Constant)
-                    and key.value in _PROVIDER_KEY_FIELDS
-                    and isinstance(value, ast.Constant)
-                    and isinstance(value.value, str)
-                ):
-                    found.add(value.value)
-    return found
-
-
-def _extract_required_cli_flags(tree: ast.AST) -> set[str]:
-    """Extract CLI flags from `add_argument(..., required=True)` calls."""
-    found: set[str] = set()
-    for node in ast.walk(tree):
-        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)):
-            continue
-        if node.func.attr != "add_argument":
-            continue
-        if not any(
-            kw.arg == "required" and isinstance(kw.value, ast.Constant) and kw.value.value is True
-            for kw in node.keywords
-        ):
-            continue
-        flags = [
-            arg.value
-            for arg in node.args
-            if isinstance(arg, ast.Constant) and isinstance(arg.value, str) and arg.value.startswith("-")
-        ]
-        if flags:
-            long_flags = [f for f in flags if f.startswith("--")]
-            found.add(long_flags[0] if long_flags else flags[0])
-    return found
-
-
-def _iter_suite_scripts(root: Path, suite_name: str) -> list[Path]:
-    suite_dir = root / "suites" / suite_name
-    scripts: list[Path] = []
-    for path in sorted(suite_dir.rglob("*.py")):
-        rel = path.relative_to(root).as_posix()
-        if any(rel.startswith(prefix) for prefix in EXCLUDED_SUITE_SCRIPT_PREFIXES):
-            continue
-        scripts.append(path)
-    return scripts
-
-
-def find_ast_parity_errors(root: Path = ROOT) -> list[str]:
-    """Verify required CLI flags, env vars, and provider keys appear in suite or root README."""
+    Root `README.md` is permitted as a fallback only for environment variables
+    listed in `shared_env_vars`. All matching uses whole-token boundaries.
+    """
     errors: list[str] = []
     root_readme_path = root / "README.md"
     root_readme = root_readme_path.read_text(encoding="utf-8") if root_readme_path.is_file() else ""
@@ -358,25 +328,29 @@ def find_ast_parity_errors(root: Path = ROOT) -> list[str]:
     for suite_name in discover_suite_dirs(root):
         suite_readme_path = root / "suites" / suite_name / "README.md"
         suite_readme = suite_readme_path.read_text(encoding="utf-8") if suite_readme_path.is_file() else ""
-        combined_docs = suite_readme + "\n" + root_readme
 
-        for script in _iter_suite_scripts(root, suite_name):
+        for script in _iter_suite_scripts(root, suite_name, excluded_prefixes=EXCLUDED_SUITE_SCRIPT_PREFIXES):
             rel = script.relative_to(root).as_posix()
             tree = ast.parse(script.read_text(encoding="utf-8"), filename=rel)
             env_vars = (_extract_env_vars(tree) | _extract_provider_env_keys(tree)) - ALLOWED_SYSTEM_ENV_VARS
             required_flags = _extract_required_cli_flags(tree)
 
             for flag in sorted(required_flags):
-                if flag not in combined_docs:
+                if not contains_setting_token(suite_readme, flag):
                     errors.append(
                         f"{rel}: undocumented required CLI flag `{flag}` "
-                        f"(missing from suites/{suite_name}/README.md and README.md)"
+                        f"(missing from suites/{suite_name}/README.md)"
                     )
             for var in sorted(env_vars):
-                if var not in combined_docs:
+                in_suite = contains_setting_token(suite_readme, var)
+                in_root = var in shared_env_vars and contains_setting_token(root_readme, var)
+                if not (in_suite or in_root):
+                    if var in shared_env_vars:
+                        location = f"suites/{suite_name}/README.md and README.md"
+                    else:
+                        location = f"suites/{suite_name}/README.md"
                     errors.append(
-                        f"{rel}: undocumented environment variable `{var}` "
-                        f"(missing from suites/{suite_name}/README.md and README.md)"
+                        f"{rel}: undocumented environment variable `{var}` (missing from {location})"
                     )
     return errors
 
@@ -421,7 +395,11 @@ def test_review_quality_readme_documents_runner_flags():
 
 
 def _build_synthetic_repo(root: Path) -> None:
-    (root / "README.md").write_text("# demo\n\n## Configuration\n\n`SHARED_API_KEY`\n", encoding="utf-8")
+    (root / "README.md").write_text("# demo\n\n## Configuration\n\n`OPENAI_API_KEY`\n", encoding="utf-8")
+    (root / "AGENTS.md").write_text(
+        "# Agents\n\nSee [README](README.md#configuration) and `tools/helper.py`.\n",
+        encoding="utf-8",
+    )
     (root / "tools").mkdir(parents=True, exist_ok=True)
     (root / "tools" / "helper.py").write_text("VALUE = 1\n", encoding="utf-8")
 
@@ -441,16 +419,17 @@ def _build_synthetic_repo(root: Path) -> None:
     )
     (suites_dir / "alpha" / "README.md").write_text(
         "# alpha\n\n"
+        "## Usage\n\n"
         "Run `runner.py --target foo` with `ALPHA_TOKEN` and `PROVIDER_KEY`.\n"
-        "See [root guide][root] and [helper](../../tools/helper.py).\n\n"
-        "[root]: ../../README.md\n",
+        "See [usage](#usage), [root guide][root], and [helper](../../tools/helper.py).\n\n"
+        "[root]: ../../README.md#configuration\n",
         encoding="utf-8",
     )
     (suites_dir / "alpha" / "runner.py").write_text(
         "import argparse, os\n"
         'PATH_VAL = os.environ.get("PATH")\n'
         'TOKEN = os.getenv("ALPHA_TOKEN")\n'
-        'SHARED = os.environ["SHARED_API_KEY"]\n'
+        'SHARED = os.environ["OPENAI_API_KEY"]\n'
         'PROVIDERS = {"p": dict(api_key_env="PROVIDER_KEY")}\n'
         "ap = argparse.ArgumentParser()\n"
         'ap.add_argument("--target", required=True)\n',
@@ -525,6 +504,44 @@ def test_guard_catches_broken_links_and_local_refs(tmp_path: Path):
     assert any("tools/missing.py" in err for err in errors), errors
 
 
+def test_guard_catches_broken_anchor_links(tmp_path: Path):
+    _build_synthetic_repo(tmp_path)
+    (tmp_path / "suites" / "beta" / "README.md").write_text(
+        "# beta\n\nSee [self](#missing-heading) and [root](../../README.md#no-such-section).\n",
+        encoding="utf-8",
+    )
+
+    errors = find_broken_link_errors(tmp_path)
+    assert any("#missing-heading" in err for err in errors), errors
+    assert any("README.md#no-such-section" in err for err in errors), errors
+
+
+def test_guard_catches_broken_suite_relative_backtick_filename(tmp_path: Path):
+    _build_synthetic_repo(tmp_path)
+    (tmp_path / "suites" / "beta" / "README.md").write_text(
+        "# beta\n\nSee `missing_script.py` and `results/nonexistent.json`.\n",
+        encoding="utf-8",
+    )
+
+    errors = find_broken_link_errors(tmp_path)
+    assert any("missing_script.py" in err for err in errors), errors
+    assert any("results/nonexistent.json" in err for err in errors), errors
+
+
+def test_guard_catches_broken_links_in_agents_md(tmp_path: Path):
+    _build_synthetic_repo(tmp_path)
+    (tmp_path / "AGENTS.md").write_text(
+        "# Agents\n\n"
+        "See [missing](missing_doc.md), [bad anchor](README.md#nonexistent), and `tools/no_such_tool.py`.\n",
+        encoding="utf-8",
+    )
+
+    errors = find_broken_link_errors(tmp_path)
+    assert any("AGENTS.md" in err and "missing_doc.md" in err for err in errors), errors
+    assert any("AGENTS.md" in err and "README.md#nonexistent" in err for err in errors), errors
+    assert any("AGENTS.md" in err and "tools/no_such_tool.py" in err for err in errors), errors
+
+
 def test_guard_catches_undocumented_required_cli_flag(tmp_path: Path):
     _build_synthetic_repo(tmp_path)
     (tmp_path / "suites" / "beta" / "cli.py").write_text(
@@ -534,6 +551,44 @@ def test_guard_catches_undocumented_required_cli_flag(tmp_path: Path):
 
     errors = find_ast_parity_errors(tmp_path)
     assert any("suites/beta/cli.py" in err and "--secret-flag" in err for err in errors), errors
+
+
+def test_guard_catches_suite_omitting_required_flag_even_when_root_readme_has_it(tmp_path: Path):
+    _build_synthetic_repo(tmp_path)
+    (tmp_path / "README.md").write_text(
+        "# demo\n\n## Configuration\n\n`OPENAI_API_KEY` `--shared-looking-flag` `BETA_LOCAL_VAR`\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "suites" / "beta" / "cli.py").write_text(
+        "import argparse, os\n"
+        'VAL = os.getenv("BETA_LOCAL_VAR")\n'
+        "ap = argparse.ArgumentParser()\n"
+        'ap.add_argument("--shared-looking-flag", required=True)\n',
+        encoding="utf-8",
+    )
+
+    errors = find_ast_parity_errors(tmp_path)
+    assert any("suites/beta/cli.py" in err and "--shared-looking-flag" in err for err in errors), errors
+    assert any("suites/beta/cli.py" in err and "BETA_LOCAL_VAR" in err for err in errors), errors
+
+
+def test_guard_rejects_token_boundary_prefix_and_suffix_collisions(tmp_path: Path):
+    _build_synthetic_repo(tmp_path)
+    (tmp_path / "suites" / "beta" / "README.md").write_text(
+        "# beta\n\nUses `--base-root` and `--out-dir`.\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "suites" / "beta" / "cli.py").write_text(
+        "import argparse\n"
+        "ap = argparse.ArgumentParser()\n"
+        'ap.add_argument("--root", required=True)\n'
+        'ap.add_argument("--out", required=True)\n',
+        encoding="utf-8",
+    )
+
+    errors = find_ast_parity_errors(tmp_path)
+    assert any("--root" in err for err in errors), errors
+    assert any("--out" in err for err in errors), errors
 
 
 def test_guard_catches_undocumented_env_var_and_allows_system_path(tmp_path: Path):
