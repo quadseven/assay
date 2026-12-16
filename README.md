@@ -103,6 +103,7 @@ measure; these are the settings the suites read:
 | `OLLAMA_BASE_URL` | environment | Ollama host for the nutrition runners (default `http://localhost:11434`). |
 | `OLLAMA_TIMEOUT` | environment | Per-request timeout in seconds for those runners. |
 | `OFF_PARQUET_PATH` | environment | Open Food Facts parquet for the RAG arm (`off_parquet.py` has the default). |
+| `OFF_INDEX_PATH` | environment | Optional directory or file path for the SQLite FTS5 trigram sidecar index built by `off_parquet.py` (defaults beside the parquet file, falling back to the system temp directory if read-only). |
 | `OFF_PARQUET_OPTIONAL` | environment | Set to `1` only to permit empty retrieval when the dump is absent; this does not measure a working RAG arm. |
 | `POOLSIDE_API_KEY`, `OPENROUTER_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `OPENAI_API_KEY` | environment | Keys for the nutrition cloud arm; only the provider you pick is read. |
 | `OPENCODE_GO_API_KEY` | environment | Key for the review_quality runner. |

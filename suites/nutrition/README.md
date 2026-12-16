@@ -174,7 +174,8 @@ gitignored so downloaded parquet dumps are never committed):
 - **Open Food Facts** ([`openfoodfacts/product-database`](https://huggingface.co/datasets/openfoodfacts/product-database),
   `food` split, ODbL, ~6.9GB): place the parquet dump at
   `suites/nutrition/data/food.parquet`, or set `OFF_PARQUET_PATH` to your local
-  parquet path.
+  parquet path. Optionally set `OFF_INDEX_PATH` to override where `off_parquet.py`
+  stores its lazily built SQLite FTS5 trigram sidecar index.
 
 ```bash
 # From the repo root, once:
