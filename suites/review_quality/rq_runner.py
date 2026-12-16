@@ -251,13 +251,23 @@ def estimate_plan_share(
     return dollars, share
 
 
-async def _warm(names: list[str], key: str, system: str) -> None:
+async def _warm(names: list[str], key: str, system: str, concurrency: int = 4) -> None:
     """One unscored call per model so a cold load is not scored as latency."""
+    if concurrency < 1:
+        raise ValueError("concurrency must be >= 1")
+    if not names:
+        return
     probe = rq_corpus.build_case("off_by_one", "10k").diff
+    sem = asyncio.Semaphore(concurrency)
+
     async with httpx.AsyncClient(timeout=TIMEOUT_S + 5) as client:
-        for name in names:
+
+        async def one(name: str) -> None:
             model, extra, *_ = MODELS[name]
-            await call(client, key, model, extra, probe, system)
+            async with sem:
+                await call(client, key, model, extra, probe, system)
+
+        await asyncio.gather(*(one(name) for name in names))
 
 
 def apply_prices(overrides: list[str]) -> None:
@@ -369,6 +379,8 @@ def _args() -> argparse.Namespace:
         help="use this file as the system prompt (e.g. a reviewer's real prompt, kept out of this repo)",
     )
     args = ap.parse_args()
+    if args.concurrency < 1:
+        ap.error("--concurrency must be >= 1")
     if args.gh_workers < 1:
         ap.error("--gh-workers must be >= 1")
     return args
@@ -409,7 +421,7 @@ def main() -> None:
     _check_plan(names, args.reps, cases, args.max_plan_share)
     system = Path(args.system_file).read_text() if args.system_file else SYSTEM
     if args.warmup:
-        asyncio.run(_warm(names, key, system))
+        asyncio.run(_warm(names, key, system, args.concurrency))
     rows = asyncio.run(run(names, args.reps, args.concurrency, key, cases, system))
     text = report(rows, args.chain_out)
     print(text)
