@@ -10,15 +10,21 @@ planted defect (7 kinds: off-by-one, SQL injection, swallowed error, mutable
 default, division by an empty length, non-constant-time compare, leaked lock)
 or, for clean cases, only the corrected form. `rq_grade.py` is the pure grader.
 `rq_runner.py` sends each diff to OpenCode Go chat-completions models with a
-JSON-only system prompt, `max_tokens` 8192 and a 45 s hard deadline.
+JSON-only system prompt (overridable with `--system-file PATH` for an external
+prompt file kept out of this repo), `max_tokens` 8192 and a hard per-call
+deadline (`--timeout`, default `45.0` s).
 
 `--historical` adds real pull requests: every case of the frozen
 `suites/pr_review/cases.json` (30 merged pull requests later reverted or
-hotfixed, 20 clean controls), its diff read with `gh` at run time.
-`rq_history.py` converts them and refuses a `cases.json` that no longer
+hotfixed, 20 clean controls), its diff read with `gh` at run time. Use
+`--gh-workers N` (default `6`, validated `>= 1`) to bound concurrent GitHub
+reads and `--no-cache` to bypass GitHub disk cache reads and refresh cached
+entries. `rq_history.py` converts them and refuses a `cases.json` that no longer
 matches its `corpus.sha256`. A historical defect is caught by a finding within
-6 lines of a range pr_review located. A reverted change has no narrower
-location, so any high or critical finding on it counts as a catch. These diffs
+6 lines of a range pr_review located. A reverted change (`whole_pr`) has no
+narrower location, so any high or critical finding on it counts as a catch,
+except findings whose `rule` starts with `lint-`
+(`PR_SCOPE_IGNORED_RULE_PREFIXES = ("lint-",)` in `rq_grade.py`). These diffs
 change 16 to 5,303 lines (median 301), so they report as their own size, `hist`,
 beside the 10k and 40k synthetic sizes.
 
@@ -80,10 +86,33 @@ picks acted on or declined and the decline reason. The sidecar records this as
 hashes; its labels are a placeholder pending maintainer labeling, and no
 reviewer should be graded against them until a maintainer labels every row.
 
+## Opt-in v2 APIs
+
+The suite modules also expose opt-in v2 APIs; `rq_runner.py` still defaults to
+`v1` for corpus generation, grading, and recommendations.
+
+- `rq_grade.grade(..., version="v2")`: strict deterministic grading using exact
+  normalized path matching (strips leading `./` and `a/`/`b/`), a 3-line window
+  (`LINE_WINDOW_V2 = 3`), serious severity (`medium`, `high`, `critical`), and
+  word-boundary keyword matching in either `message` or `rule` (located
+  historical ranges use exact path matching and `LINE_WINDOW_V2`).
+- `rq_recommend.recommend(..., policy="v2")`: adds the `fp_clean <= 25%` gate
+  (`MAX_FP_CLEAN_V2 = 0.25`, rejecting non-finite values or `> 25%`) across both
+  required sizes (`10k`, `40k`) and orders eligible models by worst-size catch
+  rate, then worst-size `fp_clean`, then worst-size timeout, then 40k cost per
+  review, then model name.
+- `rq_corpus.py` v2 clean builders: `build_clean_items_v2`,
+  `build_clean_case_v2`, and `build_filler_module_v2` (defaults
+  `DEFAULT_CLEAN_VARIANTS_V2 = 10`, `V2_SEED = 20261215`) build deterministic,
+  domain-matched, syntactically valid clean diffs scaled to `10k` and `40k`.
+
 ## What this does not cover
 
 The synthetic corpus holds one defect per diff, so its catch rates are an
 upper bound on real pull requests. The historical cases are real, but most are
-far smaller than 40k tokens, and they come from one operator's repositories. The prompt is a short stand-in, not any
-product's production prompt. Clean-case counts are small (6 per size). Only
-chat-completions models are driven.
+far smaller than 40k tokens, and they come from one operator's repositories. The
+prompt is a short stand-in, not any product's production prompt. Clean-case
+counts are small: `build_corpus()` generates 3 clean cases per size (6 total
+across `10k` and `40k`), or 6 clean calls per size with the default `--reps 2`
+(see `suites/review_quality/results/index.md`). Only chat-completions models are
+driven.
