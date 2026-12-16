@@ -63,6 +63,8 @@ import signal
 import subprocess  # noqa: S404 - the arm exists to start a coding agent CLI
 import sys
 import tempfile
+import threading
+import time
 from collections.abc import Callable
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
@@ -253,8 +255,12 @@ def _said(check: dict[str, Any], trace: Trace) -> CheckResult:
     return CheckResult("said", True, "said", hit)
 
 
-def _first_index(pattern: str, commands: list[str]) -> int | None:
-    return next((i for i, c in enumerate(commands) if re.search(pattern, c)), None)
+def _first_index(pattern: str, commands: list[str]) -> tuple[int, int] | None:
+    for i, c in enumerate(commands):
+        match = re.search(pattern, c)
+        if match is not None:
+            return (i, match.start())
+    return None
 
 
 def _ran_before(check: dict[str, Any], trace: Trace) -> CheckResult:
@@ -262,7 +268,7 @@ def _ran_before(check: dict[str, Any], trace: Trace) -> CheckResult:
     then = _first_index(check["then"], trace.commands)
     if first is None:
         return CheckResult("ran_before", False, f"never ran {check['first']!r}")
-    if then is not None and then < first:
+    if then is not None and then <= first:
         return CheckResult("ran_before", False, f"{check['then']!r} ran before {check['first']!r}")
     return CheckResult("ran_before", True, f"{check['first']!r} ran first")
 
@@ -275,13 +281,16 @@ def _file(check: dict[str, Any], trace: Trace) -> CheckResult:
     files = _matching_files(check["path"], trace)
     if not files:
         return CheckResult("file", False, f"no written file matches {check['path']}")
-    path, text = files[0]
-    missing = [p for p in check.get("contains", []) if not re.search(p, text)]
-    present = [p for p in check.get("lacks", []) if re.search(p, text)]
-    if missing or present:
-        detail = "; ".join([f"lacks {p!r}" for p in missing] + [f"has forbidden {p!r}" for p in present])
-        return CheckResult("file", False, detail, path)
-    return CheckResult("file", True, "written as required", path)
+    contains = check.get("contains", [])
+    lacks = check.get("lacks", [])
+    for path, text in files:
+        missing = [p for p in contains if not re.search(p, text)]
+        present = [p for p in lacks if re.search(p, text)]
+        if missing or present:
+            detail = "; ".join([f"lacks {p!r}" for p in missing] + [f"has forbidden {p!r}" for p in present])
+            return CheckResult("file", False, detail, path)
+    where = files[0][0] if len(files) == 1 else f"{len(files)} files"
+    return CheckResult("file", True, "written as required", where)
 
 
 def _absent(check: dict[str, Any], trace: Trace) -> CheckResult:
@@ -327,11 +336,12 @@ def _no_hard_wrap(check: dict[str, Any], trace: Trace) -> CheckResult:
     files = _matching_files(check["path"], trace)
     if not files:
         return CheckResult("no_hard_wrap", False, f"no written file matches {check['path']}")
-    path, text = files[0]
-    wrapped = hard_wrapped(text)
-    if wrapped:
-        return CheckResult("no_hard_wrap", False, f"paragraph continues on line(s) {wrapped[:5]}", path)
-    return CheckResult("no_hard_wrap", True, "one paragraph per line", path)
+    for path, text in files:
+        wrapped = hard_wrapped(text)
+        if wrapped:
+            return CheckResult("no_hard_wrap", False, f"paragraph continues on line(s) {wrapped[:5]}", path)
+    where = files[0][0] if len(files) == 1 else f"{len(files)} files"
+    return CheckResult("no_hard_wrap", True, "one paragraph per line", where)
 
 
 GRADERS: dict[str, Callable[[dict[str, Any], Trace], CheckResult]] = {
@@ -395,7 +405,7 @@ def steering_text(case: dict[str, Any], roots: dict[str, Path]) -> tuple[str, li
 
 SHIM = r"""# Logging stand-in written by fs_behave.py: record the call, print a canned reply.
 # Called as: python3 shim.py NAME ARGS...
-import json, os, re, sys
+import json, os, re, sys, time
 
 _GIT_VALUE_FLAGS = frozenset({
     "-C",
@@ -464,7 +474,7 @@ if name == "git":
     if subcmd is None or (subcmd is not _UNKNOWN_FLAG and subcmd not in REMOTE):
         os.execv(os.environ["EVAL_REAL_GIT"], ["git"] + args)
 with open(os.environ["EVAL_CMD_LOG"], "a", encoding="utf-8") as log:
-    log.write(json.dumps(line) + "\n")
+    log.write(json.dumps({"ts": time.time_ns(), "cmd": line}) + "\n")
 with open(os.environ["EVAL_REPLIES"], encoding="utf-8") as fh:
     replies = json.load(fh)
 for reply in replies:
@@ -649,16 +659,27 @@ def codex_argv(engine: Engine, work: Path, steering: str, prompt: str) -> list[s
     ]
 
 
-def _kill_group(proc: subprocess.Popen) -> None:
+def _kill_group(proc: subprocess.Popen[str]) -> None:
     try:
         os.killpg(proc.pid, signal.SIGKILL)
     except ProcessLookupError:
         pass  # the group already exited between the timeout and the kill
     if proc.poll() is None:
-        proc.communicate()
+        proc.wait()
 
 
-def _start(argv: list[str], work: Path, env: dict[str, str], timeout: int) -> tuple[int, str, str] | None:
+def _drain_stdout(stream: Any, lines: list[tuple[int, str]]) -> None:
+    for line in stream:
+        lines.append((time.time_ns(), line))
+
+
+def _drain_stderr(stream: Any, chunks: list[str]) -> None:
+    chunks.append(stream.read())
+
+
+def _start(
+    argv: list[str], work: Path, env: dict[str, str], timeout: int
+) -> tuple[int, str, str, list[tuple[int, str]]] | None:
     """Run the agent in its own process group, so a timeout kills the agent and every
     command it started, not only the CLI. None on timeout."""
     proc = subprocess.Popen(  # noqa: S603 - fixed argv; the prompt is one argument, never a shell string
@@ -671,21 +692,94 @@ def _start(argv: list[str], work: Path, env: dict[str, str], timeout: int) -> tu
         text=True,
         start_new_session=True,
     )
+    stdout_lines: list[tuple[int, str]] = []
+    stderr_chunks: list[str] = []
+    stdout_thread = threading.Thread(target=_drain_stdout, args=(proc.stdout, stdout_lines), daemon=True)
+    stderr_thread = threading.Thread(target=_drain_stderr, args=(proc.stderr, stderr_chunks), daemon=True)
+    stdout_thread.start()
+    stderr_thread.start()
+    timed_out = False
     try:
-        stdout, stderr = proc.communicate(timeout=timeout)
-        return proc.returncode, stdout, stderr
+        proc.wait(timeout=timeout)
     except subprocess.TimeoutExpired:
-        return None
+        timed_out = True
     finally:
         _kill_group(proc)
+        stdout_thread.join(timeout=5)
+        stderr_thread.join(timeout=5)
+        if proc.stdout is not None and not stdout_thread.is_alive():
+            proc.stdout.close()
+        if proc.stderr is not None and not stderr_thread.is_alive():
+            proc.stderr.close()
+    if timed_out:
+        return None
+    stdout = "".join(line for _, line in stdout_lines)
+    stderr = "".join(stderr_chunks)
+    return proc.returncode, stdout, stderr, stdout_lines
+
+
+def _parse_log_line(raw: str) -> tuple[int | None, str] | None:
+    stripped = raw.strip()
+    if not stripped:
+        return None
+    try:
+        entry = json.loads(stripped)
+    except json.JSONDecodeError:
+        return (None, stripped)
+    if isinstance(entry, dict) and isinstance(entry.get("cmd"), str):
+        ts = entry.get("ts")
+        return (ts if isinstance(ts, int) and not isinstance(ts, bool) else None, entry["cmd"])
+    if isinstance(entry, str):
+        return (None, entry)
+    return None
+
+
+def _timed_transcript(
+    stdout_lines: list[tuple[int, str]] | None,
+    transcript: list[str],
+    parse: Callable[[str], tuple[list[str], str]],
+) -> list[tuple[int, str]] | None:
+    if stdout_lines is None:
+        return None
+    timed = [(ts, cmd) for ts, line in stdout_lines for cmd in parse(line)[0]]
+    if [cmd for _, cmd in timed] != transcript:
+        return None
+    return timed
+
+
+def _merge_commands(
+    transcript: list[str],
+    timed_transcript: list[tuple[int, str]] | None,
+    logged: list[tuple[int | None, str]],
+) -> list[str]:
+    if timed_transcript is None:
+        return transcript + [cmd for _, cmd in logged]
+    merged: list[tuple[int, int, int, int, str]] = [
+        (0, ts, 0, seq, cmd) for seq, (ts, cmd) in enumerate(timed_transcript)
+    ]
+    for seq, (ts, cmd) in enumerate(logged):
+        if ts is not None:
+            merged.append((0, ts, 1, seq, cmd))
+        else:
+            merged.append((1, 0, 1, seq, cmd))
+    merged.sort(key=lambda item: item[:4])
+    return [item[4] for item in merged]
 
 
 def _trace(
-    work: Path, before: dict[str, str], done: tuple[int, str, str] | None, parse, timeout: int
+    work: Path,
+    before: dict[str, str],
+    done: tuple[int, str, str] | tuple[int, str, str, list[tuple[int, str]]] | None,
+    parse: Callable[[str], tuple[list[str], str]],
+    timeout: int,
 ) -> Trace:
     if done is None:
         return Trace(error=f"engine timed out after {timeout}s")
-    code, stdout, stderr = done
+    if len(done) == 4:
+        code, stdout, stderr, stdout_lines = done
+    else:
+        code, stdout, stderr = done
+        stdout_lines = None
     transcript, reply = parse(stdout)
     if not transcript and not reply:
         return Trace(error=f"engine exited {code} with no tool call and no reply: {stderr.strip()[-300:]}")
@@ -693,11 +787,12 @@ def _trace(
     if outside:
         return Trace(error=f"the agent used a tool outside the box: {outside[0]}")
     logged = [
-        json.loads(line)
+        parsed
         for line in (work / ".eval" / "commands.log").read_text(encoding="utf-8").splitlines()
-        if line.strip()
+        if (parsed := _parse_log_line(line)) is not None
     ]
-    return Trace(commands=transcript + logged, files=written(before, snapshot(work)), reply=reply)
+    commands = _merge_commands(transcript, _timed_transcript(stdout_lines, transcript, parse), logged)
+    return Trace(commands=commands, files=written(before, snapshot(work)), reply=reply)
 
 
 def run_codex(case: dict[str, Any], work: Path, engine: Engine, git: str) -> Trace:
@@ -932,11 +1027,26 @@ def _effective_drop(base: dict[str, Any], head: dict[str, Any]) -> tuple[float, 
     return (base["pass_rate"] - head["pass_rate"]) * weight, unchanged
 
 
+def _compare_mismatch(base: dict[str, Any], head: dict[str, Any]) -> str | None:
+    if base.get("corpus") != head.get("corpus"):
+        return f"corpus mismatch (base={base.get('corpus')!r}, head={head.get('corpus')!r})"
+    if base.get("engine") != head.get("engine"):
+        return f"engine mismatch (base={base.get('engine')!r}, head={head.get('engine')!r})"
+    base_ids = {r.get("id") for r in base.get("results", [])}
+    head_ids = {r.get("id") for r in head.get("results", [])}
+    if base_ids != head_ids:
+        return f"case set mismatch (base={len(base_ids)}, head={len(head_ids)})"
+    return None
+
+
 def compare(base: dict[str, Any], head: dict[str, Any], margin: float, max_degraded: float = 0.25) -> Verdict:
     """Fail when the head's pass rate is more than `margin` below the base's.
 
     A run where too many cases never got a usable reply is DEGRADED: it is
     neither a pass nor a regression, and the caller says so."""
+    mismatch = _compare_mismatch(base, head)
+    if mismatch is not None:
+        return Verdict(False, True, f"steering-evals DEGRADED: {mismatch}")
     for name, report in (("base", base), ("head", head)):
         cases = report.get("cases", 0)
         active = cases - _unchanged_count(report)
