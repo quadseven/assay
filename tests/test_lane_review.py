@@ -205,3 +205,58 @@ def test_corpus_is_ascii_json_lines():
     raw.decode("ascii")
     for line in raw.decode().splitlines():
         json.loads(line)
+
+
+def _read_lane_review_readmes() -> tuple[str, str]:
+    """Return (suite_readme, root_readme) text for lane_review documentation checks."""
+    suite_readme = (lr_runner.HERE / "README.md").read_text(encoding="utf-8")
+    root_readme = (lr_runner.HERE.parents[1] / "README.md").read_text(encoding="utf-8")
+    return suite_readme, root_readme
+
+
+def _parser_long_flags() -> list[str]:
+    """Return sorted long CLI option strings from lr_runner._parser(), excluding --help."""
+    return sorted(
+        opt
+        for action in lr_runner._parser()._actions
+        for opt in action.option_strings
+        if opt.startswith("--") and opt != "--help"
+    )
+
+
+def _lane_review_config_row(root_readme: str) -> str:
+    """Locate the single lane_review CLI table row in the root README."""
+    rows = [line for line in root_readme.splitlines() if line.startswith("|") and "lr_runner.py" in line]
+    assert len(rows) == 1, "expected a dedicated lane_review CLI row in root README.md"
+    return rows[0]
+
+
+def test_cli_flags_documented_in_readmes():
+    """Verify every lane_review CLI flag is documented in both suite and root READMEs."""
+    flags = _parser_long_flags()
+    assert flags, "expected CLI flags from lr_runner._parser()"
+    suite_readme, root_readme = _read_lane_review_readmes()
+    lane_review_row = _lane_review_config_row(root_readme)
+
+    for flag in flags:
+        assert flag in suite_readme, f"{flag} missing from suites/lane_review/README.md"
+        assert flag in root_readme, f"{flag} missing from README.md"
+        assert flag in lane_review_row, f"{flag} missing from lane_review Configuration row in README.md"
+
+
+def test_show_choices_documented_in_suite_readme():
+    """Verify every --show choice in lr_runner._parser() is documented in the suite README."""
+    suite_readme, _ = _read_lane_review_readmes()
+    show_action = next(a for a in lr_runner._parser()._actions if "--show" in a.option_strings)
+    choices = show_action.choices or ()
+    assert choices, "expected choices on --show"
+    for choice in choices:
+        assert choice in suite_readme, f"--show choice {choice!r} missing from suites/lane_review/README.md"
+
+
+def test_debug_env_vars_documented_in_readmes():
+    """Verify lane_review environment variables are documented in both suite and root READMEs."""
+    suite_readme, root_readme = _read_lane_review_readmes()
+    for env_var in ("LR_GATEWAY_URL", "LR_DEBUG"):
+        assert env_var in suite_readme, f"{env_var} missing from suites/lane_review/README.md"
+        assert env_var in root_readme, f"{env_var} missing from README.md"

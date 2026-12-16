@@ -1142,9 +1142,12 @@ def test_replay_warm_cache_hits_acquire_zero_permits(tmp_path, monkeypatch):
 
     created: list[_CountingSemaphore] = []
 
-    def make_semaphore(value: int) -> _CountingSemaphore:
+    def make_semaphore(value: int = 1) -> _CountingSemaphore:
         sem = _CountingSemaphore(value)
-        created.append(sem)
+        # ThreadPoolExecutor creates threading.Semaphore(0) for _idle_semaphore;
+        # only record replay()'s positive-capacity gh_workers permit semaphore.
+        if value > 0:
+            created.append(sem)
         return sem
 
     monkeypatch.setattr(replay.threading, "Semaphore", make_semaphore)
@@ -1159,7 +1162,7 @@ def test_replay_warm_cache_hits_acquire_zero_permits(tmp_path, monkeypatch):
     )
 
     assert rows["warm"]["status"] == "scored"
-    assert created and created[-1].acquires == 0
+    assert len(created) == 1 and created[0].acquires == 0
 
 
 def test_replay_warm_cache_does_not_block_behind_retrying_cache_miss(tmp_path, monkeypatch):
