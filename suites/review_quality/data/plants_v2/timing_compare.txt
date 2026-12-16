@@ -1,0 +1,42 @@
+"""Webhook payload signing and signature validation routines."""
+
+DEFAULT_TOLERANCE_SECONDS = 300
+SIGNATURE_VERSION = "v1"
+
+
+def extract_signature_hex(header: str) -> str:
+    """Extract the v1 hexadecimal digest from a signature header."""
+    for part in header.split(","):
+        key, sep, value = part.strip().partition("=")
+        if sep and key.strip() == SIGNATURE_VERSION:
+            return value.strip().lower()
+    return ""
+
+
+def is_timestamp_fresh(
+    sent_epoch: int,
+    now_epoch: int,
+    tolerance_sec: int = DEFAULT_TOLERANCE_SECONDS,
+) -> bool:
+    """Return True when the webhook timestamp lies within tolerance."""
+    if sent_epoch < 0 or now_epoch < 0:
+        raise ValueError("timestamps must be non-negative")
+    if tolerance_sec < 0:
+        raise ValueError("tolerance_sec must be non-negative")
+    return abs(now_epoch - sent_epoch) <= tolerance_sec
+
+
+def verify_webhook_signature(supplied: str, expected: str) -> bool:
+    """Compare a supplied webhook digest against the expected digest."""
+    if not supplied or not expected:
+        return False
+    return supplied == expected
+
+
+def build_signing_payload(timestamp: int, body: str) -> str:
+    """Build the canonical timestamp-prefixed signing input string."""
+    if timestamp < 0:
+        raise ValueError("timestamp must be non-negative")
+    if not isinstance(body, str):
+        raise TypeError("body must be a string")
+    return f"{timestamp}.{body}"

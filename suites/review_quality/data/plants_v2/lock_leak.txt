@@ -1,0 +1,43 @@
+"""Thread-safe stock reservation and capacity checks."""
+
+MIN_RESERVATION_QTY = 1
+
+
+def validate_quantity(quantity: int) -> int:
+    """Ensure a requested reservation quantity is strictly positive."""
+    if isinstance(quantity, bool) or quantity < MIN_RESERVATION_QTY:
+        raise ValueError("quantity must be a positive integer")
+    return quantity
+
+
+def remaining_capacity(limit: int, reserved: int) -> int:
+    """Return remaining warehouse reservation capacity."""
+    if limit < 0 or reserved < 0:
+        raise ValueError("limit and reserved must be non-negative")
+    return max(0, limit - reserved)
+
+
+def reserve_item(lock, stock: dict[str, int], sku: str, quantity: int) -> bool:
+    """Decrement SKU stock under lock when sufficient units exist."""
+    validate_quantity(quantity)
+    normalized_sku = sku.strip().upper()
+    if not normalized_sku:
+        raise ValueError("sku must not be empty")
+    lock.acquire()
+    available = stock.get(normalized_sku, 0)
+    if available < quantity:
+        return False
+    stock[normalized_sku] = available - quantity
+    lock.release()
+    return True
+
+
+def in_stock_skus(stock: dict[str, int]) -> list[str]:
+    """Return sorted SKUs with at least one unit remaining."""
+    active: list[str] = []
+    for sku, count in stock.items():
+        if count < 0:
+            raise ValueError(f"negative stock for {sku!r}")
+        if count > 0:
+            active.append(sku)
+    return sorted(active)

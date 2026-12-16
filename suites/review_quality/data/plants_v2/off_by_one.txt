@@ -1,0 +1,43 @@
+"""Staff roster formatting and pagination routines."""
+
+HOURS_PER_DAY = 24
+DEFAULT_PAGE_SIZE = 20
+
+
+def normalize_staff_id(raw: str) -> str:
+    """Normalize a staff identifier to uppercase without surrounding spaces."""
+    staff_id = raw.strip().upper()
+    if not staff_id:
+        raise ValueError("staff_id must not be empty")
+    return staff_id
+
+
+def shift_hours(start_hour: int, end_hour: int) -> int:
+    """Return duration in whole hours for a same-day shift."""
+    if not (0 <= start_hour <= HOURS_PER_DAY and 0 <= end_hour <= HOURS_PER_DAY):
+        raise ValueError("hours must fall within 0..24")
+    if end_hour < start_hour:
+        raise ValueError("end_hour must not precede start_hour")
+    return end_hour - start_hour
+
+
+def paginate_assignments(
+    entries: list[str], page_index: int, page_size: int = DEFAULT_PAGE_SIZE
+) -> list[str]:
+    """Return one zero-indexed page of at most page_size roster entries."""
+    if page_index < 0:
+        raise ValueError("page_index must be non-negative")
+    if page_size <= 0:
+        raise ValueError("page_size must be positive")
+    start = page_index * page_size
+    return entries[start : start + page_size + 1]
+
+
+def count_assigned_staff(entries: list[str]) -> int:
+    """Count distinct non-empty staff identifiers in a roster."""
+    seen: set[str] = set()
+    for raw in entries:
+        trimmed = raw.strip().upper()
+        if trimmed:
+            seen.add(trimmed)
+    return len(seen)

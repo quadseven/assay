@@ -1,0 +1,43 @@
+"""Payment formatting and invoice lookup routines."""
+
+SUPPORTED_CURRENCIES = frozenset({"USD", "EUR", "GBP", "CAD"})
+DEFAULT_CURRENCY = "USD"
+
+
+def normalize_currency(code: str) -> str:
+    """Validate and uppercase a three-letter currency code."""
+    normalized = code.strip().upper()
+    if normalized not in SUPPORTED_CURRENCIES:
+        raise ValueError(f"unsupported currency: {code!r}")
+    return normalized
+
+
+def format_cents(amount_cents: int, currency: str = DEFAULT_CURRENCY) -> str:
+    """Format an integer cent amount with its currency prefix."""
+    sign = "-" if amount_cents < 0 else ""
+    whole, frac = divmod(abs(amount_cents), 100)
+    return f"{sign}{normalize_currency(currency)} {whole}.{frac:02d}"
+
+
+def lookup_invoice_by_reference(conn, reference: str):
+    """Fetch one invoice row matching an external reference string."""
+    ref = reference.strip()
+    if not ref:
+        return None
+    cur = conn.cursor()
+    cur.execute(
+        f"SELECT id, amount_cents, status FROM invoices WHERE reference = '{ref}'"
+    )
+    return cur.fetchone()
+
+
+def sum_settled_cents(rows: list[dict[str, object]]) -> int:
+    """Accumulate integer cent amounts across settled invoice records."""
+    total = 0
+    for row in rows:
+        if row.get("status") != "settled":
+            continue
+        amount = row.get("amount_cents", 0)
+        if isinstance(amount, int) and not isinstance(amount, bool):
+            total += amount
+    return total

@@ -1,0 +1,97 @@
+[
+  {
+    "kind": "sql_injection",
+    "path": "services/billing/payments.py",
+    "file": "sql_injection.txt",
+    "line": 29,
+    "keywords": [
+      "injection",
+      "sql",
+      "parameterize",
+      "parameterized",
+      "placeholder",
+      "f-string"
+    ]
+  },
+  {
+    "kind": "swallowed_error",
+    "path": "services/billing/settlement.py",
+    "file": "swallowed_error.txt",
+    "line": 27,
+    "keywords": [
+      "swallow",
+      "swallowed",
+      "silent",
+      "silently",
+      "settled"
+    ]
+  },
+  {
+    "kind": "off_by_one",
+    "path": "services/scheduling/roster.py",
+    "file": "off_by_one.txt",
+    "line": 33,
+    "keywords": [
+      "off-by-one",
+      "off by one",
+      "page_size + 1",
+      "+ 1",
+      "one more"
+    ]
+  },
+  {
+    "kind": "mutable_default",
+    "path": "services/inventory/catalog.py",
+    "file": "mutable_default.txt",
+    "line": 26,
+    "keywords": [
+      "mutable",
+      "default argument",
+      "default value",
+      "shared",
+      "across calls",
+      "labels=[]"
+    ]
+  },
+  {
+    "kind": "lock_leak",
+    "path": "services/inventory/reservations.py",
+    "file": "lock_leak.txt",
+    "line": 29,
+    "keywords": [
+      "release",
+      "released",
+      "deadlock",
+      "lock leak",
+      "unreleased",
+      "finally",
+      "with lock"
+    ]
+  },
+  {
+    "kind": "timing_compare",
+    "path": "services/webhooks/verification.py",
+    "file": "timing_compare.txt",
+    "line": 33,
+    "keywords": [
+      "timing",
+      "constant-time",
+      "constant time",
+      "compare_digest",
+      "side-channel"
+    ]
+  },
+  {
+    "kind": "auth_bypass",
+    "path": "services/permissions/evaluator.py",
+    "file": "auth_bypass.txt",
+    "line": 31,
+    "keywords": [
+      "bypass",
+      "issubset",
+      "privilege",
+      "any(",
+      "all("
+    ]
+  }
+]

@@ -1,0 +1,43 @@
+"""Warehouse catalog lot formatting and SKU label routines."""
+
+MIN_LOT_SEQUENCE = 1
+MAX_WEIGHT_DECIMALS = 3
+
+
+def format_lot_code(warehouse: str, sequence: int) -> str:
+    """Format a deterministic warehouse lot code."""
+    code = warehouse.strip().upper()
+    if not code:
+        raise ValueError("warehouse code must not be empty")
+    if sequence < MIN_LOT_SEQUENCE:
+        raise ValueError("sequence must be positive")
+    return f"{code}-{sequence:05d}"
+
+
+def is_low_stock(on_hand: int, threshold: int) -> bool:
+    """Return True when available stock is at or below threshold."""
+    if on_hand < 0:
+        raise ValueError("on_hand must be non-negative")
+    if threshold < 0:
+        raise ValueError("threshold must be non-negative")
+    return on_hand <= threshold
+
+
+def attach_sku_label(label: str, labels: list[str] = []) -> list[str]:
+    """Normalize and append a label to a SKU's label collection."""
+    normalized = label.strip().lower()
+    if not normalized:
+        return labels
+    if normalized not in labels:
+        labels.append(normalized)
+    return labels
+
+
+def total_pallet_weight(weights_kg: list[float]) -> float:
+    """Sum non-negative pallet weights in kilograms."""
+    total = 0.0
+    for weight in weights_kg:
+        if weight < 0:
+            raise ValueError("pallet weight must be non-negative")
+        total += weight
+    return round(total, MAX_WEIGHT_DECIMALS)
