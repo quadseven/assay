@@ -689,20 +689,30 @@ class RedactedStdoutOutput(unittest.TestCase):
         self.assertIn("sample.txt:1:", out)
 
     def test_stdout_redacts_local_terms_and_long_line_boundary_matches(self):
-        needle = "synthetic-redact-needle"
+        first_needle = "Synthetic-Redact-Needle"
+        second_needle = "Other-Local-Marker"
         terms_file = self.root / "terms.txt"
-        terms_file.write_text(f"{needle}\n", encoding="utf-8")
+        terms_file.write_text(f"{first_needle}\n{second_needle}\n", encoding="utf-8")
 
         canary_literal = "api_" + "key = 'inert_canary_value_123456'"
         padded_line = ("x" * 150) + " " + canary_literal + "\n"
         scan_dir = self.root / "target"
         scan_dir.mkdir()
-        (scan_dir / "long.txt").write_text(f"hit {needle.upper()} here\n{padded_line}", encoding="utf-8")
+        (scan_dir / "long.txt").write_text(
+            f"hit {first_needle.upper()} and {second_needle.lower()} here\n{padded_line}",
+            encoding="utf-8",
+        )
 
         code, out = self._run_cli("--terms", str(terms_file), str(scan_dir))
         self.assertEqual(1, code)
         self.assertIn(leakscan.REDACTED, out)
-        self.assertNotIn(needle.upper(), out)
+        self.assertIn("### local-term[#1]", out)
+        self.assertIn("### local-term[#2]", out)
+        for term in (first_needle, second_needle):
+            self.assertNotIn(term, out)
+            self.assertNotIn(term.lower(), out)
+            self.assertNotIn(term.upper(), out)
+            self.assertNotIn(term.lower(), out.lower())
         self.assertNotIn(canary_literal, out)
         self.assertNotIn(canary_literal[:14], out)
 

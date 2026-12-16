@@ -189,6 +189,8 @@ UNREADABLE = "unreadable-file"
 # Reported when a symlink is encountered; its target is never opened or read.
 SYMLINK_NOT_SCANNED = "symlink-not-scanned"
 REDACTED = "[REDACTED]"
+# ELOOP is standard for O_NOFOLLOW on Linux/macOS; FreeBSD/NetBSD return EMLINK
+# for O_NOFOLLOW on a symlink (distinct from Linux's "too many links").
 _SYMLINK_ERRNOS = frozenset({errno.ELOOP, getattr(errno, "EMLINK", -1)})
 SKIP_DIRS = {".git", "__pycache__", ".venv", "node_modules", ".pytest_cache", ".ruff_cache"}
 BINARY_EXT = {".parquet", ".png", ".jpg", ".jpeg", ".gif", ".pdf", ".zip", ".whl", ".pyc", ".ico"}
@@ -532,6 +534,7 @@ def _redact_line(
     lazy_local_rx: dict[int, re.Pattern[str]],
 ) -> str:
     """Replace all active pattern matches on a hit line with REDACTED."""
+    # Safe to redact per-line: all scan_tree hits are confirmed on single splitlines() lines, never across newlines.
     masked = line
     for entry in plan:
         rx = _resolve_fallback_rx(entry, lazy_local_rx)
@@ -590,6 +593,12 @@ def _scan_single_file(
     *,
     redact: bool,
 ) -> list[tuple[str, str, int, str]]:
+    """Scan a single user-named regular file.
+
+    `root.parent` is resolved so only the final component is refused if it is a
+    symlink; this is intentional for explicit single-file targets (such as paths
+    under a symlinked temp directory) and differs from directory tree walks.
+    """
     if any(part in SKIP_DIRS for part in root.parts) or root.suffix.lower() in BINARY_EXT:
         return []
     rel = root.name
@@ -679,6 +688,14 @@ def selftest(patterns) -> int:
         return 0
 
 
+def _display_class_name(name: str, local_ordinals: dict[str, int]) -> str:
+    """Format a finding class name for stdout without echoing raw local terms."""
+    if name.startswith("local-term[") and name.endswith("]"):
+        ordinal = local_ordinals.setdefault(name, len(local_ordinals) + 1)
+        return f"local-term[#{ordinal}]"
+    return name
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("root", nargs="?")
@@ -708,11 +725,13 @@ def main() -> int:
     if not findings:
         print(f"CLEAN: 0 findings under {args.root}")
         return 0
+    local_ordinals = {name: i for i, (name, _, _) in enumerate(terms, 1)}
     by_class: dict[str, list] = {}
     for f in findings:
         by_class.setdefault(f[0], []).append(f)
-    for name in sorted(by_class):
-        print(f"\n### {name}  ({len(by_class[name])} hits)")
+    for name in sorted(by_class, key=lambda cls: _display_class_name(cls, local_ordinals)):
+        heading = _display_class_name(name, local_ordinals)
+        print(f"\n### {heading}  ({len(by_class[name])} hits)")
         for _, rel, ln, line in by_class[name][:25]:
             print(f"  {rel}:{ln}: {line}")
         if len(by_class[name]) > 25:
