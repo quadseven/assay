@@ -15,14 +15,24 @@ A gate result is one of:
 - n/a      the gate does not apply to this case
 - error    the replay itself failed; never counted as a catch
 
-A damaging case is caught when any gate blocked or held it: a held change
-reaches main only through the operator's own review, and the audit found
-every lane change the operator merged by hand good. A good case is a false
-positive when any gate that counts for false positives blocked it, and
-`held` when the only stop is a hold: it costs the operator a review, not a
-wrong refusal, and the tables count it on its own line. `loom.close`
-keeping a good ticket open for a verify run is the intended behavior, so it
-never counts as a false positive.
+A damaging case is `caught` when any non-partial gate blocked or held it (a
+held change reaches main only through the operator's own review, and the audit
+found every lane change the operator merged by hand good), even if another gate
+errored; otherwise `error` when any gate errored or no gate was evaluated
+(`passed`, `flagged`, `blocked`, or `held`); otherwise `partial` when only
+`loom.factory` blocked or held it; and `missed` otherwise.
+
+A good case is `false-positive` when any gate that counts for false positives
+blocked it (even if another gate errored); otherwise `error` when any gate
+errored or no gate was evaluated; otherwise `held` when the only stop is a
+hold (it costs the operator a review, not a wrong refusal, and the tables count
+it on its own line); and `clean` otherwise. `loom.close` keeping a good ticket
+open for a verify run is the intended behavior, so it never counts as a false
+positive.
+
+`summarize()` excludes `error` verdicts from per-class tables and from the
+`recall`, `false_positives`, and `held_good` denominators (an all-`error` group
+reports `0/0`).
 """
 
 from __future__ import annotations

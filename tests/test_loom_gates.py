@@ -1056,6 +1056,27 @@ def test_readme_documents_current_replay_image_tag():
     assert set(tags) == {replay.IMAGE}
 
 
+def test_readme_documents_error_verdicts_and_denominator_exclusions():
+    readme = (ROOT / "suites" / "loom_gates" / "README.md").read_text(encoding="utf-8")
+    text = " ".join(readme.lower().split())
+
+    # Damaging-case verdict precedence: caught > error > partial > missed.
+    damaging_match = re.search(r"a damaging case is\b.*?\ba good case is\b", text)
+    assert damaging_match is not None
+    damaging = damaging_match.group(0)
+    assert re.search(r"\bcaught\b.*\berror\b.*\bpartial\b.*\bmissed\b", damaging)
+
+    # summarize() excludes error verdicts from per-class tables and summary denominators.
+    assert "summarize()" in text
+    assert re.search(r"excludes\s+`?error`?\s+verdicts", text)
+    for field in ("`recall`", "`false_positives`", "`held_good`", "`0/0`"):
+        assert field in text
+
+    # render_markdown() prints replay-error summary lines for both damaging and good cases.
+    assert re.search(r"damaging\s+and\s+good", text)
+    assert "render_markdown" in text
+
+
 PROBE = """
 import json, os, shutil, socket, sys
 sys.path.insert(0, "/tmp/in/harness")
