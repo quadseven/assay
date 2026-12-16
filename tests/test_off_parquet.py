@@ -888,16 +888,16 @@ def test_sidecar_build_metadata_and_reuse_across_cache_clear(monkeypatch, tmp_pa
         sidecar = parquet_file.with_name(f"{parquet_file.name}.fts5.sqlite")
         assert sidecar.is_file()
         stat = parquet_file.stat()
-        meta = off_parquet._read_sidecar_meta(sidecar)
+
+        # Verify metadata and filtered rows (NULL nutriments, 0 kcal) directly from SQLite.
+        with sqlite3.connect(off_parquet._sqlite_ro_uri(sidecar), uri=True) as con:
+            meta = dict(con.execute("SELECT key, value FROM meta").fetchall())
+            barcodes = [r[0] for r in con.execute("SELECT barcode FROM products ORDER BY id").fetchall()]
         assert meta == {
-            "schema_version": off_parquet._INDEX_SCHEMA_VERSION,
+            "schema_version": "1",
             "source_size": str(stat.st_size),
             "source_mtime_ns": str(stat.st_mtime_ns),
         }
-
-        # Filtered rows (NULL nutriments, 0 kcal) were excluded during sidecar build.
-        with sqlite3.connect(off_parquet._sqlite_ro_uri(sidecar), uri=True) as con:
-            barcodes = [r[0] for r in con.execute("SELECT barcode FROM products ORDER BY id").fetchall()]
         assert "2003" not in barcodes
         assert "2004" not in barcodes
 
@@ -994,6 +994,38 @@ def test_multilanguage_matching_and_unit_separator_isolation(monkeypatch, tmp_pa
     # Cross-language boundary must not match across the unit separator.
     assert off_parquet.search("entier leche", k=5) == []
     assert off_parquet.search("entera whole", k=5) == []
+
+
+def test_escape_fts5_phrase_preserves_ordinary_text_and_escapes_quotes():
+    """Ordinary text and non-quote punctuation pass through unchanged inside FTS5 quotes."""
+    assert off_parquet._escape_fts5_phrase("organic brown sugar") == '"organic brown sugar"'
+    assert off_parquet._escape_fts5_phrase("omega-3 | fish: oil (raw)") == '"omega-3 | fish: oil (raw)"'
+    assert off_parquet._escape_fts5_phrase('chef "gold" sauce') == '"chef ""gold"" sauce"'
+
+
+def test_batch_query_uses_sqlite_fts5_sidecar_and_handles_large_batches(monkeypatch, tmp_path):
+    """search_many queries the SQLite FTS5 sidecar without DuckDB scans and handles large/metachar batches."""
+    parquet_file = tmp_path / "rich.parquet"
+    _write_rich_parquet(parquet_file)
+
+    real_con = duckdb.connect(":memory:")
+    counting_con = _CountingConnection(real_con)
+    monkeypatch.setattr(off_parquet, "PARQUET_PATH", parquet_file)
+    monkeypatch.setattr(off_parquet, "_connection", lambda: counting_con)
+    monkeypatch.delenv("OFF_INDEX_PATH", raising=False)
+
+    queries = ["broccoli", "carrots", "brown sugar"] + [f"nonexistent_item_{i:03d}" for i in range(60)]
+    try:
+        expected = {q: off_parquet.search(q, k=4) for q in ("broccoli", "carrots", "brown sugar")}
+        assert counting_con.execute_count == 1
+
+        off_parquet.clear_search_cache()
+        batched = off_parquet.search_many(queries, k=4)
+        assert counting_con.execute_count == 1
+        assert {q: batched[q] for q in expected} == expected
+        assert all(batched[f"nonexistent_item_{i:03d}"] == [] for i in range(60))
+    finally:
+        real_con.close()
 
 
 def test_fts5_quotes_and_boolean_operators_match_literally(monkeypatch, tmp_path):

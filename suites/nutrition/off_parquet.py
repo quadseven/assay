@@ -328,9 +328,10 @@ def _stream_parquet_to_sqlite(parquet_path: Path, sqlite_con: sqlite3.Connection
 
     duck_con = _connection()
     with _con_lock:
-        cursor = duck_con.execute(_BUILD_PARQUET_SQL, [str(parquet_path)])
+        # DuckDB execute() returns duck_con itself (not a separate cursor), so do not close it.
+        result = duck_con.execute(_BUILD_PARQUET_SQL, [str(parquet_path)])
         while True:
-            raw_batch = cursor.fetchmany(_BUILD_BATCH_SIZE)
+            raw_batch = result.fetchmany(_BUILD_BATCH_SIZE)
             if not raw_batch:
                 break
             parsed_batch = [row for raw in raw_batch if (row := _parse_build_row(raw)) is not None]
@@ -372,6 +373,7 @@ def _build_sidecar_file(parquet_path: Path, target_path: Path, source_stat: os.s
         ) as tmp_file:
             tmp_path = Path(tmp_file.name)
         sqlite_con: sqlite3.Connection | None = None
+        published = False
         try:
             sqlite_con = sqlite3.connect(str(tmp_path))
             _stream_parquet_to_sqlite(parquet_path, sqlite_con)
@@ -380,11 +382,12 @@ def _build_sidecar_file(parquet_path: Path, target_path: Path, source_stat: os.s
             sqlite_con.close()
             sqlite_con = None
             os.replace(tmp_path, target_path)
-        except Exception:
+            published = True
+        finally:
             if sqlite_con is not None:
                 sqlite_con.close()
-            _unlink_quietly(tmp_path)
-            raise
+            if not published:
+                _unlink_quietly(tmp_path)
 
 
 def _ensure_sidecar(parquet_path: Path, source_stat: os.stat_result) -> Path:
