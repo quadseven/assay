@@ -93,15 +93,19 @@ def test_v1_corpus_digest_unchanged():
 
 def test_plants_v2_data_files_exist_and_load_deterministically():
     data_dir = rq_plants_v2.PLANTS_V2_DATA_DIR
+    corpus_path = rq_plants_v2.PLANTS_V2_CORPUS_PATH
     assert data_dir.parts[-4:] == ("suites", "review_quality", "data", "plants_v2")
-    manifest_path = data_dir / "manifest.json"
-    assert manifest_path.is_file()
-    entries = json.loads(manifest_path.read_text(encoding="utf-8"))
-    assert len(entries) == 7
-    for entry in entries:
-        fixture_file = data_dir / entry["file"]
-        assert fixture_file.suffix == ".txt" and fixture_file.is_file()
-        assert fixture_file.read_text(encoding="utf-8").strip()
+    assert corpus_path == data_dir / "corpus.jsonl"
+    assert corpus_path.is_file()
+    assert not list(data_dir.glob("*.txt"))
+
+    raw_lines = [line for line in corpus_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(raw_lines) == 7
+    for raw_line in raw_lines:
+        record = json.loads(raw_line)
+        assert isinstance(record, dict)
+        assert {"kind", "path", "line", "keywords", "source"} <= record.keys()
+        assert isinstance(record["source"], str) and record["source"].strip()
 
     rq_plants_v2.load_plants_v2.cache_clear()
     reloaded = rq_plants_v2.load_plants_v2()
