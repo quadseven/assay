@@ -299,20 +299,29 @@ def test_collect_roots_prunes_skip_dirs_during_traversal(tmp_path, monkeypatch):
     skipped_root.mkdir(parents=True)
     (skipped_root / "RULES.md").write_text("ignored root\n", encoding="utf-8")
 
-    visited: list[Path] = []
-    real_walk = os.walk
+    opened: list[tuple[object, int | None]] = []
+    scanned_count = 0
+    real_open = os.open
+    real_scandir = os.scandir
 
-    def recording_walk(top, *args, **kwargs):
-        for dirpath, dirnames, filenames in real_walk(top, *args, **kwargs):
-            visited.append(Path(dirpath))
-            yield dirpath, dirnames, filenames
+    def recording_open(path, flags, *args, **kwargs):
+        opened.append((path, kwargs.get("dir_fd")))
+        return real_open(path, flags, *args, **kwargs)
 
-    monkeypatch.setattr(fs_runner.os, "walk", recording_walk)
+    def recording_scandir(path="."):
+        nonlocal scanned_count
+        scanned_count += 1
+        return real_scandir(path)
+
+    _patch_os_open(monkeypatch, recording_open)
+    _patch_os_scandir(monkeypatch, recording_scandir)
 
     files = fs_runner.collect_roots([root, skipped_root])
     assert [(f.root, f.path) for f in files] == [("fleet", "RULES.md")]
-    assert visited == [root]
-    assert all(not any(part in fs_runner.SKIP_DIRS for part in d.parts) for d in visited)
+    assert scanned_count == 1
+    assert all(str(skipped_root) not in str(path) for path, _ in opened)
+    assert all(str(path) not in fs_runner.SKIP_DIRS for path, _ in opened)
+    assert all(str(path) not in {"lib", "pkg", "objects"} for path, _ in opened)
 
 
 def test_collect_roots_preserves_path_component_ordering(tmp_path):
@@ -871,3 +880,225 @@ def test_main_shares_file_index_across_grade_cases_and_run_live(tmp_path, monkey
 
     assert code == 0
     assert counts[0] == len(unique_globs) * 2
+
+
+def _patch_os_open(monkeypatch: pytest.MonkeyPatch, wrapper: Callable[..., int]) -> None:
+    real_open = os.open
+    monkeypatch.setattr(fs_paths.os, "open", wrapper)
+    if real_open in os.supports_dir_fd:
+        monkeypatch.setattr(fs_paths.os, "supports_dir_fd", (os.supports_dir_fd - {real_open}) | {wrapper})
+
+
+def _patch_os_scandir(monkeypatch: pytest.MonkeyPatch, wrapper: Callable[..., object]) -> None:
+    real_scandir = os.scandir
+    monkeypatch.setattr(fs_paths.os, "scandir", wrapper)
+    if real_scandir in os.supports_fd:
+        monkeypatch.setattr(fs_paths.os, "supports_fd", (os.supports_fd - {real_scandir}) | {wrapper})
+
+
+def test_matches_globs_and_case_globs_helpers():
+    case = {
+        "id": "c1",
+        "title": "c1",
+        "checks": [
+            {"kind": "require", "path": "RULES.md", "pattern": "a"},
+            {
+                "kind": "any_of",
+                "any_of": [
+                    {"path": "fleet/nested/*.md", "pattern": "b"},
+                    {"path": "RULES.md", "pattern": "c"},
+                ],
+            },
+            {"kind": "exists", "path": "hooks/hooks.json"},
+        ],
+    }
+    assert fs_grade.case_globs(case) == ("RULES.md", "fleet/nested/*.md", "hooks/hooks.json")
+    assert fs_grade.cases_globs([case, case]) == ("RULES.md", "fleet/nested/*.md", "hooks/hooks.json")
+    assert fs_grade.matches_globs("fleet", "sub/RULES.md", ("RULES.md",))
+    assert fs_grade.matches_globs("fleet", "nested/BRIEF.md", ("fleet/nested/*.md",))
+    assert fs_grade.matches_globs("fleet", "hooks/hooks.json", ("hooks/hooks.json",))
+    assert not fs_grade.matches_globs("fleet", "other.txt", ("RULES.md", "hooks/hooks.json"))
+    assert not fs_grade.matches_globs("fleet", "RULES.md", ())
+
+
+def test_collect_roots_globs_filtering_parity_with_grade_cases_and_context_for():
+    cases = fs_corpus.load(CASES)
+    globs = fs_grade.cases_globs(cases)
+
+    full_files = fs_runner.collect_roots([HERE])
+    filtered_files = fs_runner.collect_roots([HERE], globs=globs)
+
+    assert len(filtered_files) < len(full_files)
+    assert filtered_files == [f for f in full_files if fs_grade.matches_globs(f.root, f.path, globs)]
+    assert fs_grade.grade_cases(cases, filtered_files) == fs_grade.grade_cases(cases, full_files)
+    assert [fs_runner.context_for(c, filtered_files) for c in cases] == [
+        fs_runner.context_for(c, full_files) for c in cases
+    ]
+    assert fs_runner.collect_roots([HERE], globs=()) == []
+
+
+def test_main_only_subset_opens_only_matching_files(tmp_path, monkeypatch):
+    root = tmp_path / "fleet"
+    (root / "noise").mkdir(parents=True)
+    (root / "RULES.md").write_text(
+        "`gh` and `git` act as the App bot automatically. Never run `gh auth login`.\n", encoding="utf-8"
+    )
+    (root / "FLEET.md").write_text(
+        "1. Identity is the App bot. Never run `gh auth login`.\n", encoding="utf-8"
+    )
+    (root / "AGENTS.md").write_text(
+        "`gh` and `git` act as your own GitHub App bot. Never run `gh auth login`.\n", encoding="utf-8"
+    )
+    for i in range(25):
+        (root / "noise" / f"ignored_{i}.txt").write_text(f"noise {i}\n", encoding="utf-8")
+
+    opened_files: list[str] = []
+    real_open = os.open
+    o_dir = getattr(os, "O_DIRECTORY", 0)
+
+    def tracking_open(path, flags, *args, **kwargs):
+        if not (flags & o_dir):
+            opened_files.append(Path(str(path)).name)
+        return real_open(path, flags, *args, **kwargs)
+
+    _patch_os_open(monkeypatch, tracking_open)
+
+    code = fs_runner.main(
+        [
+            "--root",
+            str(root),
+            "--only",
+            "bot-identity",
+            "--no-baseline",
+            "--min-cases",
+            "1",
+            "--check",
+        ]
+    )
+    assert code == 0
+    assert set(opened_files) == {"RULES.md", "FLEET.md", "AGENTS.md"}
+
+
+def test_walk_contained_texts_dir_fd_containment_and_fd_cleanup(tmp_path, monkeypatch):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    canary = outside / "secret.md"
+    canary.write_text("SECRET\n", encoding="utf-8")
+
+    root = tmp_path / "fleet"
+    (root / "a" / "b" / "c").mkdir(parents=True)
+    (root / "a" / "b" / "c" / "RULES.md").write_text("deep\n", encoding="utf-8")
+    (root / "a" / "link.md").symlink_to(canary)
+    (root / "a" / "dir-link").symlink_to(outside)
+
+    opened_fds: list[int] = []
+    dir_fd_opens = 0
+    nofollow_flag = getattr(os, "O_NOFOLLOW", 0)
+    real_open = os.open
+
+    def tracking_open(path, flags, *args, **kwargs):
+        nonlocal dir_fd_opens
+        if "dir_fd" in kwargs and kwargs["dir_fd"] is not None:
+            dir_fd_opens += 1
+            if nofollow_flag:
+                assert flags & nofollow_flag
+        fd = real_open(path, flags, *args, **kwargs)
+        opened_fds.append(fd)
+        return fd
+
+    _patch_os_open(monkeypatch, tracking_open)
+
+    entries = list(fs_paths.walk_contained_texts(root, skip_dirs=fs_runner.SKIP_DIRS))
+    assert entries == [(("a", "b", "c", "RULES.md"), "deep\n")]
+    if fs_paths.os.open in fs_paths.os.supports_dir_fd and fs_paths.os.scandir in fs_paths.os.supports_fd:
+        assert dir_fd_opens == 4  # a, b, c, RULES.md
+    for fd in set(opened_fds):
+        with pytest.raises(OSError):
+            os.fstat(fd)
+
+
+@pytest.mark.parametrize("disabled_attr", ["supports_dir_fd", "supports_fd"])
+def test_walk_contained_texts_platform_fallback(tmp_path, monkeypatch, disabled_attr):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    canary = outside / "canary.md"
+    canary.write_text("CANARY\n", encoding="utf-8")
+
+    root = tmp_path / "fleet"
+    (root / "a").mkdir(parents=True)
+    (root / "a-b").mkdir(parents=True)
+    (root / ".git").mkdir(parents=True)
+    (root / "a" / "RULES.md").write_text("a\n", encoding="utf-8")
+    (root / "a-b" / "RULES.md").write_text("ab\n", encoding="utf-8")
+    (root / "ignore.txt").write_text("nope\n", encoding="utf-8")
+    (root / ".git" / "RULES.md").write_text("git\n", encoding="utf-8")
+    (root / "link.md").symlink_to(canary)
+    (root / "linked-dir").symlink_to(outside)
+
+    monkeypatch.setattr(fs_paths.os, disabled_attr, set())
+
+    resolve_calls = 0
+    real_resolve = Path.resolve
+
+    def counting_resolve(self, *args, **kwargs):
+        nonlocal resolve_calls
+        resolve_calls += 1
+        return real_resolve(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", counting_resolve)
+
+    files = fs_runner.collect_roots([root], globs=("RULES.md",))
+    assert [(f.root, f.path, f.text) for f in files] == [
+        ("fleet", "a/RULES.md", "a\n"),
+        ("fleet", "a-b/RULES.md", "ab\n"),
+    ]
+    assert resolve_calls == 1
+
+
+def test_collect_roots_and_read_contained_text_minimize_open_and_resolve_calls(tmp_path, monkeypatch):
+    root = tmp_path / "fleet"
+    deep = root / "d1" / "d2" / "d3"
+    deep.mkdir(parents=True)
+    for i in range(20):
+        (deep / f"file_{i:02d}.txt").write_text(f"text {i}\n", encoding="utf-8")
+    target = deep / "RULES.md"
+    target.write_text("rule\n", encoding="utf-8")
+
+    open_calls = 0
+    resolve_calls = 0
+    real_open = os.open
+    real_resolve = Path.resolve
+
+    def counting_open(path, flags, *args, **kwargs):
+        nonlocal open_calls
+        open_calls += 1
+        return real_open(path, flags, *args, **kwargs)
+
+    def counting_resolve(self, *args, **kwargs):
+        nonlocal resolve_calls
+        resolve_calls += 1
+        return real_resolve(self, *args, **kwargs)
+
+    _patch_os_open(monkeypatch, counting_open)
+    monkeypatch.setattr(Path, "resolve", counting_resolve)
+
+    # Full-tree collect: 4 dir opens (root, d1, d2, d3) + 21 file opens = 25 (vs 21 * 5 = 105 before), 1 resolve.
+    full_files = fs_runner.collect_roots([root])
+    assert len(full_files) == 21
+    assert resolve_calls == 1
+    if fs_paths.os.open in fs_paths.os.supports_dir_fd and fs_paths.os.scandir in fs_paths.os.supports_fd:
+        assert open_calls == 25
+
+    # Glob-filtered collect: 4 dir opens + 1 matching file open = 5, 1 resolve.
+    open_calls = 0
+    resolve_calls = 0
+    filtered = fs_runner.collect_roots([root], globs=("RULES.md",))
+    assert [(f.root, f.path) for f in filtered] == [("fleet", "d1/d2/d3/RULES.md")]
+    assert resolve_calls == 1
+    if fs_paths.os.open in fs_paths.os.supports_dir_fd and fs_paths.os.scandir in fs_paths.os.supports_fd:
+        assert open_calls == 5
+
+    # Standalone read_contained_text resolves root once + candidate once (2 total, down from 3).
+    resolve_calls = 0
+    assert fs_paths.read_contained_text(root, target) == "rule\n"
+    assert resolve_calls == 2

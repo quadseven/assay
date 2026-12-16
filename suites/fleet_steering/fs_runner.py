@@ -25,11 +25,10 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import shlex
 import subprocess
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
@@ -46,48 +45,50 @@ SKIP_DIRS = {".git", "__pycache__", ".venv", "node_modules", ".ruff_cache", ".py
 MAX_FILE_BYTES = 2_000_000
 
 
-def collect_roots(roots: list[Path]) -> list[fs_grade.File]:
+def collect_roots(roots: list[Path], globs: Iterable[str] | None = None) -> list[fs_grade.File]:
     """Every UTF-8 text file under each root, keyed by root name and path."""
+    glob_tuple = None if globs is None else tuple(dict.fromkeys(globs))
     files: list[fs_grade.File] = []
     for root in roots:
         if not root.is_dir():
             raise SystemExit(f"root is not a directory: {root}")
         if any(part in SKIP_DIRS for part in root.parts):
             continue
-        candidates: list[Path] = []
-        for dirpath, dirnames, filenames in os.walk(root):
-            dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS]
-            dir_path = Path(dirpath)
-            for filename in filenames:
-                if filename in SKIP_DIRS:
-                    continue
-                path = dir_path / filename
-                if path.is_symlink() or not path.is_file():
-                    continue
-                candidates.append(path)
-        for path in sorted(candidates):
-            rel = path.relative_to(root)
-            text = fs_paths.read_contained_text(root, path, max_bytes=MAX_FILE_BYTES)
-            if text is None:
-                continue
-            files.append(fs_grade.File(root=root.name, path=rel.as_posix(), text=text))
+        if glob_tuple is not None and not glob_tuple:
+            continue
+        include = (
+            None
+            if glob_tuple is None
+            else (
+                lambda rel_posix, root_name=root.name: fs_grade.matches_globs(
+                    root_name, rel_posix, glob_tuple
+                )
+            )
+        )
+        entries = sorted(
+            fs_paths.walk_contained_texts(
+                root,
+                skip_dirs=SKIP_DIRS,
+                max_bytes=MAX_FILE_BYTES,
+                include=include,
+            ),
+            key=lambda item: item[0],
+        )
+        for parts, text in entries:
+            files.append(fs_grade.File(root=root.name, path="/".join(parts), text=text))
     return files
 
 
 def context_for(case: dict, index: list[fs_grade.File] | fs_grade.FileIndex) -> str:
     seen: set[tuple[str, str]] = set()
     chunks: list[str] = []
-    for check in case["checks"]:
-        globs = (
-            [option["path"] for option in check.get("any_of", [])] if "any_of" in check else [check["path"]]
-        )
-        for glob in globs:
-            for file in fs_grade.files_for(index, glob):
-                key = (file.root, file.path)
-                if key in seen:
-                    continue
-                seen.add(key)
-                chunks.append(f"## {file.root}/{file.path}\n{file.text}")
+    for glob in fs_grade.case_globs(case):
+        for file in fs_grade.files_for(index, glob):
+            key = (file.root, file.path)
+            if key in seen:
+                continue
+            seen.add(key)
+            chunks.append(f"## {file.root}/{file.path}\n{file.text}")
     return "\n\n".join(chunks)
 
 
@@ -295,7 +296,8 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         print("at least one --root is required to grade the steering tree", file=sys.stderr)
         return 2
-    index = fs_grade.FileIndex(collect_roots(args.root))
+    globs = fs_grade.cases_globs(cases)
+    index = fs_grade.FileIndex(collect_roots(args.root, globs=globs))
     results = fs_grade.grade_cases(cases, index)
 
     if args.engine_url:
