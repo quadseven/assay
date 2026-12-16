@@ -940,6 +940,23 @@ def _corpus_table_fields(readme_text: str) -> set[str]:
     return fields
 
 
+def _extract_cli_subcommands_from_source(source: str, filename: str = "<string>") -> set[str]:
+    """Extract all subcommand names from `*.add_parser(...)` calls via AST."""
+    tree = ast.parse(source, filename=filename)
+    subcommands: set[str] = set()
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "add_parser"
+            and node.args
+        ):
+            name = _str_constant(node.args[0])
+            if name is not None:
+                subcommands.add(name)
+    return subcommands
+
+
 def _find_missing_readme_cli_flags(readme_text: str, script_sources: dict[str, str]) -> list[tuple[str, str]]:
     """Return sorted (script_name, flag) pairs present in code but absent from readme_text."""
     missing: list[tuple[str, str]] = []
@@ -947,6 +964,18 @@ def _find_missing_readme_cli_flags(readme_text: str, script_sources: dict[str, s
         for flag in sorted(_extract_cli_flags_from_source(source, filename=script_name)):
             if flag not in readme_text:
                 missing.append((script_name, flag))
+    return missing
+
+
+def _find_missing_readme_cli_subcommands(
+    readme_text: str, script_sources: dict[str, str]
+) -> list[tuple[str, str]]:
+    """Return sorted (script_name, subcommand) pairs present in code but absent from readme_text."""
+    missing: list[tuple[str, str]] = []
+    for script_name, source in sorted(script_sources.items()):
+        for subcmd in sorted(_extract_cli_subcommands_from_source(source, filename=script_name)):
+            if not re.search(rf"\b{re.escape(script_name)}\s+{re.escape(subcmd)}\b", readme_text):
+                missing.append((script_name, subcmd))
     return missing
 
 
@@ -961,10 +990,22 @@ def test_pr_review_readme_documents_all_runner_and_replay_cli_flags():
     assert readme_text.isascii(), "suites/pr_review/README.md must remain ASCII-only"
     script_sources = {
         name: (PR_REVIEW_DIR / name).read_text(encoding="utf-8")
-        for name in ("prr_runner.py", "prr_replay.py")
+        for name in ("prr_corpus.py", "prr_runner.py", "prr_replay.py")
     }
     missing = _find_missing_readme_cli_flags(readme_text, script_sources)
     assert missing == [], f"Undocumented pr_review CLI flags: {missing}"
+    missing_subcommands = _find_missing_readme_cli_subcommands(readme_text, script_sources)
+    assert missing_subcommands == [], f"Undocumented pr_review CLI subcommands: {missing_subcommands}"
+
+
+def test_pr_review_replay_cache_docs_match_default_cache_path():
+    readme_text = PR_REVIEW_README.read_text(encoding="utf-8")
+    replay_source = (PR_REVIEW_DIR / "prr_replay.py").read_text(encoding="utf-8")
+    assert "--cache .cache/pr_review" not in readme_text
+    assert "--cache .cache/pr_review" not in replay_source
+    assert "(default `.cache/pr_review`)" not in readme_text
+    assert "<repo-root>/.cache/pr_review" in readme_text
+    assert "<repo-root>/.cache/pr_review" in replay_source
 
 
 def test_pr_review_readme_documents_all_public_corpus_case_keys():
@@ -984,10 +1025,15 @@ def test_pr_review_readme_sync_helpers_catch_synthetic_undocumented_flag_and_key
     synthetic_cli = (
         "import argparse\n"
         "ap = argparse.ArgumentParser()\n"
+        'sub = ap.add_subparsers(dest="cmd")\n'
+        'sub.add_parser("synthetic_subcmd")\n'
         'ap.add_argument("--synthetic-undocumented-flag", action="store_true")\n'
     )
     assert _find_missing_readme_cli_flags(readme_text, {"synthetic.py": synthetic_cli}) == [
         ("synthetic.py", "--synthetic-undocumented-flag")
+    ]
+    assert _find_missing_readme_cli_subcommands(readme_text, {"synthetic.py": synthetic_cli}) == [
+        ("synthetic.py", "synthetic_subcmd")
     ]
 
     synthetic_corpus = (

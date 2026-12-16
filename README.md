@@ -121,7 +121,7 @@ measure; these are the settings the suites read:
 | `--grug`, `--loom` | command line | Local source checkouts required by loom_gates replay; lane_review accepts `--grug` or recorded `--live` verdicts. |
 | `--historical`, `--findings`, `--rescore`, `--grug-sha`, `--out` | command line | pr_review runner (`prr_runner.py`) reads posted findings with authenticated `gh`, scores a replay's findings file, or rescores a saved run; `--out` writes results and `--grug-sha` records the reviewer revision. |
 | `--grug`, `--live`, `--out` | command line | pr_review replay (`prr_replay.py`) requires `--grug`, `--live`, `--out`, and `LR_GATEWAY_URL` to run the reviewer against a local checkout. |
-| `--repo`, `--out`, `--after`, `--before` | command line | pr_review corpus (`prr_corpus.py`) `discover` and `controls` subcommands require target repositories, output path, and date bounds (`--after`, `--before`). |
+| `--repo`, `--out`, `--after`, `--before` | command line | pr_review corpus (`prr_corpus.py`) `discover` and `controls` subcommands require `--repo` and `--out`; only `controls` requires `--after` and `--before`. |
 | `--root`, `--engine-url`, `--engine-model`, `--engine-key-env`, `--jobs` | command line | fleet_steering static runner (`fs_runner.py`) requires `--root`; optional live-arm endpoint, model name, environment variable holding the engine key, and concurrent request worker count (default `4`). |
 | `--base-root`, `--head-root`, `--base`, `--head`, `--out-dir`, `--codex-auth` | command line | fleet_steering behavioural runner (`fs_behave.py`) uses `--root` (`run`/`knockout`), `--base-root`/`--head-root` (`gate`), `--base`/`--head` (`compare`), `--out-dir` for outputs, and `--codex-auth` for the linked Codex login file. |
 

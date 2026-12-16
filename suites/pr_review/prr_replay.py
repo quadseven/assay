@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Replay today's reviewer on each pr_review case and write a findings file.
 
-    LR_GATEWAY_URL=<gateway base url> uv run python prr_replay.py --grug ../../../grug --live --out replay.json [--only <id1,id2>] [--workers 2] [--seed 0] [--cache .cache/pr_review] [--gh-workers 6] [--no-cache]
+    LR_GATEWAY_URL=<gateway base url> uv run python prr_replay.py --grug ../../../grug --live --out replay.json [--only <id1,id2>] [--workers 2] [--seed 0] [--cache <dir>] [--gh-workers 6] [--no-cache]
     uv run python prr_runner.py --findings replay.json --grug-sha <grug sha> --out results/<date>-<sha7>.json [--allow-partial]
 
 Historical mode (`prr_history.py`) scores what each deployed reviewer version
@@ -23,8 +23,9 @@ local experiments. A case whose diff cannot be read is also recorded as an error
 Flags: `--only` replays comma-separated case ids (score subsets with
 `prr_runner.py --findings ... --allow-partial`), `--workers` sets concurrent
 case reviews, `--seed` sets the deterministic replay seed, `--cache` sets the
-model reply cache directory, `--gh-workers` sets concurrent GitHub fetches,
-and `--no-cache` bypasses and refreshes GitHub disk cache entries.
+model reply cache directory (default `<repo-root>/.cache/pr_review`),
+`--gh-workers` sets concurrent GitHub fetches, and `--no-cache` bypasses and
+refreshes GitHub disk cache entries.
 
 Cost: the replay runs on the routes the reviewer can reach without a paid
 key (`lr_pipeline.py` blanks every keyed tier and blocks every host but the

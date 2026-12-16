@@ -42,11 +42,12 @@ Rebuild or extend it:
 
 ```
 cd suites/pr_review
-uv run python prr_corpus.py discover --repo quadseven/<name> --out /tmp/candidates.json
-uv run python prr_corpus.py controls --repo quadseven/<name> --after 2026-08-20 --before 2026-10-01 --out /tmp/controls.json
+uv run python prr_corpus.py discover --repo quadseven/<name> --out /tmp/candidates.json [--gh-workers 6]
+uv run python prr_corpus.py controls --repo quadseven/<name> --after 2026-08-20 --before 2026-10-01 --out /tmp/controls.json [--n 3] [--gh-workers 6] [--no-cache]
 $EDITOR seeds.json                 # curate: keep real defects, write the one-line description
-uv run python prr_corpus.py build        # cases.json + corpus.sha256
-uv run python prr_corpus.py digests      # replay_digests.json (without changing cases.json)
+uv run python prr_corpus.py build [--private] [--keep-going] [--gh-workers 6] [--no-cache]  # cases.json + corpus.sha256
+uv run python prr_corpus.py check        # verify cases.json against corpus.sha256
+uv run python prr_corpus.py digests [--gh-workers 6] [--no-cache]  # replay_digests.json (without changing cases.json)
 uv run python prr_corpus.py digests --check
 ```
 
@@ -116,7 +117,7 @@ review logic lives here and no diff is committed.
 
 ```
 cd suites/pr_review
-LR_GATEWAY_URL=<gateway base url> uv run python prr_replay.py --grug ../../../grug --live --out replay.json [--only <id1,id2>] [--workers 2] [--seed 0] [--cache .cache/pr_review] [--gh-workers 6] [--no-cache] [--allow-unverified]
+LR_GATEWAY_URL=<gateway base url> uv run python prr_replay.py --grug ../../../grug --live --out replay.json [--only <id1,id2>] [--workers 2] [--seed 0] [--cache <dir>] [--gh-workers 6] [--no-cache] [--allow-unverified]
 uv run python prr_runner.py --findings replay.json --grug-sha <grug sha> --out results/<date>-<sha7>.json [--allow-partial]
 ```
 
@@ -126,13 +127,15 @@ uv run python prr_runner.py --findings replay.json --grug-sha <grug sha> --out r
   comma-separated case ids (pass `--allow-partial` to `prr_runner.py
   --findings` when scoring a subset), `--workers` sets how many cases are
   reviewed concurrently, `--seed` sets the deterministic replay seed,
-  `--cache` sets the model reply cache directory (default `.cache/pr_review`),
-  `--gh-workers` sets concurrent GitHub fetches, and `--no-cache` bypasses
-  GitHub disk cache reads and refreshes cached entries.
+  `--cache` sets the model reply cache directory (default
+  `<repo-root>/.cache/pr_review`, i.e. `../../.cache/pr_review` when run
+  from `suites/pr_review`), `--gh-workers` sets concurrent GitHub fetches,
+  and `--no-cache` bypasses GitHub disk cache reads and refreshes cached
+  entries.
 - No paid key: only the routes the reviewer reaches without one run (the
   gateway's free pool and the GPU hosts behind it), at batch priority. Model
-  replies are cached under `--cache` (default `.cache/pr_review`), so a rerun
-  calls no model.
+  replies are cached under `--cache` (default `<repo-root>/.cache/pr_review`),
+  so a rerun calls no model.
 - Input drift protection: before calling the reviewer, `_verify_replay_digests`
   loads `suites/pr_review/replay_digests.json` by default and compares each
   fetched diff and pull request title/body against the pinned `diff_sha256` and
