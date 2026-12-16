@@ -20,6 +20,8 @@ from __future__ import annotations
 
 import fnmatch
 import re
+import threading
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -29,10 +31,37 @@ class File:
     root: str
     path: str
     text: str
+    names: tuple[str, ...] = field(init=False, repr=False, compare=False)
 
-    @property
-    def names(self) -> tuple[str, ...]:
-        return (self.path, f"{self.root}/{self.path}", self.path.rsplit("/", 1)[-1])
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "names",
+            (self.path, f"{self.root}/{self.path}", self.path.rsplit("/", 1)[-1]),
+        )
+
+
+class FileIndex:
+    """Thread-safe glob-caching wrapper over a sequence of collected files."""
+
+    def __init__(self, files: Sequence[File]) -> None:
+        self._files: tuple[File, ...] = tuple(files)
+        self._cache: dict[str, tuple[File, ...]] = {}
+        self._lock = threading.Lock()
+
+    def __len__(self) -> int:
+        return len(self._files)
+
+    def __iter__(self) -> Iterator[File]:
+        return iter(self._files)
+
+    def files_for(self, glob: str) -> list[File]:
+        with self._lock:
+            cached = self._cache.get(glob)
+            if cached is None:
+                cached = tuple(f for f in self._files if _matches(glob, f))
+                self._cache[glob] = cached
+        return list(cached)
 
 
 @dataclass
@@ -63,7 +92,13 @@ def _matches(glob: str, file: File) -> bool:
     return any(fnmatch.fnmatchcase(name, glob) for name in file.names)
 
 
-def files_for(index: list[File], glob: str) -> list[File]:
+def _ensure_index(index: list[File] | FileIndex) -> FileIndex:
+    return index if isinstance(index, FileIndex) else FileIndex(index)
+
+
+def files_for(index: list[File] | FileIndex, glob: str) -> list[File]:
+    if isinstance(index, FileIndex):
+        return index.files_for(glob)
     return [f for f in index if _matches(glob, f)]
 
 
@@ -71,7 +106,7 @@ def _line_of(text: str, match: re.Match[str]) -> int:
     return text.count("\n", 0, match.start()) + 1
 
 
-def _require(case_id: str, check: dict[str, Any], index: list[File]) -> CheckResult:
+def _require(case_id: str, check: dict[str, Any], index: list[File] | FileIndex) -> CheckResult:
     glob = check["path"]
     patterns = check["all"] if "all" in check else [check["pattern"]]
     candidates = files_for(index, glob)
@@ -94,7 +129,7 @@ def _require(case_id: str, check: dict[str, Any], index: list[File]) -> CheckRes
     )
 
 
-def _forbid(case_id: str, check: dict[str, Any], index: list[File]) -> CheckResult:
+def _forbid(case_id: str, check: dict[str, Any], index: list[File] | FileIndex) -> CheckResult:
     glob = check["path"]
     pattern = re.compile(check["pattern"])
     candidates = files_for(index, glob)
@@ -108,7 +143,7 @@ def _forbid(case_id: str, check: dict[str, Any], index: list[File]) -> CheckResu
     return CheckResult("forbid", True, f"no forbidden match in {len(candidates)} file(s)", glob)
 
 
-def _order(case_id: str, check: dict[str, Any], index: list[File]) -> CheckResult:
+def _order(case_id: str, check: dict[str, Any], index: list[File] | FileIndex) -> CheckResult:
     glob = check["path"]
     patterns = check["patterns"]
     candidates = files_for(index, glob)
@@ -137,7 +172,7 @@ def _order(case_id: str, check: dict[str, Any], index: list[File]) -> CheckResul
     return CheckResult("order", False, f"pattern missing: {missing!r}", glob)
 
 
-def _exists(case_id: str, check: dict[str, Any], index: list[File]) -> CheckResult:
+def _exists(case_id: str, check: dict[str, Any], index: list[File] | FileIndex) -> CheckResult:
     glob = check["path"]
     candidates = [f for f in files_for(index, glob) if f.text.strip()]
     if not candidates:
@@ -145,7 +180,7 @@ def _exists(case_id: str, check: dict[str, Any], index: list[File]) -> CheckResu
     return CheckResult("exists", True, f"{len(candidates)} non-empty file(s)", glob)
 
 
-def _any_of(case_id: str, check: dict[str, Any], index: list[File]) -> CheckResult:
+def _any_of(case_id: str, check: dict[str, Any], index: list[File] | FileIndex) -> CheckResult:
     results = [_require(case_id, {**option, "kind": "require"}, index) for option in check["any_of"]]
     winners = [r for r in results if r.ok]
     if winners:
@@ -166,10 +201,11 @@ _GRADERS = {
 }
 
 
-def grade_case(case: dict[str, Any], index: list[File]) -> CaseResult:
+def grade_case(case: dict[str, Any], index: list[File] | FileIndex) -> CaseResult:
+    file_index = _ensure_index(index)
     result = CaseResult(id=case["id"], title=case["title"])
     for check in case["checks"]:
-        result.checks.append(_GRADERS[check["kind"]](case["id"], check, index))
+        result.checks.append(_GRADERS[check["kind"]](case["id"], check, file_index))
     return result
 
 
@@ -188,8 +224,9 @@ def grade_answer(case: dict[str, Any], answer: str) -> list[CheckResult]:
     return out
 
 
-def grade_cases(cases: list[dict[str, Any]], index: list[File]) -> list[CaseResult]:
-    return [grade_case(case, index) for case in cases]
+def grade_cases(cases: list[dict[str, Any]], index: list[File] | FileIndex) -> list[CaseResult]:
+    file_index = _ensure_index(index)
+    return [grade_case(case, file_index) for case in cases]
 
 
 def pass_rate(results: list[CaseResult]) -> float:

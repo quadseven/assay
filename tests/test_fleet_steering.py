@@ -17,7 +17,9 @@ import threading
 import time
 import warnings
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from dataclasses import FrozenInstanceError
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -703,3 +705,169 @@ def test_http_connection_pool_logs_close_errors_at_debug(caplog):
     assert set(closed) == {"evict", "bad", "good"}
     assert len(caplog.records) == 2
     assert all("ignoring error closing pooled HTTP connection" in r.message for r in caplog.records)
+
+
+def _unique_globs(cases: list[dict]) -> set[str]:
+    globs: set[str] = set()
+    for case in cases:
+        for check in case["checks"]:
+            if "any_of" in check:
+                globs.update(option["path"] for option in check["any_of"])
+            else:
+                globs.add(check["path"])
+    return globs
+
+
+def _count_matches(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    counts = [0]
+    lock = threading.Lock()
+    real_matches = fs_grade._matches
+
+    def counting_matches(glob: str, file: fs_grade.File) -> bool:
+        with lock:
+            counts[0] += 1
+        return real_matches(glob, file)
+
+    monkeypatch.setattr(fs_grade, "_matches", counting_matches)
+    return counts
+
+
+def test_file_names_precomputed_frozen_hashable_and_compatible():
+    file_pos = fs_grade.File("fleet", "nested/RULES.md", "rule\n")
+    file_kw = fs_grade.File(root="fleet", path="nested/RULES.md", text="rule\n")
+
+    assert file_pos == file_kw
+    assert hash(file_pos) == hash(file_kw)
+    assert len({file_pos, file_kw}) == 1
+    assert file_pos.names == ("nested/RULES.md", "fleet/nested/RULES.md", "RULES.md")
+    assert file_pos.names is file_pos.names
+    assert "names=" not in repr(file_pos)
+
+    for attr, value in (("names", ("other",)), ("path", "other.md")):
+        with pytest.raises(FrozenInstanceError):
+            setattr(file_pos, attr, value)
+
+
+def test_file_index_returns_defensive_copies_and_snapshots_input():
+    source = [
+        _file("fleet", "RULES.md", "rule\n"),
+        _file("fleet", "AGENTS.md", "agent\n"),
+    ]
+    index = fs_grade.FileIndex(source)
+    source.append(_file("fleet", "EXTRA.md", "extra\n"))
+
+    assert len(index) == 2
+    first = index.files_for("*.md")
+    assert [f.path for f in first] == ["RULES.md", "AGENTS.md"]
+
+    first.clear()
+    second = fs_grade.files_for(index, "*.md")
+    assert [f.path for f in second] == ["RULES.md", "AGENTS.md"]
+    assert first is not second
+
+
+def test_file_index_matches_plain_list_in_grade_cases_and_context_for():
+    cases = fs_corpus.load(CASES)
+    files = fs_runner.collect_roots([HERE])
+    index = fs_grade.FileIndex(files)
+
+    expected_results = [fs_grade.grade_case(case, files) for case in cases]
+    assert fs_grade.grade_cases(cases, files) == expected_results
+    assert fs_grade.grade_cases(cases, index) == expected_results
+
+    expected_contexts = [fs_runner.context_for(case, files) for case in cases]
+    cached_contexts = [fs_runner.context_for(case, index) for case in cases]
+    assert cached_contexts == expected_contexts
+
+
+def test_file_index_concurrent_access_is_thread_safe_and_scans_once(monkeypatch):
+    files = [
+        _file("fleet", "RULES.md", "rule\n"),
+        _file("fleet", "AGENTS.md", "agent\n"),
+        _file("fleet", "hooks/hooks.json", "{}\n"),
+    ]
+    index = fs_grade.FileIndex(files)
+    globs = ("RULES.md", "**/*.md", "hooks/hooks.json", "missing/*.txt")
+    expected = {g: fs_grade.files_for(files, g) for g in globs}
+    counts = _count_matches(monkeypatch)
+
+    workers = 8
+    barrier = threading.Barrier(workers)
+
+    def worker() -> dict[str, list[fs_grade.File]]:
+        barrier.wait()
+        return {g: index.files_for(g) for g in globs}
+
+    with ThreadPoolExecutor(max_workers=workers) as executor:
+        results = [future.result() for future in [executor.submit(worker) for _ in range(workers)]]
+
+    assert all(result == expected for result in results)
+    assert counts[0] == len(globs) * len(files)
+
+
+def test_grade_cases_scans_once_per_unique_glob(monkeypatch):
+    cases = fs_corpus.load(CASES)
+    files = [
+        _file("fleet", "RULES.md", "rule\n"),
+        _file("fleet", "AGENTS.md", "agent\n"),
+        _file("fleet", "FLEET.md", "fleet\n"),
+    ]
+    unique_globs = _unique_globs(cases)
+    counts = _count_matches(monkeypatch)
+
+    results = fs_grade.grade_cases(cases, files)
+    assert len(results) == len(cases)
+    assert counts[0] == len(unique_globs) * len(files)
+
+
+def test_run_live_scans_once_per_unique_glob(monkeypatch):
+    cases = _synthetic_live_cases(8)
+    files = [
+        _file("fleet", "RULES.md", "rule\n"),
+        _file("fleet", "AGENTS.md", "agent\n"),
+    ]
+    unique_globs = _unique_globs(cases)
+    counts = _count_matches(monkeypatch)
+
+    def handler(prompt: str, _req_num: int):
+        return 200, _reply_body(prompt.replace("prompt-", "answer-")), False, False
+
+    with _mock_keepalive_server(handler) as (_srv, url):
+        args = fs_runner.parse_args(["--engine-url", url, "--engine-model", "m", "--jobs", "4"])
+        live = fs_runner.run_live(cases, files, args)
+
+    assert len(live) == len(cases)
+    assert counts[0] == len(unique_globs) * len(files)
+
+
+def test_main_shares_file_index_across_grade_cases_and_run_live(tmp_path, monkeypatch):
+    root = tmp_path / "fleet"
+    root.mkdir()
+    (root / "RULES.md").write_text("rule\n", encoding="utf-8")
+    (root / "AGENTS.md").write_text("agent\n", encoding="utf-8")
+    cases = fs_corpus.load(CASES)
+    unique_globs = _unique_globs(cases)
+    counts = _count_matches(monkeypatch)
+
+    def handler(_prompt: str, _req_num: int):
+        return 200, _reply_body("ok"), False, False
+
+    with _mock_keepalive_server(handler) as (_srv, url):
+        code = fs_runner.main(
+            [
+                "--root",
+                str(root),
+                "--no-baseline",
+                "--min-cases",
+                "1",
+                "--engine-url",
+                url,
+                "--engine-model",
+                "m",
+                "--jobs",
+                "4",
+            ]
+        )
+
+    assert code == 0
+    assert counts[0] == len(unique_globs) * 2
