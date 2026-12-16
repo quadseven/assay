@@ -1,8 +1,7 @@
 """persona_chat/probe.py only talks HTTP.
 
-The endpoint is an operator-supplied URL handed to urllib, which will also open
-`file:` and other schemes. `_http_endpoint` refuses anything that is not http(s)
-before any request is built.
+The endpoint is an operator-supplied URL handed to httpx. `_http_endpoint`
+refuses anything that is not http(s) before any request is built.
 """
 
 from __future__ import annotations
@@ -12,9 +11,10 @@ import importlib.util
 import io
 import json
 import unittest
-import urllib.error
 from pathlib import Path
 from unittest import mock
+
+import httpx
 
 # Load by path: suites/spark_serving/probe.py has the same module name, and
 # pytest's pythonpath lists both suite directories.
@@ -23,6 +23,14 @@ _spec = importlib.util.spec_from_file_location("persona_chat_probe", _PATH)
 assert _spec is not None and _spec.loader is not None
 probe = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(probe)
+
+
+def _ok_response(body: bytes, status_code: int = 200) -> httpx.Response:
+    return httpx.Response(
+        status_code,
+        content=body,
+        request=httpx.Request("POST", "http://example.invalid/v1/chat/completions"),
+    )
 
 
 class TestHttpEndpoint(unittest.TestCase):
@@ -42,15 +50,16 @@ class TestHttpEndpoint(unittest.TestCase):
 
 
 class TestTransportErrorSeparation(unittest.TestCase):
-    def _run_main(self, fake_ask) -> tuple[int, dict]:
+    def _run_main(self, fake_ask, extra_args: list[str] | None = None) -> tuple[int, dict]:
         buf = io.StringIO()
+        argv = ["--url", "http://example.invalid", "--model", "test-model", *(extra_args or [])]
         with mock.patch.object(probe, "ask", side_effect=fake_ask):
             with contextlib.redirect_stdout(buf):
-                rc = probe.main(["--url", "http://example.invalid", "--model", "test-model"])
+                rc = probe.main(argv)
         return rc, json.loads(buf.getvalue())
 
     def test_clean_run_returns_zero_with_full_denominator(self):
-        def fake_ask(url, model, prompt, *, max_tokens=400):
+        def fake_ask(url, model, prompt, *, timeout=180.0, max_tokens=400, client=None):
             return "Cold enough. Keep moving.", 0.5, {"finish_reason": "stop"}
 
         rc, report = self._run_main(fake_ask)
@@ -64,11 +73,11 @@ class TestTransportErrorSeparation(unittest.TestCase):
     def test_transport_error_is_recorded_as_none_excluded_from_denominator_and_exits_one(self):
         calls = 0
 
-        def fake_ask(url, model, prompt, *, max_tokens=400):
+        def fake_ask(url, model, prompt, *, timeout=180.0, max_tokens=400, client=None):
             nonlocal calls
             calls += 1
             if calls == 2:
-                raise urllib.error.URLError("connection refused")
+                raise httpx.ConnectError("connection refused")
             if calls == 3:
                 return "", 0.4, {"finish_reason": "stop"}
             return "Cold enough. Keep moving.", 0.6, {"finish_reason": "stop"}
@@ -81,10 +90,10 @@ class TestTransportErrorSeparation(unittest.TestCase):
         errored = [p for p in report["prompts"] if "error" in p]
         self.assertEqual(len(errored), 1)
         self.assertIsNone(errored[0]["qualifies"])
-        self.assertIn("URLError", errored[0]["error"])
+        self.assertIn("ConnectError", errored[0]["error"])
 
     def test_all_transport_errors_returns_one_with_zero_evaluated(self):
-        def fake_ask(url, model, prompt, *, max_tokens=400):
+        def fake_ask(url, model, prompt, *, timeout=180.0, max_tokens=400, client=None):
             raise TimeoutError("timed out")
 
         rc, report = self._run_main(fake_ask)
@@ -97,30 +106,14 @@ class TestTransportErrorSeparation(unittest.TestCase):
         self.assertTrue(all(p["qualifies"] is None for p in report["prompts"]))
 
 
-class _FakeHTTPResponse:
-    def __init__(self, body: bytes):
-        self._body = body
-
-    def read(self) -> bytes:
-        return self._body
-
-    def __enter__(self) -> _FakeHTTPResponse:
-        return self
-
-    def __exit__(self, exc_type, exc, tb) -> None:
-        return None
-
-
 class TestResponseEnvelopeValidation(unittest.TestCase):
     def _ask_with_body(self, body: bytes) -> tuple[str, float, dict]:
-        with mock.patch.object(probe.urllib.request, "urlopen", return_value=_FakeHTTPResponse(body)):
+        with mock.patch.object(httpx.Client, "post", return_value=_ok_response(body)):
             return probe.ask("http://example.invalid", "test-model", "hi", timeout=1)
 
     def _run_main_with_body(self, body: bytes) -> tuple[int, dict]:
         buf = io.StringIO()
-        with mock.patch.object(
-            probe.urllib.request, "urlopen", side_effect=lambda *a, **kw: _FakeHTTPResponse(body)
-        ):
+        with mock.patch.object(httpx.Client, "post", side_effect=lambda *a, **kw: _ok_response(body)):
             with contextlib.redirect_stdout(buf):
                 rc = probe.main(["--url", "http://example.invalid", "--model", "test-model"])
         return rc, json.loads(buf.getvalue())
@@ -257,6 +250,138 @@ class TestResponseEnvelopeValidation(unittest.TestCase):
         self.assertEqual(report["summary"]["errors"], 0)
         self.assertTrue(all(p["qualifies"] is False for p in report["prompts"]))
         self.assertTrue(all(p["diagnosis"]["thinking_overrun"] is True for p in report["prompts"]))
+
+
+class TestHttpxPoolingAndCliFlags(unittest.TestCase):
+    def _run_main(self, fake_ask, extra_args: list[str] | None = None) -> tuple[int, dict]:
+        buf = io.StringIO()
+        argv = ["--url", "http://example.invalid", "--model", "test-model", *(extra_args or [])]
+        with mock.patch.object(probe, "ask", side_effect=fake_ask):
+            with contextlib.redirect_stdout(buf):
+                rc = probe.main(argv)
+        return rc, json.loads(buf.getvalue())
+
+    def test_main_shares_one_httpx_client_across_all_prompts(self):
+        seen_clients: list[httpx.Client] = []
+
+        def fake_ask(url, model, prompt, *, timeout=180.0, max_tokens=400, client=None):
+            seen_clients.append(client)
+            return "Cold enough. Keep moving.", 0.25, {"finish_reason": "stop"}
+
+        rc, _report = self._run_main(fake_ask)
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(seen_clients), 4)
+        self.assertIsInstance(seen_clients[0], httpx.Client)
+        self.assertTrue(all(c is seen_clients[0] for c in seen_clients))
+
+    def test_ask_uses_provided_client_and_raises_for_http_status_error(self):
+        body = json.dumps(
+            {"choices": [{"message": {"content": "Move along."}, "finish_reason": "stop"}]}
+        ).encode()
+        client = mock.MagicMock(spec=httpx.Client)
+        client.post.return_value = _ok_response(body)
+
+        content, _elapsed, _diag = probe.ask(
+            "http://example.invalid/", "test-model", "hi", timeout=12.5, max_tokens=200, client=client
+        )
+        self.assertEqual(content, "Move along.")
+        client.post.assert_called_once_with(
+            "http://example.invalid/v1/chat/completions",
+            json={
+                "model": "test-model",
+                "messages": [{"role": "user", "content": "hi"}],
+                "max_tokens": 200,
+                "stream": False,
+            },
+            timeout=12.5,
+        )
+
+        client.post.return_value = _ok_response(b"internal error", status_code=500)
+        with self.assertRaises(httpx.HTTPStatusError):
+            probe.ask("http://example.invalid", "test-model", "hi", client=client)
+
+    def test_timeout_flag_is_forwarded_and_invalid_values_are_rejected(self):
+        seen_timeouts: list[float] = []
+
+        def fake_ask(url, model, prompt, *, timeout=180.0, max_tokens=400, client=None):
+            seen_timeouts.append(timeout)
+            return "Cold enough. Keep moving.", 0.2, {"finish_reason": "stop"}
+
+        rc, _ = self._run_main(fake_ask, ["--timeout", "42.5"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(seen_timeouts, [42.5, 42.5, 42.5, 42.5])
+
+        for bad in ("0", "-1", "nan", "inf", "-inf"):
+            with self.subTest(timeout=bad):
+                stderr = io.StringIO()
+                with contextlib.redirect_stderr(stderr):
+                    with self.assertRaises(SystemExit) as ctx:
+                        probe.main(["--url", "http://example.invalid", "--model", "m", "--timeout", bad])
+                self.assertNotEqual(ctx.exception.code, 0)
+                self.assertIn("--timeout", stderr.getvalue())
+
+    def test_fail_fast_stops_on_first_contract_failure(self):
+        calls = 0
+
+        def fake_ask(url, model, prompt, *, timeout=180.0, max_tokens=400, client=None):
+            nonlocal calls
+            calls += 1
+            return "", 0.3, {"finish_reason": "stop"}
+
+        rc, report = self._run_main(fake_ask, ["--fail-fast"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(calls, 1)
+        self.assertEqual(len(report["prompts"]), 1)
+        self.assertEqual(report["summary"]["qualify"], "0/1")
+        self.assertEqual(report["summary"]["evaluated"], 1)
+        self.assertEqual(report["summary"]["errors"], 0)
+        self.assertEqual(report["summary"]["mean_s"], 0.3)
+        self.assertEqual(report["summary"]["max_s"], 0.3)
+
+    def test_fail_fast_stops_on_first_transport_or_response_error_with_none_timings(self):
+        for exc in (httpx.ConnectError("connection refused"), probe.ProbeResponseError("bad envelope")):
+            with self.subTest(exc=type(exc).__name__):
+                calls = 0
+
+                def fake_ask(url, model, prompt, *, timeout=180.0, max_tokens=400, client=None, _exc=exc):
+                    nonlocal calls
+                    calls += 1
+                    raise _exc
+
+                rc, report = self._run_main(fake_ask, ["--fail-fast"])
+                self.assertEqual(rc, 1)
+                self.assertEqual(calls, 1)
+                self.assertEqual(len(report["prompts"]), 1)
+                self.assertEqual(report["summary"]["qualify"], "0/0")
+                self.assertEqual(report["summary"]["evaluated"], 0)
+                self.assertEqual(report["summary"]["errors"], 1)
+                self.assertIsNone(report["summary"]["mean_s"])
+                self.assertIsNone(report["summary"]["max_s"])
+
+    def test_prompts_flag_filters_deduplicates_and_preserves_canonical_order(self):
+        def fake_ask(url, model, prompt, *, timeout=180.0, max_tokens=400, client=None):
+            return "Cold enough. Keep moving.", 0.4, {"finish_reason": "stop"}
+
+        rc, report = self._run_main(fake_ask, ["--prompts", "essay_bait, greeting, greeting"])
+        self.assertEqual(rc, 0)
+        self.assertEqual([p["name"] for p in report["prompts"]], ["greeting", "essay_bait"])
+        self.assertEqual(report["summary"]["qualify"], "2/2")
+        self.assertEqual(report["summary"]["evaluated"], 2)
+        self.assertEqual(report["summary"]["errors"], 0)
+
+    def test_prompts_flag_rejects_empty_and_unknown_names(self):
+        for bad in ("", "   ", "nonexistent", "greeting,unknown_prompt", "greeting,"):
+            with self.subTest(prompts=bad):
+                stderr = io.StringIO()
+                with contextlib.redirect_stderr(stderr):
+                    with self.assertRaises(SystemExit) as ctx:
+                        probe.main(["--url", "http://example.invalid", "--model", "m", "--prompts", bad])
+                self.assertNotEqual(ctx.exception.code, 0)
+
+        with self.assertRaises(ValueError):
+            probe._resolve_prompts("greeting")
+        with self.assertRaises(ValueError):
+            probe._resolve_prompts([])
 
 
 if __name__ == "__main__":

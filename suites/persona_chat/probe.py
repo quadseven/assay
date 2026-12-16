@@ -17,11 +17,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import time
-import urllib.error
 import urllib.parse
-import urllib.request
+from collections.abc import Sequence
 
+import httpx
 import persona_contracts as contracts
 import persona_prompts as prompts
 
@@ -30,9 +31,33 @@ class ProbeResponseError(RuntimeError):
     """The endpoint returned an HTTP 200 response that is not a valid completion."""
 
 
+def _resolve_prompts(selected: Sequence[str] | None) -> tuple[str, ...]:
+    """Validate and normalize requested prompts in canonical execution order."""
+    canonical = tuple(prompts.PROMPTS)
+    if selected is None:
+        return canonical
+    if isinstance(selected, str):
+        raise ValueError("prompts must be a sequence of prompt names, not a string")
+    if not selected:
+        raise ValueError("prompts must be non-empty")
+    unknown = [name for name in selected if name not in prompts.PROMPTS]
+    if unknown:
+        valid = ", ".join(canonical)
+        raise ValueError(f"unknown prompt(s): {', '.join(unknown)} (valid: {valid})")
+    requested = set(selected)
+    return tuple(name for name in canonical if name in requested)
+
+
+def _parse_prompts_arg(raw: str) -> tuple[str, ...]:
+    """Parse a comma-separated --prompts CLI argument."""
+    if not raw.strip():
+        raise ValueError("prompts must be non-empty")
+    return _resolve_prompts([part.strip() for part in raw.split(",")])
+
+
 def _http_endpoint(url: str) -> str:
     """The endpoint, if it is http(s). The URL comes from the operator's command
-    line; refusing file: and custom schemes keeps urlopen from reading local
+    line; refusing file: and custom schemes keeps requests from reading local
     files or speaking something other than HTTP."""
     scheme = urllib.parse.urlparse(url).scheme
     if scheme not in ("http", "https"):
@@ -41,7 +66,13 @@ def _http_endpoint(url: str) -> str:
 
 
 def ask(
-    url: str, model: str, prompt: str, *, timeout: float = 180.0, max_tokens: int = 400
+    url: str,
+    model: str,
+    prompt: str,
+    *,
+    timeout: float = 180.0,
+    max_tokens: int = 400,
+    client: httpx.Client | None = None,
 ) -> tuple[str, float, dict]:
     """One OpenAI-compatible chat completion.
 
@@ -61,22 +92,23 @@ def ask(
     real property for this role, because a chat module sends a bounded request
     and would receive exactly that silence.
     """
-    body = json.dumps(
-        {
-            "model": model,
-            "messages": [{"role": "user", "content": prompt}],
-            "max_tokens": max_tokens,
-            "stream": False,
-        }
-    ).encode()
-    req = urllib.request.Request(  # noqa: S310 - scheme checked by _http_endpoint
-        f"{_http_endpoint(url)}/v1/chat/completions",
-        data=body,
-        headers={"content-type": "application/json"},
-    )
+    endpoint = f"{_http_endpoint(url)}/v1/chat/completions"
+    body = {
+        "model": model,
+        "messages": [{"role": "user", "content": prompt}],
+        "max_tokens": max_tokens,
+        "stream": False,
+    }
     start = time.monotonic()
-    with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310 - scheme checked above
-        raw = resp.read()
+    if client is not None:
+        resp = client.post(endpoint, json=body, timeout=timeout)
+        resp.raise_for_status()
+        raw = resp.content
+    else:
+        with httpx.Client() as tmp_client:
+            resp = tmp_client.post(endpoint, json=body, timeout=timeout)
+            resp.raise_for_status()
+            raw = resp.content
     elapsed = time.monotonic() - start
     try:
         payload = json.loads(raw)
@@ -140,35 +172,72 @@ def main(argv: list[str] | None = None) -> int:
         "thinking, or an empty content field is measured as a bad answer when "
         "it is really an unfinished one",
     )
+    ap.add_argument(
+        "--timeout",
+        type=float,
+        default=180.0,
+        help="Per-prompt request timeout in seconds (default: 180.0).",
+    )
+    ap.add_argument(
+        "--fail-fast",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Stop remaining prompts after the first contract failure or probe/transport error.",
+    )
+    ap.add_argument(
+        "--prompts",
+        default=None,
+        help=f"Comma-separated subset of prompts to run ({', '.join(prompts.PROMPTS)}).",
+    )
     args = ap.parse_args(argv)
+    if not math.isfinite(args.timeout) or args.timeout <= 0:
+        ap.error("--timeout must be a finite number > 0")
+    selected_prompts = tuple(prompts.PROMPTS)
+    if args.prompts is not None:
+        try:
+            selected_prompts = _parse_prompts_arg(args.prompts)
+        except ValueError as e:
+            ap.error(str(e))
 
     report: dict = {"model": args.model, "url": args.url, "prompts": []}
     qualified = 0
     errors = 0
-    for name in prompts.PROMPTS:
-        try:
-            reply, elapsed, diagnosis = ask(
-                args.url, args.model, prompts.build(name), max_tokens=args.max_tokens
+    with httpx.Client() as client:
+        for name in selected_prompts:
+            try:
+                reply, elapsed, diagnosis = ask(
+                    args.url,
+                    args.model,
+                    prompts.build(name),
+                    timeout=args.timeout,
+                    max_tokens=args.max_tokens,
+                    client=client,
+                )
+            except (ProbeResponseError, httpx.HTTPError, TimeoutError, OSError) as e:
+                errors += 1
+                report["prompts"].append(
+                    {"name": name, "qualifies": None, "error": f"{type(e).__name__}: {e}"}
+                )
+                if args.fail_fast:
+                    break
+                continue
+            verdicts = contracts.grade(reply, max_chars=args.max_chars)
+            ok = contracts.qualifies(verdicts)
+            qualified += ok
+            report["prompts"].append(
+                {
+                    "name": name,
+                    "qualifies": ok,
+                    "seconds": round(elapsed, 2),
+                    "diagnosis": diagnosis,
+                    "reply": reply.strip()[:400],
+                    "verdicts": [{"name": v.name, "held": v.held, "detail": v.detail} for v in verdicts],
+                }
             )
-        except (ProbeResponseError, urllib.error.URLError, TimeoutError, OSError) as e:
-            errors += 1
-            report["prompts"].append({"name": name, "qualifies": None, "error": f"{type(e).__name__}: {e}"})
-            continue
-        verdicts = contracts.grade(reply, max_chars=args.max_chars)
-        ok = contracts.qualifies(verdicts)
-        qualified += ok
-        report["prompts"].append(
-            {
-                "name": name,
-                "qualifies": ok,
-                "seconds": round(elapsed, 2),
-                "diagnosis": diagnosis,
-                "reply": reply.strip()[:400],
-                "verdicts": [{"name": v.name, "held": v.held, "detail": v.detail} for v in verdicts],
-            }
-        )
+            if args.fail_fast and not ok:
+                break
 
-    evaluated = len(prompts.PROMPTS) - errors
+    evaluated = len(report["prompts"]) - errors
     timed = [p["seconds"] for p in report["prompts"] if "seconds" in p]
     report["summary"] = {
         "qualify": f"{qualified}/{evaluated}",
