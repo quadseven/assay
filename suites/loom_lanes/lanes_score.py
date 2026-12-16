@@ -34,16 +34,20 @@ import statistics
 from collections.abc import Iterable
 from datetime import UTC, datetime
 
+_OWNER_RE = r"[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?"
+_REPO_NAME_RE = r"[A-Za-z0-9._][A-Za-z0-9._-]*"
+REPO_SLUG_RE = re.compile(rf"^{_OWNER_RE}/{_REPO_NAME_RE}$")
+
 FOOTER_RE = re.compile(r"^Loom ticket (\S+), lane ([a-z0-9-]+), model (\S+)\.[ \t]*$", re.M)
-REFS_RE = re.compile(r"^Refs ([A-Za-z0-9._-]+/[A-Za-z0-9._-]+)#([0-9]+)[ \t]*$", re.M)
+REFS_RE = re.compile(rf"^Refs ({_OWNER_RE}/{_REPO_NAME_RE})#([0-9]+)[ \t]*$", re.M)
 # owner.repo-N, with an optional -rK when the ticket was re-briefed. Owners
 # cannot contain a dot, repos can.
-TICKET_ID_RE = re.compile(r"^([A-Za-z0-9-]+)\.([A-Za-z0-9._-]+?)-([0-9]+)(?:-r[0-9]+)?$")
+TICKET_ID_RE = re.compile(rf"^({_OWNER_RE})\.([A-Za-z0-9._][A-Za-z0-9._-]*?)-([0-9]+)(?:-r[0-9]+)?$")
 CLAIM_RE = re.compile(r"^Claimed for lane ([a-z0-9-]+) \(body sha256 [0-9a-f]{12}\)")
 OPENED_RE = re.compile(r"^Lane ([a-z0-9-]+) opened a pull request: (\S+)")
 PUSHED_RE = re.compile(r"^Lane ([a-z0-9-]+) pushed fixes to a pull request: (\S+)")
 FAILED_RE = re.compile(r"^Lane ([a-z0-9-]+) failed: (.*)$", re.S)
-PR_URL_RE = re.compile(r"github\.com/([A-Za-z0-9._-]+/[A-Za-z0-9._-]+)/pull/([0-9]+)")
+PR_URL_RE = re.compile(rf"github\.com/({_OWNER_RE}/{_REPO_NAME_RE})/pull/([0-9]+)")
 MODEL_LINE_RE = re.compile(r"^Model:[ \t]*(\S+)[ \t]*$", re.M)
 SEVERITY_RE = re.compile(r"^\W*(critical|high|medium|low|info)\b\s*\|", re.I)
 SLOT_RE = re.compile(r"-[0-9]+$")
@@ -79,6 +83,21 @@ FAILURE_CLASSES: list[tuple[str, re.Pattern[str]]] = [
 ]
 
 
+def is_valid_repo_slug(repo: str) -> bool:
+    """Return True when `repo` is a valid GitHub `owner/name` slug."""
+    if not isinstance(repo, str) or not REPO_SLUG_RE.fullmatch(repo):
+        return False
+    _, name = repo.split("/", 1)
+    return name not in {".", ".."}
+
+
+def validate_repo_slug(repo: str) -> str:
+    """Validate and return a GitHub `owner/name` slug, or raise ValueError."""
+    if not is_valid_repo_slug(repo):
+        raise ValueError(f"invalid repository slug: {repo!r}")
+    return repo
+
+
 def lane_of(slot: str) -> str:
     """codex-2 -> codex. A lane whose own name ends in digits would be folded
     too; no Loom lane does, and the footer already names lanes this way."""
@@ -94,13 +113,15 @@ def parse_footer(body: str | None) -> dict | None:
     m = matches[-1]
     ticket_id, lane, model = m.group(1), m.group(2), m.group(3)
     issue = None
-    refs = list(REFS_RE.finditer(body or ""))
+    refs = [r for r in REFS_RE.finditer(body or "") if is_valid_repo_slug(r.group(1))]
     if refs:
         issue = (refs[-1].group(1), int(refs[-1].group(2)))
     else:
         t = TICKET_ID_RE.match(ticket_id)
         if t:
-            issue = (f"{t.group(1)}/{t.group(2)}", int(t.group(3)))
+            candidate = f"{t.group(1)}/{t.group(2)}"
+            if is_valid_repo_slug(candidate):
+                issue = (candidate, int(t.group(3)))
     return {"ticket": ticket_id, "lane": lane_of(lane), "model": model, "issue": issue}
 
 

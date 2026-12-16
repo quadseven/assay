@@ -645,10 +645,11 @@ class TestCollectorTruncationAndCrossRepo(unittest.TestCase):
 
         def fake_gh_json(*args):
             if args[:2] == ("repo", "view"):
-                seen_repo_views.append(args[2])
-                if args[2] == "example/widgets":
+                self.assertEqual(args[:5], ("repo", "view", "--json", "isPrivate", "--"))
+                seen_repo_views.append(args[5])
+                if args[5] == "example/widgets":
                     return {"isPrivate": False}
-                if args[2] == "example/secret-tracker":
+                if args[5] == "example/secret-tracker":
                     return {"isPrivate": True}
             if args[:2] == ("pr", "list"):
                 return [
@@ -674,7 +675,10 @@ class TestCollectorTruncationAndCrossRepo(unittest.TestCase):
             patch.object(lanes_collect, "gh", return_value=""),
         ):
             collected = lanes_collect.collect_repo(
-                "example/widgets", "2026-10-05T00:00:00Z", "grug-tribe[bot]"
+                "example/widgets",
+                "2026-10-05T00:00:00Z",
+                "grug-tribe[bot]",
+                allowed_cross_repos={"example/secret-tracker"},
             )
 
         self.assertEqual(seen_repo_views, ["example/widgets", "example/secret-tracker"])
@@ -709,7 +713,8 @@ class TestCollectorTruncationAndCrossRepo(unittest.TestCase):
 
         def fake_gh_json(*args):
             if args[:2] == ("repo", "view"):
-                if args[2] == "example/widgets":
+                self.assertEqual(args[:5], ("repo", "view", "--json", "isPrivate", "--"))
+                if args[5] == "example/widgets":
                     return {"isPrivate": False}
                 return {"isPrivate": None}
             if args[:2] == ("pr", "list"):
@@ -734,7 +739,12 @@ class TestCollectorTruncationAndCrossRepo(unittest.TestCase):
             patch.object(lanes_collect, "gh", return_value=""),
         ):
             with self.assertRaisesRegex(ValueError, "repository visibility"):
-                lanes_collect.collect_repo("example/widgets", "2026-10-05T00:00:00Z", "grug-tribe[bot]")
+                lanes_collect.collect_repo(
+                    "example/widgets",
+                    "2026-10-05T00:00:00Z",
+                    "grug-tribe[bot]",
+                    allowed_cross_repos={"example/other"},
+                )
 
 
 class TestCollectorPhaseOverlap(unittest.TestCase):
@@ -887,6 +897,272 @@ class TestCollectorPhaseOverlap(unittest.TestCase):
         self.assertEqual(state["peak"], 1)
         self.assertEqual(state["pr_attempts"], 2)
         self.assertEqual(result["prs"], [])
+
+
+class TestRepoSlugValidationAndAllowlist(unittest.TestCase):
+    def test_validate_repo_slug_accepts_valid_and_rejects_malformed_slugs(self):
+        for valid in ("o/r", "example/public-repo", "my-org/my.repo_1", "a1/.hidden"):
+            with self.subTest(valid=valid):
+                self.assertEqual(lanes_score.validate_repo_slug(valid), valid)
+        for bad in (
+            "-z/injected-flag",
+            "owner-/repo",
+            "owner/-repo",
+            "owner/..",
+            "owner/.",
+            "owner/repo/extra",
+            "owner/repo with space",
+            "../etc",
+            "only-one-segment",
+        ):
+            with self.subTest(bad=bad):
+                with self.assertRaisesRegex(ValueError, "invalid repository slug"):
+                    lanes_score.validate_repo_slug(bad)
+
+    def test_parse_footer_rejects_leading_dash_refs_and_ticket_owners(self):
+        pr_101 = (
+            "Loom ticket example.public-repo-1, lane codex, model test-model.\n"
+            "Refs -z/injected-flag#1\n"  # leak-guard-allow: placeholder repo
+        )
+        parsed_101 = lanes_score.parse_footer(pr_101)
+        self.assertIsNotNone(parsed_101)
+        self.assertEqual(parsed_101["issue"], ("example/public-repo", 1))
+
+        pr_102 = "Loom ticket -z.ticket-flag-2, lane codex, model test-model.\n"
+        parsed_102 = lanes_score.parse_footer(pr_102)
+        self.assertIsNotNone(parsed_102)
+        self.assertIsNone(parsed_102["issue"])
+
+        leading_dash_repo = (
+            "Loom ticket example.-bad-repo-3, lane codex, model test-model.\n"
+            "Refs example/-bad-repo#3\n"  # leak-guard-allow: placeholder repo
+        )
+        parsed_dash_repo = lanes_score.parse_footer(leading_dash_repo)
+        self.assertIsNotNone(parsed_dash_repo)
+        self.assertIsNone(parsed_dash_repo["issue"])
+
+    def test_repo_is_private_validates_slug_and_uses_flag_separator(self):
+        calls: list[tuple[str, ...]] = []
+
+        def fake_call(_fn, *args: str):
+            calls.append(args)
+            return {"isPrivate": False}
+
+        self.assertFalse(lanes_collect._repo_is_private("example/public-repo", fake_call))
+        self.assertEqual(
+            calls,
+            [("repo", "view", "--json", "isPrivate", "--", "example/public-repo")],
+        )
+
+        calls.clear()
+        with self.assertRaisesRegex(ValueError, "invalid repository slug"):
+            lanes_collect._repo_is_private("-z/injected-flag", fake_call)
+        self.assertEqual(calls, [])
+
+    def test_fetch_missing_tickets_skips_unrequested_cross_repo_without_calling_gh(self):
+        prs = [
+            {
+                "number": 103,
+                "body": (
+                    "Loom ticket example.public-repo-7, lane codex, model test-model.\n"
+                    "Refs unrequested-org/private-secret-repo#7\n"  # leak-guard-allow: placeholder repo
+                ),
+            }
+        ]
+        calls: list[tuple[str, ...]] = []
+
+        def fake_call(_fn, *args: str):
+            calls.append(args)
+            raise AssertionError(f"gh should not be called: {args}")
+
+        fetched = lanes_collect._fetch_missing_tickets(
+            "example/public-repo",
+            prs,
+            [],
+            "number,title,body,comments,createdAt,url",
+            fake_call,
+            1,
+        )
+        self.assertEqual(fetched, [])
+        self.assertEqual(calls, [])
+
+    def test_main_blocks_flag_injection_and_unrequested_cross_repo_fetches(self):
+        prs = [
+            {
+                "number": 101,
+                "title": "Injected Refs",
+                "headRefName": "loom/1-injected-refs",
+                "body": (
+                    "Loom ticket example.public-repo-1, lane codex, model test-model.\n"
+                    "Refs -z/injected-flag#1\n"  # leak-guard-allow: placeholder repo
+                ),
+                "state": "OPEN",
+                "createdAt": "2026-10-10T10:00:00Z",
+                "mergedAt": None,
+                "url": "https://github.com/example/public-repo/pull/101",
+            },
+            {
+                "number": 102,
+                "title": "Injected Ticket",
+                "headRefName": "loom/2-injected-ticket",
+                "body": "Loom ticket -z.ticket-flag-2, lane codex, model test-model.\n",
+                "state": "OPEN",
+                "createdAt": "2026-10-10T10:05:00Z",
+                "mergedAt": None,
+                "url": "https://github.com/example/public-repo/pull/102",
+            },
+            {
+                "number": 103,
+                "title": "Unrequested Cross Repo",
+                "headRefName": "loom/3-unrequested",
+                "body": (
+                    "Loom ticket example.public-repo-7, lane codex, model test-model.\n"
+                    "Refs unrequested-org/private-secret-repo#7\n"  # leak-guard-allow: placeholder repo
+                ),
+                "state": "OPEN",
+                "createdAt": "2026-10-10T10:10:00Z",
+                "mergedAt": None,
+                "url": "https://github.com/example/public-repo/pull/103",
+            },
+        ]
+        seen_calls: list[tuple[str, ...]] = []
+
+        def fake_gh_json(*args, **_kwargs):
+            seen_calls.append(args)
+            if args == ("repo", "view", "--json", "isPrivate", "--", "example/public-repo"):
+                return {"isPrivate": False}
+            if args[:2] == ("pr", "list"):
+                return prs
+            if args[:2] == ("issue", "list"):
+                return []
+            if args[:3] == ("issue", "view", "1") and "example/public-repo" in args:
+                return {
+                    "number": 1,
+                    "title": "Public ticket",
+                    "body": "ok",
+                    "comments": [],
+                    "createdAt": "2026-10-10T09:00:00Z",
+                    "url": "https://github.com/example/public-repo/issues/1",
+                }
+            raise AssertionError(f"unexpected gh_json call: {args}")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            out_file = tmp_path / "scoreboard.json"
+            with (
+                patch.object(lanes_collect, "HERE", tmp_path),
+                patch.object(lanes_collect, "RESULTS", tmp_path / "results"),
+                patch.object(lanes_collect, "gh_json", side_effect=fake_gh_json),
+                patch.object(lanes_collect, "gh", return_value=""),
+                redirect_stdout(io.StringIO()),
+                redirect_stderr(io.StringIO()),
+            ):
+                rc = lanes_collect.main(
+                    ["--repo", "example/public-repo", "--out", str(out_file), "--gh-workers", "1"]
+                )
+            self.assertEqual(rc, 0)
+            for call_args in seen_calls:
+                self.assertNotIn("-z/injected-flag", call_args)
+                self.assertNotIn("unrequested-org/private-secret-repo", call_args)
+            collected_files = list((tmp_path / "results").glob("collected-*.json"))
+            self.assertEqual(len(collected_files), 1)
+            raw_data = json.loads(collected_files[0].read_text())
+            ticket_repos = {t.get("repo", "example/public-repo") for t in raw_data["repos"][0]["tickets"]}
+            self.assertEqual(ticket_repos, {"example/public-repo"})
+
+    def test_main_allow_cross_repo_flag_and_invalid_cli_slug_rejection(self):
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            lanes_collect.main(["--repo", "-z/injected-flag"])
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            lanes_collect.main(["--repo", "example/public-repo", "--allow-cross-repo", "bad/.."])
+
+        seen_allowlists: list[set[str]] = []
+
+        def fake_collect(repo, since, bot, *, gh_workers, semaphore, allowed_cross_repos):
+            seen_allowlists.append(set(allowed_cross_repos))
+            return {"repo": repo, "private": False, "prs": [], "tickets": [], "reviews": {}}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            out_file = tmp_path / "scoreboard.json"
+            with (
+                patch.object(lanes_collect, "HERE", tmp_path),
+                patch.object(lanes_collect, "RESULTS", tmp_path / "results"),
+                patch.object(lanes_collect, "collect_repo", side_effect=fake_collect),
+                redirect_stdout(io.StringIO()),
+                redirect_stderr(io.StringIO()),
+            ):
+                rc = lanes_collect.main(
+                    [
+                        "--repo",
+                        "example/public-repo",
+                        "--allow-cross-repo",
+                        "example/external-tracker",
+                        "--out",
+                        str(out_file),
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            self.assertEqual(
+                seen_allowlists,
+                [{"example/public-repo", "example/external-tracker"}],
+            )
+
+    def test_cross_repo_lookup_errors_warn_without_aborting_collection(self):
+        prs = [
+            {
+                "number": 10,
+                "body": (
+                    "Loom ticket example.inaccessible-1, lane codex, model test-model.\n"
+                    "Refs example/inaccessible#1\n"  # leak-guard-allow: placeholder repo
+                ),
+            },
+            {
+                "number": 11,
+                "body": (
+                    "Loom ticket example.tracker-2, lane codex, model test-model.\n"
+                    "Refs example/tracker#2\n"  # leak-guard-allow: placeholder repo
+                ),
+            },
+            {
+                "number": 12,
+                "body": (
+                    "Loom ticket example.tracker-3, lane codex, model test-model.\n"
+                    "Refs example/tracker#3\n"  # leak-guard-allow: placeholder repo
+                ),
+            },
+        ]
+
+        def fake_call(_fn, *args: str):
+            if args == ("repo", "view", "--json", "isPrivate", "--", "example/inaccessible"):
+                raise SystemExit("HTTP 404: Not Found")
+            if args == ("repo", "view", "--json", "isPrivate", "--", "example/tracker"):
+                return {"isPrivate": False}
+            if args[:3] == ("issue", "view", "2"):
+                raise lanes_collect.gh_client.GitHubError("HTTP 404: Not Found")
+            if args[:3] == ("issue", "view", "3"):
+                return {"number": 3, "title": "Found", "body": "", "comments": []}
+            raise AssertionError(f"unexpected call: {args}")
+
+        stderr_buf = io.StringIO()
+        with redirect_stderr(stderr_buf):
+            fetched = lanes_collect._fetch_missing_tickets(
+                "example/public-repo",
+                prs,
+                [],
+                "number,title,body,comments,createdAt,url",
+                fake_call,
+                1,
+                allowed_cross_repos={"example/inaccessible", "example/tracker"},
+            )
+
+        self.assertEqual(len(fetched), 1)
+        self.assertEqual(fetched[0]["number"], 3)
+        self.assertEqual(fetched[0]["repo"], "example/tracker")
+        self.assertFalse(fetched[0]["private"])
+        warnings = stderr_buf.getvalue()
+        self.assertIn("example/inaccessible", warnings)
+        self.assertIn("example/tracker#2", warnings)  # leak-guard-allow: placeholder repo
 
 
 class TestDocumentationAlignment(unittest.TestCase):
