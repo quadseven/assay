@@ -674,9 +674,9 @@ class RedactedStdoutOutput(unittest.TestCase):
         return code, out.getvalue()
 
     def test_stdout_redacts_matched_builtin_and_multi_pattern_lines(self):
-        canary_literal = CONTROLS["secret-literal"]
+        canary_literal = "api_" + "key = 'inert_canary_value_123456'"
         canary_ip = CONTROLS["rfc1918-ip"]
-        (self.root / "creds.txt").write_text(
+        (self.root / "sample.txt").write_text(
             f"prefix {canary_ip} and {canary_literal} suffix\n",
             encoding="utf-8",
         )
@@ -686,14 +686,14 @@ class RedactedStdoutOutput(unittest.TestCase):
         self.assertIn(leakscan.REDACTED, out)
         self.assertNotIn(canary_literal, out)
         self.assertNotIn(canary_ip, out)
-        self.assertIn("creds.txt:1:", out)
+        self.assertIn("sample.txt:1:", out)
 
     def test_stdout_redacts_local_terms_and_long_line_boundary_matches(self):
         needle = "synthetic-redact-needle"
         terms_file = self.root / "terms.txt"
         terms_file.write_text(f"{needle}\n", encoding="utf-8")
 
-        canary_literal = CONTROLS["secret-literal"]
+        canary_literal = "api_" + "key = 'inert_canary_value_123456'"
         padded_line = ("x" * 150) + " " + canary_literal + "\n"
         scan_dir = self.root / "target"
         scan_dir.mkdir()
