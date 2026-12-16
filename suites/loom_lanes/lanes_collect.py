@@ -27,6 +27,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -84,10 +85,60 @@ def _accepts_semaphore(fn) -> bool:
 
 
 def _repo_is_private(repo: str, call) -> bool:
-    visibility = call(gh_json, "repo", "view", repo, "--json", "isPrivate")
+    lanes_score.validate_repo_slug(repo)
+    visibility = call(gh_json, "repo", "view", "--json", "isPrivate", "--", repo)
     if not isinstance(visibility, dict) or not isinstance(visibility.get("isPrivate"), bool):
         raise ValueError("gh repo view did not return repository visibility")
     return visibility["isPrivate"]
+
+
+def _resolve_allowed_repos(repo: str, allowed_cross_repos: Iterable[str] | None) -> set[str]:
+    allowed = {lanes_score.validate_repo_slug(repo)}
+    if allowed_cross_repos is not None:
+        for other in allowed_cross_repos:
+            allowed.add(lanes_score.validate_repo_slug(other))
+    return allowed
+
+
+def _collect_missing_issue_keys(
+    repo: str,
+    prs: list[dict],
+    tickets: list[dict],
+    allowed: set[str],
+) -> list[tuple[str, int]]:
+    have = {(t.get("repo") or repo, int(t["number"])) for t in tickets}
+    missing_issues: list[tuple[str, int]] = []
+    for pr in prs:
+        footer = lanes_score.parse_footer(pr.get("body"))
+        issue = footer["issue"] if footer else None
+        if issue is None:
+            continue
+        issue_repo, issue_num = issue[0], int(issue[1])
+        if not lanes_score.is_valid_repo_slug(issue_repo):
+            continue
+        if issue_repo != repo and issue_repo not in allowed:
+            continue
+        issue_key = (issue_repo, issue_num)
+        if issue_key not in have:
+            missing_issues.append(issue_key)
+            have.add(issue_key)
+    return missing_issues
+
+
+def _fetch_cross_repo_visibility(
+    cross_repos: list[str],
+    call,
+    gh_workers: int,
+) -> dict[str, bool]:
+    def _check_one(other: str) -> tuple[str, bool] | None:
+        try:
+            return other, _repo_is_private(other, call)
+        except (SystemExit, gh_client.GitHubError) as exc:
+            print(f"warning: skipping cross-repo {other}: {exc}", file=sys.stderr)
+            return None
+
+    results = gh_client.map_bounded(cross_repos, _check_one, max_workers=gh_workers)
+    return dict(item for item in results if item is not None)
 
 
 def _fetch_missing_tickets(
@@ -97,36 +148,30 @@ def _fetch_missing_tickets(
     fields: str,
     call,
     gh_workers: int,
+    allowed_cross_repos: Iterable[str] | None = None,
 ) -> list[dict]:
-    have = {(t.get("repo") or repo, int(t["number"])) for t in tickets}
-    missing_issues: list[tuple[str, int]] = []
-    for pr in prs:
-        footer = lanes_score.parse_footer(pr.get("body"))
-        issue = footer["issue"] if footer else None
-        if issue is not None:
-            issue_key = (issue[0], int(issue[1]))
-            if issue_key not in have:
-                missing_issues.append(issue_key)
-                have.add(issue_key)
+    allowed = _resolve_allowed_repos(repo, allowed_cross_repos)
+    missing_issues = _collect_missing_issue_keys(repo, prs, tickets, allowed)
     if not missing_issues:
         return []
     cross_repos = sorted({issue_repo for issue_repo, _ in missing_issues if issue_repo != repo})
-    cross_visibility = dict(
-        gh_client.map_bounded(
-            cross_repos,
-            lambda other: (other, _repo_is_private(other, call)),
-            max_workers=gh_workers,
-        )
-    )
+    cross_visibility = _fetch_cross_repo_visibility(cross_repos, call, gh_workers)
 
-    def _fetch_one(issue_key: tuple[str, int]) -> dict:
+    def _fetch_one(issue_key: tuple[str, int]) -> dict | None:
         issue_repo, num = issue_key
-        ticket = call(gh_json, "issue", "view", str(num), "-R", issue_repo, "--json", fields)
         if issue_repo != repo:
+            if issue_repo not in cross_visibility:
+                return None
+            try:
+                ticket = call(gh_json, "issue", "view", str(num), "-R", issue_repo, "--json", fields)
+            except (SystemExit, gh_client.GitHubError) as exc:
+                print(f"warning: skipping cross-repo ticket {issue_repo}#{num}: {exc}", file=sys.stderr)
+                return None
             return {**ticket, "repo": issue_repo, "private": cross_visibility[issue_repo]}
-        return ticket
+        return call(gh_json, "issue", "view", str(num), "-R", issue_repo, "--json", fields)
 
-    return gh_client.map_bounded(missing_issues, _fetch_one, max_workers=gh_workers)
+    fetched = gh_client.map_bounded(missing_issues, _fetch_one, max_workers=gh_workers)
+    return [ticket for ticket in fetched if ticket is not None]
 
 
 def _fetch_pr_reviews(
@@ -163,14 +208,17 @@ def _collect_tickets_and_reviews(
     bot: str,
     call,
     gh_workers: int,
+    allowed_cross_repos: Iterable[str] | None = None,
 ) -> tuple[list[dict], dict[str, list[dict]]]:
     if gh_workers == 1:
         return (
-            _fetch_missing_tickets(repo, prs, tickets, fields, call, gh_workers),
+            _fetch_missing_tickets(repo, prs, tickets, fields, call, gh_workers, allowed_cross_repos),
             _fetch_pr_reviews(repo, prs, bot, call, gh_workers),
         )
     with ThreadPoolExecutor(max_workers=2) as pool:
-        missing_fut = pool.submit(_fetch_missing_tickets, repo, prs, tickets, fields, call, gh_workers)
+        missing_fut = pool.submit(
+            _fetch_missing_tickets, repo, prs, tickets, fields, call, gh_workers, allowed_cross_repos
+        )
         reviews_fut = pool.submit(_fetch_pr_reviews, repo, prs, bot, call, gh_workers)
         try:
             return missing_fut.result(), reviews_fut.result()
@@ -187,7 +235,9 @@ def collect_repo(
     *,
     gh_workers: int = gh_client.DEFAULT_WORKERS,
     semaphore: threading.Semaphore | None = None,
+    allowed_cross_repos: Iterable[str] | None = None,
 ) -> dict:
+    allowed = _resolve_allowed_repos(repo, allowed_cross_repos)
     if gh_workers < 1:
         raise ValueError("gh_workers must be >= 1")
     sem = semaphore if semaphore is not None else threading.Semaphore(gh_workers)
@@ -249,15 +299,50 @@ def collect_repo(
         )
     prs = [p for p in prs_raw if (p.get("headRefName") or "").startswith("loom/")]
     missing_tickets, reviews = _collect_tickets_and_reviews(
-        repo, prs, tickets, fields, bot, _guarded, gh_workers
+        repo, prs, tickets, fields, bot, _guarded, gh_workers, allowed_cross_repos=allowed
     )
     tickets.extend(missing_tickets)
     return {"repo": repo, "private": private, "prs": prs, "tickets": tickets, "reviews": reviews}
 
 
+def _validate_cli_slugs(ap: argparse.ArgumentParser, slugs: Iterable[str]) -> None:
+    for slug in slugs:
+        try:
+            lanes_score.validate_repo_slug(slug)
+        except ValueError as exc:
+            ap.error(str(exc))
+
+
+def _resolve_rescore_filter(args: argparse.Namespace, saved: dict) -> set[str] | None:
+    if args.commenter_filter:
+        return set(args.commenter_filter)
+    if args.all_authors:
+        return None
+    if "trusted_authors" not in saved:
+        print(
+            "warning: saved collection has no trusted_authors field; scoring without author filtering "
+            "(pass --trusted-author or --all-authors)",
+            file=sys.stderr,
+        )
+        return None
+    raw_filter = saved["trusted_authors"]
+    if raw_filter is None:
+        return None
+    if isinstance(raw_filter, list) and all(isinstance(a, str) for a in raw_filter):
+        return set(raw_filter)
+    raise ValueError("saved collection has invalid trusted_authors")
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--repo", action="append", default=[], help="owner/name; repeat for each repo")
+    ap.add_argument(
+        "--allow-cross-repo",
+        action="append",
+        default=[],
+        metavar="OWNER/NAME",
+        help="additional owner/name repository allowed for cross-repo ticket lookups; repeatable",
+    )
     ap.add_argument("--days", type=int, default=7, help="window length, ending now (default 7)")
     ap.add_argument("--bot", default=DEFAULT_BOT, help="login of the review bot (default %(default)s)")
     ap.add_argument(
@@ -291,30 +376,13 @@ def main(argv: list[str] | None = None) -> int:
         ap.error("--gh-workers must be >= 1")
     if args.commenter_filter and args.all_authors:
         ap.error("cannot combine --trusted-author with --all-authors")
+    _validate_cli_slugs(ap, (*args.repo, *args.allow_cross_repo))
 
     if args.rescore:
         saved = json.loads(args.rescore.read_text())
         repos, window, measured = saved["repos"], tuple(saved["window"]), saved["measured"]
         bot = saved.get("bot", args.bot)
-        if args.commenter_filter:
-            commenter_filter = set(args.commenter_filter)
-        elif args.all_authors:
-            commenter_filter = None
-        elif "trusted_authors" in saved:
-            raw_filter = saved["trusted_authors"]
-            if raw_filter is None:
-                commenter_filter = None
-            elif isinstance(raw_filter, list) and all(isinstance(a, str) for a in raw_filter):
-                commenter_filter = set(raw_filter)
-            else:
-                raise ValueError("saved collection has invalid trusted_authors")
-        else:
-            commenter_filter = None
-            print(
-                "warning: saved collection has no trusted_authors field; scoring without author filtering "
-                "(pass --trusted-author or --all-authors)",
-                file=sys.stderr,
-            )
+        commenter_filter = _resolve_rescore_filter(args, saved)
     else:
         if not args.repo:
             ap.error("give at least one --repo, or --rescore")
@@ -326,9 +394,17 @@ def main(argv: list[str] | None = None) -> int:
         )
         measured, bot = now.date().isoformat(), args.bot
         sem = threading.Semaphore(args.gh_workers)
+        allowed_cross_repos = set(args.repo) | set(args.allow_cross_repo)
         repos = gh_client.map_bounded(
             args.repo,
-            lambda r: collect_repo(r, window[0], bot, gh_workers=args.gh_workers, semaphore=sem),
+            lambda r: collect_repo(
+                r,
+                window[0],
+                bot,
+                gh_workers=args.gh_workers,
+                semaphore=sem,
+                allowed_cross_repos=allowed_cross_repos,
+            ),
             max_workers=args.gh_workers,
         )
         RESULTS.mkdir(exist_ok=True)

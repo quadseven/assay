@@ -475,7 +475,7 @@ def _lanes_issue_view_response(args: tuple[str, ...]) -> dict:
 
 
 _LANES_JSON_HANDLERS = {
-    ("repo", "view"): lambda args: {"isPrivate": args[2].endswith("b")},
+    ("repo", "view"): lambda args: {"isPrivate": args[-1].endswith("b")},
     ("pr", "list"): lambda args: _lanes_pr_list_response(args[3]),
     ("issue", "list"): lambda args: [],
     ("issue", "view"): _lanes_issue_view_response,
