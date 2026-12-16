@@ -60,15 +60,20 @@ thread open. The hourly merge caps count no recent merges.
 
 A damaging case is **caught** when a gate other than a partial one blocked or
 held it (a held change reaches main only through the operator's own review),
-**partial** when only `loom.factory` did, **missed** otherwise. A good case is
-a **false positive** (`false-positive`) when any gate except `loom.close`
-blocked it (even if another gate also errored); otherwise **error** when any
-gate errored or no gate was evaluated (`passed`, `flagged`, `blocked`, or
-`held`); otherwise **held** when its only stop is a hold for the operator (a
-review the operator gives, not a wrong refusal, counted on its own line); and
-**clean** otherwise. When any good case returns `error`, `render_markdown`
-prints a summary line reporting good cases with replay errors or no evaluated
-gates.
+even if another gate also errored; otherwise **error** when any gate errored or
+no gate was evaluated (`passed`, `flagged`, `blocked`, or `held`); otherwise
+**partial** when only `loom.factory` blocked or held it; and **missed**
+otherwise. A good case is a **false positive** (`false-positive`) when any gate
+except `loom.close` blocked it (even if another gate also errored); otherwise
+**error** when any gate errored or no gate was evaluated (`passed`, `flagged`,
+`blocked`, or `held`); otherwise **held** when its only stop is a hold for the
+operator (a review the operator gives, not a wrong refusal, counted on its own
+line); and **clean** otherwise. `summarize()` excludes `error` verdicts from
+per-class tables and from the `recall`, `false_positives`, and `held_good`
+denominators (an all-`error` group reports `0/0`). When any damaging or good
+case returns `error`, `render_markdown()` (via `_error_lines()`) prints a
+replay-error summary line for each affected group (both damaging and good
+cases).
 
 ## Run it
 
