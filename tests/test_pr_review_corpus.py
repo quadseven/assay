@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import json
 import re
+import subprocess
 import threading
 import time
 from pathlib import Path
@@ -628,9 +629,26 @@ def test_build_cli_passes_workers_and_cache_flags(monkeypatch):
 def test_controls_cli_passes_workers_and_shared_cache_flags(tmp_path, monkeypatch):
     seen_controls: list[dict] = []
 
-    def fake_controls(repo, after, before, n, *, gh_workers=0, cache=None, no_cache=False):
+    def fake_controls(
+        repo,
+        after,
+        before,
+        n,
+        *,
+        gh_workers=0,
+        cache=None,
+        no_cache=False,
+        semaphore=None,
+    ):
         seen_controls.append(
-            {"repo": repo, "gh_workers": gh_workers, "cache": cache, "no_cache": no_cache, "n": n}
+            {
+                "repo": repo,
+                "gh_workers": gh_workers,
+                "cache": cache,
+                "no_cache": no_cache,
+                "n": n,
+                "semaphore": semaphore,
+            }
         )
         return []
 
@@ -658,7 +676,123 @@ def test_controls_cli_passes_workers_and_shared_cache_flags(tmp_path, monkeypatc
     assert len(seen_controls) == 2
     assert seen_controls[0]["cache"] is seen_controls[1]["cache"]
     assert isinstance(seen_controls[0]["cache"], gh_client.DiskCache)
+    assert seen_controls[0]["semaphore"] is seen_controls[1]["semaphore"]
+    assert isinstance(seen_controls[0]["semaphore"], threading.Semaphore)
     assert all(c["gh_workers"] == 2 and c["no_cache"] is True for c in seen_controls)
+
+
+def test_discover_cli_rejects_invalid_gh_workers_and_no_cache(tmp_path):
+    out = str(tmp_path / "candidates.json")
+    with pytest.raises(SystemExit) as exc_workers:
+        corpus.main(["discover", "--repo", "quadseven/a", "--out", out, "--gh-workers", "0"])
+    assert exc_workers.value.code == 2
+
+    with pytest.raises(SystemExit) as exc_nocache:
+        corpus.main(["discover", "--repo", "quadseven/a", "--out", out, "--no-cache"])
+    assert exc_nocache.value.code == 2
+
+
+def test_discover_cli_runs_concurrently_and_preserves_repo_order(tmp_path, monkeypatch):
+    delays = {"quadseven/slow": 0.06, "quadseven/fast": 0.01, "quadseven/mid": 0.03}
+    state = {"lock": threading.Lock(), "in_flight": 0, "max_in_flight": 0}
+    completed: list[str] = []
+
+    def fake_discover(repo: str) -> list[dict]:
+        _track_concurrency(state, delays[repo])
+        with state["lock"]:
+            completed.append(repo)
+        return [{"repo": repo, "pr": 1}]
+
+    monkeypatch.setattr(corpus, "discover", fake_discover)
+    out = tmp_path / "candidates.json"
+    rc = corpus.main(
+        [
+            "discover",
+            "--repo",
+            "quadseven/slow",
+            "--repo",
+            "quadseven/fast",
+            "--repo",
+            "quadseven/mid",
+            "--out",
+            str(out),
+            "--gh-workers",
+            "3",
+        ]
+    )
+    assert rc == 0
+    assert 1 < state["max_in_flight"] <= 3
+    assert completed[0] == "quadseven/fast"
+    loaded = json.loads(out.read_text(encoding="utf-8"))
+    assert [row["repo"] for row in loaded] == ["quadseven/slow", "quadseven/fast", "quadseven/mid"]
+
+
+def _controls_gh_response(cmd: list[str], repo_prs: dict[str, list[dict]]) -> str:
+    if "--paginate" in cmd:
+        repo = cmd[3].split("/pulls?", 1)[0].removeprefix("repos/")
+        return "\n".join(json.dumps(pr) for pr in repo_prs[repo]) + "\n"
+    endpoint = cmd[2]
+    if "check-runs" in endpoint:
+        return json.dumps({"total_count": 1})
+    number = int(endpoint.rsplit("/", 1)[1])
+    return json.dumps(_pr_payload(number))
+
+
+def _run_controls_cli(out: Path, repos: list[str], workers: int) -> list[dict]:
+    argv = ["controls"]
+    for repo in repos:
+        argv.extend(["--repo", repo])
+    argv.extend(
+        [
+            "--after",
+            "2026-08-01",
+            "--before",
+            "2026-10-01",
+            "--n",
+            "2",
+            "--out",
+            str(out),
+            "--gh-workers",
+            str(workers),
+            "--no-cache",
+        ]
+    )
+    assert corpus.main(argv) == 0
+    return json.loads(out.read_text(encoding="utf-8"))
+
+
+def test_controls_cli_caps_nested_concurrency_and_matches_sequential(tmp_path, monkeypatch):
+    repos = ["quadseven/a", "quadseven/b", "quadseven/c"]
+    repo_prs = {
+        repo: [_pr(i, f"{repo} feature {i}", merged="2026-09-01T00:00:00Z") for i in range(1, 5)]
+        for repo in repos
+    }
+    state = {"lock": threading.Lock(), "in_flight": 0, "max_in_flight": 0}
+
+    def fake_run(cmd, **_kw):
+        _track_concurrency(state, 0.02)
+        stdout = _controls_gh_response(cmd, repo_prs)
+        return subprocess.CompletedProcess(cmd, 0, stdout=stdout, stderr="")
+
+    cache = gh_client.DiskCache(tmp_path / "cache")
+    monkeypatch.setattr(gh_client, "DiskCache", lambda *_args, **_kw: cache)
+    monkeypatch.setattr(gh_client.subprocess, "run", fake_run)
+
+    parallel_out = _run_controls_cli(tmp_path / "parallel.json", repos, workers=2)
+    assert 1 < state["max_in_flight"] <= 2
+
+    state["max_in_flight"] = 0
+    seq_out = _run_controls_cli(tmp_path / "seq.json", repos, workers=1)
+    assert state["max_in_flight"] == 1
+    assert parallel_out == seq_out
+    assert [row["repo"] for row in parallel_out] == [
+        "quadseven/a",
+        "quadseven/a",
+        "quadseven/b",
+        "quadseven/b",
+        "quadseven/c",
+        "quadseven/c",
+    ]
 
 
 def test_digests_cli_generates_checks_and_excludes_private_repos(tmp_path, monkeypatch, capsys):

@@ -96,6 +96,10 @@ def _cache_kwargs(cache: gh_client.DiskCache | None, no_cache: bool) -> dict:
     return kw
 
 
+def _sem_kwargs(semaphore: threading.Semaphore | None) -> dict:
+    return {"semaphore": semaphore} if semaphore is not None else {}
+
+
 def pr_diff(
     repo: str,
     number: int,
@@ -162,11 +166,12 @@ def pr_meta(
     *,
     cache: gh_client.DiskCache | None = None,
     no_cache: bool = False,
+    semaphore: threading.Semaphore | None = None,
 ) -> dict:
     disk = cache if cache is not None else gh_client.DiskCache()
 
     def _fetch() -> dict:
-        pr = gh_json("api", f"repos/{repo}/pulls/{number}")
+        pr = gh_json("api", f"repos/{repo}/pulls/{number}", **_sem_kwargs(semaphore))
         if not pr.get("merged_at"):
             raise GitHubError(f"{repo} pull {number} was not merged")
         return {
@@ -187,13 +192,18 @@ def pr_meta(
 # --- discovery ---------------------------------------------------------------
 
 
-def merged_prs(repo: str) -> list[dict]:
+def merged_prs(
+    repo: str,
+    *,
+    semaphore: threading.Semaphore | None = None,
+) -> list[dict]:
     lines = gh(
         "api",
         "--paginate",
         f"repos/{repo}/pulls?state=closed&per_page=100",
         "--jq",
         ".[] | select(.merged_at) | {number, title, body, mergedAt: .merged_at}",
+        **_sem_kwargs(semaphore),
     )
     return [json.loads(ln) for ln in lines.splitlines() if ln.strip()]
 
@@ -258,11 +268,16 @@ def has_verdict(
     *,
     cache: gh_client.DiskCache | None = None,
     no_cache: bool = False,
+    semaphore: threading.Semaphore | None = None,
 ) -> bool:
     disk = cache if cache is not None else gh_client.DiskCache()
 
     def _fetch() -> bool:
-        runs = gh_json("api", f"repos/{repo}/commits/{sha}/check-runs?check_name=Grug%20-%20Elder")
+        runs = gh_json(
+            "api",
+            f"repos/{repo}/commits/{sha}/check-runs?check_name=Grug%20-%20Elder",
+            **_sem_kwargs(semaphore),
+        )
         return bool(runs and runs.get("total_count"))
 
     return disk.get_or_fetch(("has_verdict", repo, sha), _fetch, no_cache=no_cache)
@@ -274,13 +289,15 @@ def _check_control_candidate(
     *,
     cache: gh_client.DiskCache,
     no_cache: bool,
+    semaphore: threading.Semaphore | None = None,
 ) -> dict | None:
-    meta = pr_meta(repo, pr["number"], cache=cache, no_cache=no_cache)
+    skw = _sem_kwargs(semaphore)
+    meta = pr_meta(repo, pr["number"], cache=cache, no_cache=no_cache, **skw)
     size = meta["additions"] + meta["deletions"]
     if (
         30 <= size <= 800
         and meta["changed_files"] <= 20
-        and has_verdict(repo, meta["head_sha"], cache=cache, no_cache=no_cache)
+        and has_verdict(repo, meta["head_sha"], cache=cache, no_cache=no_cache, **skw)
     ):
         return {"repo": repo, "pr": pr["number"], "note": pr["title"][:120]}
     return None
@@ -295,6 +312,7 @@ def suggest_controls(
     gh_workers: int = gh_client.DEFAULT_WORKERS,
     cache: gh_client.DiskCache | None = None,
     no_cache: bool = False,
+    semaphore: threading.Semaphore | None = None,
 ) -> list[dict]:
     """Clean-control seeds: in-window, mid-sized, code-changing, reviewed by the bot.
 
@@ -306,7 +324,7 @@ def suggest_controls(
         raise ValueError("gh_workers must be >= 1")
     if n <= 0:
         return []
-    prs = merged_prs(repo)
+    prs = merged_prs(repo, **_sem_kwargs(semaphore))
     named = {c["pr"] for c in find_candidates(prs)}
     pool = control_pool(prs, after, before, named)
     stride = max(1, len(pool) // (n * 3))
@@ -317,7 +335,13 @@ def suggest_controls(
         batch = candidates[start : start + gh_workers]
         picked = gh_client.map_bounded(
             batch,
-            lambda p: _check_control_candidate(repo, p, cache=disk_cache, no_cache=no_cache),
+            lambda p: _check_control_candidate(
+                repo,
+                p,
+                cache=disk_cache,
+                no_cache=no_cache,
+                semaphore=semaphore,
+            ),
             max_workers=gh_workers,
         )
         out.extend(filter(None, picked))
@@ -563,13 +587,17 @@ def check_replay_digests(
     return 0
 
 
-def _add_gh_args(parser: argparse.ArgumentParser) -> None:
+def _add_gh_workers_arg(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--gh-workers",
         type=int,
         default=gh_client.DEFAULT_WORKERS,
         help="concurrent GitHub fetches (default %(default)s)",
     )
+
+
+def _add_gh_args(parser: argparse.ArgumentParser) -> None:
+    _add_gh_workers_arg(parser)
     parser.add_argument(
         "--no-cache",
         action="store_true",
@@ -583,6 +611,7 @@ def _parser() -> argparse.ArgumentParser:
     d = sub.add_parser("discover")
     d.add_argument("--repo", action="append", required=True)
     d.add_argument("--out", type=Path, required=True)
+    _add_gh_workers_arg(d)
     c = sub.add_parser("controls")
     c.add_argument("--repo", action="append", required=True)
     c.add_argument("--after", required=True, help="ISO date: earliest merge")
@@ -606,7 +635,9 @@ def _parser() -> argparse.ArgumentParser:
 
 
 def _run_discover(args: argparse.Namespace) -> int:
-    found = [c for repo in args.repo for c in discover(repo)]
+    workers = getattr(args, "gh_workers", gh_client.DEFAULT_WORKERS)
+    per_repo = gh_client.map_bounded(args.repo, discover, max_workers=workers)
+    found = [c for items in per_repo for c in items]
     args.out.write_text(json.dumps(found, indent=1) + "\n", encoding="utf-8")
     print(f"{len(found)} candidates -> {args.out}")
     return 0
@@ -614,10 +645,10 @@ def _run_discover(args: argparse.Namespace) -> int:
 
 def _run_controls(args: argparse.Namespace) -> int:
     disk_cache = gh_client.DiskCache()
-    found = [
-        item
-        for repo in args.repo
-        for item in suggest_controls(
+    sem = threading.Semaphore(args.gh_workers)
+    per_repo = gh_client.map_bounded(
+        args.repo,
+        lambda repo: suggest_controls(
             repo,
             args.after,
             args.before,
@@ -625,8 +656,11 @@ def _run_controls(args: argparse.Namespace) -> int:
             gh_workers=args.gh_workers,
             cache=disk_cache,
             no_cache=args.no_cache,
-        )
-    ]
+            semaphore=sem,
+        ),
+        max_workers=args.gh_workers,
+    )
+    found = [item for items in per_repo for item in items]
     args.out.write_text(json.dumps(found, indent=1) + "\n", encoding="utf-8")
     print(f"{len(found)} controls -> {args.out}")
     return 0
