@@ -26,10 +26,13 @@ from __future__ import annotations
 import argparse
 import ast
 import bisect
+import errno
 import os
 import re
+import stat
 import sys
 import tempfile
+from collections.abc import Callable
 from pathlib import Path
 from typing import NamedTuple
 
@@ -183,6 +186,10 @@ PATTERN_ANCHORS: dict[tuple[str, str], _AnchorSpec] = {
 TERMS_DEFAULT = Path(__file__).resolve().parent / "leakscan.local.txt"
 # Reported for a candidate file that could not be read at all.
 UNREADABLE = "unreadable-file"
+# Reported when a symlink is encountered; its target is never opened or read.
+SYMLINK_NOT_SCANNED = "symlink-not-scanned"
+REDACTED = "[REDACTED]"
+_SYMLINK_ERRNOS = frozenset({errno.ELOOP, getattr(errno, "EMLINK", -1)})
 SKIP_DIRS = {".git", "__pycache__", ".venv", "node_modules", ".pytest_cache", ".ruff_cache"}
 BINARY_EXT = {".parquet", ".png", ".jpg", ".jpeg", ".gif", ".pdf", ".zip", ".whl", ".pyc", ".ico"}
 
@@ -255,7 +262,7 @@ def _candidate_files(root: Path) -> list[Path]:
     """Prefer tracked and untracked non-ignored git files; handle single files directly."""
     import subprocess
 
-    if root.is_file():
+    if root.is_symlink() or root.is_file():
         return [root]
 
     try:
@@ -269,6 +276,79 @@ def _candidate_files(root: Path) -> list[Path]:
     except (OSError, subprocess.CalledProcessError):
         pass
     return sorted(root.rglob("*"))
+
+
+class _SymlinkRejectedError(OSError):
+    """Raised when a symlink component is encountered during contained traversal."""
+
+
+class _OutsideRootError(OSError):
+    """Raised when a candidate path resolves outside root or into SKIP_DIRS."""
+
+
+def _relative_parts(root: Path, root_resolved: Path, candidate: Path) -> tuple[str, ...] | None:
+    rel: Path | None = None
+    for base in (root, root_resolved):
+        try:
+            rel = candidate.relative_to(base)
+            break
+        except ValueError:
+            continue
+    if rel is None or not rel.parts or ".." in rel.parts:
+        return None
+    return rel.parts
+
+
+def _check_contained_parts(root_resolved: Path, parts: tuple[str, ...]) -> Path:
+    """Verify no component below `root_resolved` is a symlink and target stays contained."""
+    current = root_resolved
+    for part in parts:
+        current = current / part
+        if current.is_symlink():
+            raise _SymlinkRejectedError("symlink not followed")
+    resolved = current.resolve()
+    if resolved == root_resolved or not resolved.is_relative_to(root_resolved):
+        raise _OutsideRootError("outside-root")
+    if any(part in SKIP_DIRS for part in resolved.relative_to(root_resolved).parts):
+        raise _OutsideRootError("outside-root")
+    return resolved
+
+
+def _open_contained_fd(root_resolved: Path, parts: tuple[str, ...]) -> int:
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    if os.open in os.supports_dir_fd:
+        dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+        dir_fd = os.open(root_resolved, dir_flags)
+        try:
+            for part in parts[:-1]:
+                next_fd = os.open(part, dir_flags | nofollow, dir_fd=dir_fd)
+                old_fd = dir_fd
+                dir_fd = next_fd
+                os.close(old_fd)
+            return os.open(parts[-1], os.O_RDONLY | nofollow, dir_fd=dir_fd)
+        finally:
+            os.close(dir_fd)
+    return os.open(root_resolved.joinpath(*parts), os.O_RDONLY | nofollow)
+
+
+def _read_fd_bytes(fd: int) -> bytes | None:
+    """Read raw bytes from an open regular-file descriptor, always closing `fd`."""
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        with os.fdopen(fd, "rb") as handle:
+            fd = -1
+            return handle.read()
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def _read_contained_bytes(root_resolved: Path, parts: tuple[str, ...]) -> bytes | None:
+    """Open and read a regular file below `root_resolved` without following symlinks."""
+    fd = _open_contained_fd(root_resolved, parts)
+    return _read_fd_bytes(fd)
 
 
 class _ScanEntry(NamedTuple):
@@ -328,15 +408,16 @@ def _build_line_index(text: str) -> tuple[list[str], list[int]]:
 
 
 class _FileScanState:
-    __slots__ = ("text", "path", "lines", "line_starts", "file_hits", "seen")
+    __slots__ = ("text", "path", "lines", "line_starts", "file_hits", "seen", "redact_fn")
 
-    def __init__(self, text: str, path: Path) -> None:
+    def __init__(self, text: str, path: Path, redact_fn: Callable[[str], str] | None = None) -> None:
         self.text = text
         self.path = path
         self.lines: list[str] | None = None
         self.line_starts: list[int] | None = None
         self.file_hits: list[tuple[int, int, str, str]] = []
         self.seen: set[tuple[str, int]] = set()
+        self.redact_fn = redact_fn
 
     def ensure_lines(self) -> tuple[list[str], list[int]]:
         if self.lines is None or self.line_starts is None:
@@ -348,7 +429,8 @@ class _FileScanState:
         if key in self.seen or _is_own_control_table(entry.name, self.path, lineno):
             return
         self.seen.add(key)
-        self.file_hits.append((lineno, entry.index, entry.name, line.strip()[:160]))
+        snippet = self.redact_fn(line) if self.redact_fn is not None else line
+        self.file_hits.append((lineno, entry.index, entry.name, snippet.strip()[:160]))
 
 
 def _resolve_fallback_rx(entry: _ScanEntry, lazy_local_rx: dict[int, re.Pattern[str]]) -> re.Pattern[str]:
@@ -444,6 +526,19 @@ def _scan_entry(
         _scan_anchored_entry(state, entry, search_text)
 
 
+def _redact_line(
+    line: str,
+    plan: list[_ScanEntry],
+    lazy_local_rx: dict[int, re.Pattern[str]],
+) -> str:
+    """Replace all active pattern matches on a hit line with REDACTED."""
+    masked = line
+    for entry in plan:
+        rx = _resolve_fallback_rx(entry, lazy_local_rx)
+        masked = rx.sub(REDACTED, masked)
+    return masked
+
+
 def _scan_text(
     text: str,
     path: Path,
@@ -451,13 +546,16 @@ def _scan_text(
     plan: list[_ScanEntry],
     needs_lower: bool,
     lazy_local_rx: dict[int, re.Pattern[str]],
+    *,
+    redact: bool = False,
 ) -> list[tuple[str, str, int, str]]:
     if not text:
         return []
 
     text_lower = text.lower() if needs_lower else None
     lower_aligned = text_lower is not None and len(text_lower) == len(text)
-    state = _FileScanState(text, path)
+    redact_fn = (lambda line: _redact_line(line, plan, lazy_local_rx)) if redact else None
+    state = _FileScanState(text, path, redact_fn=redact_fn)
 
     for entry in plan:
         _scan_entry(state, entry, text_lower, lower_aligned, lazy_local_rx)
@@ -468,35 +566,98 @@ def _scan_text(
     return [(name, rel, lineno, snippet) for lineno, _, name, snippet in state.file_hits]
 
 
-def scan_tree(root: Path, patterns, only: set[str] | None = None):
+def _read_or_finding(
+    root_resolved: Path,
+    parts: tuple[str, ...],
+    rel: str,
+) -> tuple[bytes | None, tuple[str, str, int, str] | None]:
+    try:
+        return _read_contained_bytes(root_resolved, parts), None
+    except OSError as error:
+        if error.errno in _SYMLINK_ERRNOS:
+            return None, (SYMLINK_NOT_SCANNED, rel, 0, "symlink not followed")
+        # A file that was not read was not checked, so the run must not
+        # print CLEAN over it. The error type only: no content, no path
+        # beyond the tracked name.
+        return None, (UNREADABLE, rel, 0, type(error).__name__)
+
+
+def _scan_single_file(
+    root: Path,
+    plan: list[_ScanEntry],
+    needs_lower: bool,
+    lazy_local_rx: dict[int, re.Pattern[str]],
+    *,
+    redact: bool,
+) -> list[tuple[str, str, int, str]]:
+    if any(part in SKIP_DIRS for part in root.parts) or root.suffix.lower() in BINARY_EXT:
+        return []
+    rel = root.name
+    data, error_finding = _read_or_finding(root.parent.resolve(), (root.name,), rel)
+    if error_finding is not None:
+        return [error_finding]
+    if data is None:
+        return []
+    text = data.decode("utf-8", errors="replace")
+    return _scan_text(text, root, rel, plan, needs_lower, lazy_local_rx, redact=redact)
+
+
+def _scan_candidate(
+    root: Path,
+    root_resolved: Path,
+    path: Path,
+    plan: list[_ScanEntry],
+    needs_lower: bool,
+    lazy_local_rx: dict[int, re.Pattern[str]],
+    *,
+    redact: bool,
+) -> list[tuple[str, str, int, str]]:
+    parts = _relative_parts(root, root_resolved, path)
+    if parts is None:
+        return [(UNREADABLE, path.name or str(path), 0, "outside-root")]
+    if any(part in SKIP_DIRS for part in parts):
+        return []
+    rel = str(Path(*parts))
+    try:
+        resolved = _check_contained_parts(root_resolved, parts)
+    except _SymlinkRejectedError:
+        return [(SYMLINK_NOT_SCANNED, rel, 0, "symlink not followed")]
+    except _OutsideRootError:
+        return [(UNREADABLE, rel, 0, "outside-root")]
+    except OSError as error:
+        return [(UNREADABLE, rel, 0, type(error).__name__)]
+    if resolved.is_dir() or resolved.suffix.lower() in BINARY_EXT:
+        return []
+    data, error_finding = _read_or_finding(root_resolved, parts, rel)
+    if error_finding is not None:
+        return [error_finding]
+    if data is None:
+        return []
+    # Bytes that are not UTF-8 (a corpus row saved in Latin-1, one stray
+    # byte) are replaced, not a reason to skip the file. Skipping it used
+    # to report the whole file clean whatever else it held.
+    text = data.decode("utf-8", errors="replace")
+    return _scan_text(text, resolved, rel, plan, needs_lower, lazy_local_rx, redact=redact)
+
+
+def scan_tree(root: Path, patterns, only: set[str] | None = None, *, redact: bool = False):
     # A name in `only` that no pattern has would leave fewer patterns than
     # asked for, or none, and a scan with none prints CLEAN over anything.
     unknown = sorted(only - {n for n, _, _ in patterns}) if only is not None else []
     if unknown:
         raise ValueError(f"--only names no pattern class: {unknown}")
-    findings = []
+    if root.is_symlink():
+        return [(SYMLINK_NOT_SCANNED, root.name or str(root), 0, "symlink not followed")]
     plan, needs_lower = _build_scan_plan(patterns, only)
     lazy_local_rx: dict[int, re.Pattern[str]] = {}
-    single_file = root.is_file()
+    if root.is_file():
+        return _scan_single_file(root, plan, needs_lower, lazy_local_rx, redact=redact)
+    root_resolved = root.resolve()
+    findings: list[tuple[str, str, int, str]] = []
     for path in _candidate_files(root):
-        if not path.is_file() or any(part in SKIP_DIRS for part in path.parts):
-            continue
-        if path.suffix.lower() in BINARY_EXT:
-            continue
-        rel = path.name if single_file else str(path.relative_to(root))
-        try:
-            data = path.read_bytes()
-        except OSError as error:
-            # A file that was not read was not checked, so the run must not
-            # print CLEAN over it. The error type only: no content, no path
-            # beyond the tracked name.
-            findings.append((UNREADABLE, rel, 0, type(error).__name__))
-            continue
-        # Bytes that are not UTF-8 (a corpus row saved in Latin-1, one stray
-        # byte) are replaced, not a reason to skip the file. Skipping it used
-        # to report the whole file clean whatever else it held.
-        text = data.decode("utf-8", errors="replace")
-        findings.extend(_scan_text(text, path, rel, plan, needs_lower, lazy_local_rx))
+        findings.extend(
+            _scan_candidate(root, root_resolved, path, plan, needs_lower, lazy_local_rx, redact=redact)
+        )
     return findings
 
 
@@ -541,7 +702,7 @@ def main() -> int:
 
     only = set(args.only.split(",")) if args.only else None
     try:
-        findings = scan_tree(Path(args.root).resolve(), patterns, only)
+        findings = scan_tree(Path(args.root), patterns, only, redact=True)
     except ValueError as error:
         ap.error(str(error))
     if not findings:
