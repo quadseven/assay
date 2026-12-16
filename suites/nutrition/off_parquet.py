@@ -1,10 +1,12 @@
-"""Parquet-backed Open Food Facts retriever (DuckDB).
+"""Parquet-backed Open Food Facts retriever with SQLite FTS5 trigram sidecar.
 
-Same shape as off_retriever.py (search -> list[Product]) but reads from
-the local 6.9GB OFF parquet snapshot (HuggingFace
-openfoodfacts/product-database, food split, ~4.47M products) via
-DuckDB. Order-of-magnitude faster than the API path and reproducible
-across eval runs (no live data drift).
+Same shape as off_retriever.py (search -> list[Product]) backed by the local
+OFF parquet snapshot (HuggingFace openfoodfacts/product-database, food split,
+~4.47M products). On first query (or when source parquet size/mtime changes),
+valid rows are streamed from DuckDB into a compact SQLite FTS5 trigram sidecar
+index and published atomically. Lookups then run against per-thread read-only
+SQLite connections without scanning the parquet file or serializing on a single
+DuckDB connection lock.
 
 Schema notes (verified 2026-05-08):
   - `product_name` is `list[struct{lang, text}]` (multi-lang)  --  pick 'en' / 'main' / first
@@ -13,21 +15,33 @@ Schema notes (verified 2026-05-08):
   - `code` is a string (barcode)
   - Many rows have `nutriments=NULL` (no nutrient data)  --  filter those out
 
-Set OFF_PARQUET_PATH env var to override the default location.
+Set OFF_PARQUET_PATH env var to override the default parquet location.
+Set OFF_INDEX_PATH env var to override the sidecar index directory or file path.
 """
 
 from __future__ import annotations
 
+import contextlib
+import errno
 import functools
+import hashlib
 import logging
 import os
+import sqlite3
+import tempfile
 import threading
 from collections import OrderedDict
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 
 import duckdb
 from off_retriever import Product
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX platforms
+    fcntl = None  # type: ignore[assignment]
 
 log = logging.getLogger("assay.nutrition.off_parquet")
 
@@ -36,20 +50,115 @@ log = logging.getLogger("assay.nutrition.off_parquet")
 DEFAULT_PARQUET_PATH = Path(__file__).resolve().parent / "data" / "food.parquet"
 PARQUET_PATH = Path(os.getenv("OFF_PARQUET_PATH", str(DEFAULT_PARQUET_PATH)))
 
-# Module-level connection cache. DuckDB can read parquet directly with
-# zero import cost; we just hold the connection so per-query setup is
-# negligible.
+_INDEX_SCHEMA_VERSION = "1"
+_SEARCH_TEXT_SEP = "\x1f"
+_BUILD_BATCH_SIZE = 10_000
+_SQLITE_FILE_SUFFIXES = frozenset({".sqlite", ".sqlite3", ".db"})
+_READONLY_ERRNOS = frozenset({errno.EACCES, errno.EROFS, errno.EPERM})
+
+# Module-level DuckDB connection cache used only when building the sidecar index.
 _con: duckdb.DuckDBPyConnection | None = None
-# One DuckDB connection must not run two statements at once, and concurrent
-# cache misses can race, so every use of `_con` holds this lock.
 _con_lock = threading.Lock()
+_build_lock = threading.Lock()
+
+# Per-thread read-only SQLite connection state.
+_thread_local = threading.local()
 
 # Bounded in-memory LRU cache for repeated ingredient lookups across eval rows.
 SEARCH_CACHE_MAXSIZE = 1024
-_search_cache: OrderedDict[tuple[str, str, int], tuple[Product, ...]] = OrderedDict()
+_search_cache: OrderedDict[tuple[str, int, int, str, int], tuple[Product, ...]] = OrderedDict()
 _cache_lock = threading.Lock()
 _cache_hits = 0
 _cache_misses = 0
+
+_BUILD_PARQUET_SQL = """
+    SELECT product_name, brands, code, nutriments
+    FROM read_parquet(?)
+    WHERE product_name IS NOT NULL
+      AND len(product_name) > 0
+      AND nutriments IS NOT NULL
+      AND len(nutriments) > 0
+    ORDER BY code NULLS LAST, product_name, brands
+"""
+
+_CREATE_META_SQL = """
+    CREATE TABLE meta (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+    )
+"""
+
+_CREATE_PRODUCTS_SQL = """
+    CREATE TABLE products (
+        id INTEGER PRIMARY KEY,
+        name TEXT NOT NULL,
+        brand TEXT NOT NULL,
+        barcode TEXT NOT NULL,
+        kcal_100g REAL NOT NULL,
+        protein_g_100g REAL NOT NULL,
+        carbs_g_100g REAL NOT NULL,
+        fat_g_100g REAL NOT NULL,
+        search_text TEXT NOT NULL
+    )
+"""
+
+_CREATE_FTS_SQL = """
+    CREATE VIRTUAL TABLE products_fts USING fts5(
+        search_text,
+        content='products',
+        content_rowid='id',
+        tokenize='trigram'
+    )
+"""
+
+_INSERT_PRODUCT_SQL = """
+    INSERT INTO products (
+        name, brand, barcode, kcal_100g, protein_g_100g, carbs_g_100g, fat_g_100g, search_text
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+"""
+
+_FTS_QUERY_SQL = """
+    SELECT
+        p.name,
+        p.brand,
+        p.barcode,
+        p.kcal_100g,
+        p.protein_g_100g,
+        p.carbs_g_100g,
+        p.fat_g_100g
+    FROM products_fts
+    JOIN products p ON p.id = products_fts.rowid
+    WHERE products_fts.search_text MATCH ?
+      AND instr(p.search_text, ?) > 0
+    ORDER BY products_fts.rowid
+    LIMIT ?
+"""
+
+_SHORT_QUERY_SQL = """
+    SELECT
+        name,
+        brand,
+        barcode,
+        kcal_100g,
+        protein_g_100g,
+        carbs_g_100g,
+        fat_g_100g
+    FROM products
+    WHERE instr(search_text, ?) > 0
+    ORDER BY id
+    LIMIT ?
+"""
+
+
+@dataclass
+class _ThreadIndexConn:
+    con: sqlite3.Connection
+    parquet_path: str
+    source_size: int
+    source_mtime_ns: int
+    sidecar_path: Path
+    sidecar_ino: int
+    sidecar_mtime_ns: int
 
 
 def _connection() -> duckdb.DuckDBPyConnection:
@@ -58,33 +167,44 @@ def _connection() -> duckdb.DuckDBPyConnection:
     with _con_lock:
         if _con is None:
             _con = duckdb.connect(":memory:")
-            # No need to import; DuckDB's read_parquet is built-in.
         return _con
 
 
 def _extract_name(name_field) -> str:
     """`product_name` is list[struct{lang, text}]. Prefer 'en' -> 'main' -> first."""
+    if isinstance(name_field, str):
+        return name_field
+    if not isinstance(name_field, list):
+        return ""
+    by_lang: dict[str, str] = {}
+    first = ""
+    for entry in name_field:
+        text = entry.get("text") if isinstance(entry, dict) else None
+        if not text:
+            continue
+        first = first or text
+        lang = entry.get("lang") or ""
+        if lang in ("en", "main"):
+            by_lang.setdefault(lang, text)
+    return by_lang.get("en") or by_lang.get("main") or first
+
+
+def _extract_search_text(name_field) -> str:
+    """Join all non-empty lowercase `product_name` text entries with a unit separator."""
     if name_field is None:
         return ""
     if isinstance(name_field, str):
-        return name_field
-    if isinstance(name_field, list):
-        en = main = first = ""
-        for entry in name_field:
-            if not isinstance(entry, dict):
-                continue
-            lang = entry.get("lang") or ""
-            text = entry.get("text") or ""
-            if not text:
-                continue
-            if lang == "en" and not en:
-                en = text
-            elif lang == "main" and not main:
-                main = text
-            if not first:
-                first = text
-        return en or main or first
-    return ""
+        return name_field.lower()
+    if not isinstance(name_field, list):
+        return ""
+    parts: list[str] = []
+    for entry in name_field:
+        if not isinstance(entry, dict):
+            continue
+        text = entry.get("text") or ""
+        if text:
+            parts.append(text.lower())
+    return _SEARCH_TEXT_SEP.join(parts)
 
 
 def _pivot_nutriments(nutriments) -> dict[str, float]:
@@ -106,7 +226,271 @@ def _pivot_nutriments(nutriments) -> dict[str, float]:
     return out
 
 
-def _cache_get(key: tuple[str, str, int]) -> tuple[Product, ...] | None:
+def _parse_build_row(row: tuple) -> tuple[str, str, str, float, float, float, float, str] | None:
+    """Convert a DuckDB parquet row into a flattened SQLite product row, or None if filtered."""
+    product_name_field, brands, code, nutriments = row
+    name = _extract_name(product_name_field).strip()
+    if not name:
+        return None
+    search_text = _extract_search_text(product_name_field)
+    if not search_text:
+        return None
+    nutr = _pivot_nutriments(nutriments)
+    kcal = nutr.get("energy-kcal", 0.0)
+    if kcal <= 0:
+        return None
+    return (
+        name,
+        (brands or "").strip() or " -- ",
+        str(code or ""),
+        kcal,
+        nutr.get("proteins", 0.0),
+        nutr.get("carbohydrates", 0.0),
+        nutr.get("fat", 0.0),
+        search_text,
+    )
+
+
+def _parquet_digest(parquet_path: Path) -> str:
+    return hashlib.sha256(str(parquet_path.resolve()).encode("utf-8")).hexdigest()[:16]
+
+
+def _derive_sidecar_paths(parquet_path: Path) -> tuple[Path, Path | None]:
+    """Return `(primary, fallback)` sidecar paths for `parquet_path`."""
+    override = os.getenv("OFF_INDEX_PATH", "").strip()
+    digest = _parquet_digest(parquet_path)
+    hashed_name = f"{parquet_path.stem}.{digest}.fts5.sqlite"
+    if override:
+        override_path = Path(override)
+        if override_path.is_dir() or override_path.suffix.lower() not in _SQLITE_FILE_SUFFIXES:
+            return override_path / hashed_name, None
+        return override_path, None
+    primary = parquet_path.with_name(f"{parquet_path.name}.fts5.sqlite")
+    fallback = Path(tempfile.gettempdir()) / "assay_off_index" / hashed_name
+    return primary, fallback
+
+
+def _sqlite_ro_uri(sidecar_path: Path) -> str:
+    """Build a properly URI-encoded read-only SQLite URI for `sidecar_path`."""
+    return f"{sidecar_path.resolve().as_uri()}?mode=ro"
+
+
+def _read_sidecar_meta(sidecar_path: Path) -> dict[str, str] | None:
+    if not sidecar_path.is_file():
+        return None
+    con: sqlite3.Connection | None = None
+    try:
+        con = sqlite3.connect(_sqlite_ro_uri(sidecar_path), uri=True)
+        rows = con.execute("SELECT key, value FROM meta").fetchall()
+        return {str(k): str(v) for k, v in rows}
+    except (sqlite3.Error, OSError) as exc:
+        log.debug("Failed to read sidecar metadata from %s: %s", sidecar_path, exc)
+        return None
+    finally:
+        if con is not None:
+            con.close()
+
+
+def _is_sidecar_valid(sidecar_path: Path, source_stat: os.stat_result) -> bool:
+    meta = _read_sidecar_meta(sidecar_path)
+    if meta is None:
+        return False
+    return (
+        meta.get("schema_version") == _INDEX_SCHEMA_VERSION
+        and meta.get("source_size") == str(source_stat.st_size)
+        and meta.get("source_mtime_ns") == str(source_stat.st_mtime_ns)
+    )
+
+
+@contextlib.contextmanager
+def _sidecar_file_lock(target_path: Path) -> Iterator[None]:
+    """Acquire an advisory inter-process lock beside `target_path` when supported."""
+    if fcntl is None:
+        yield
+        return
+    lock_path = target_path.with_name(f"{target_path.name}.lock")
+    with lock_path.open("a+b") as lock_file:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+
+def _stream_parquet_to_sqlite(parquet_path: Path, sqlite_con: sqlite3.Connection) -> None:
+    """Stream valid rows from DuckDB `read_parquet(?)` into `sqlite_con` and build FTS5."""
+    sqlite_con.execute("PRAGMA journal_mode = OFF")
+    sqlite_con.execute("PRAGMA synchronous = OFF")
+    sqlite_con.execute("PRAGMA temp_store = MEMORY")
+    sqlite_con.execute(_CREATE_META_SQL)
+    sqlite_con.execute(_CREATE_PRODUCTS_SQL)
+    sqlite_con.execute(_CREATE_FTS_SQL)
+
+    duck_con = _connection()
+    with _con_lock:
+        cursor = duck_con.execute(_BUILD_PARQUET_SQL, [str(parquet_path)])
+        while True:
+            raw_batch = cursor.fetchmany(_BUILD_BATCH_SIZE)
+            if not raw_batch:
+                break
+            parsed_batch = [row for raw in raw_batch if (row := _parse_build_row(raw)) is not None]
+            if parsed_batch:
+                sqlite_con.executemany(_INSERT_PRODUCT_SQL, parsed_batch)
+
+    sqlite_con.execute("INSERT INTO products_fts(products_fts) VALUES('rebuild')")
+
+
+def _write_sidecar_meta(sqlite_con: sqlite3.Connection, source_stat: os.stat_result) -> None:
+    sqlite_con.executemany(
+        "INSERT INTO meta (key, value) VALUES (?, ?)",
+        [
+            ("schema_version", _INDEX_SCHEMA_VERSION),
+            ("source_size", str(source_stat.st_size)),
+            ("source_mtime_ns", str(source_stat.st_mtime_ns)),
+        ],
+    )
+
+
+def _unlink_quietly(path: Path) -> None:
+    try:
+        path.unlink(missing_ok=True)
+    except OSError as exc:
+        log.debug("Failed to remove temporary sidecar %s: %s", path, exc)
+
+
+def _build_sidecar_file(parquet_path: Path, target_path: Path, source_stat: os.stat_result) -> None:
+    """Build and atomically publish the SQLite sidecar at `target_path`."""
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    with _build_lock, _sidecar_file_lock(target_path):
+        if _is_sidecar_valid(target_path, source_stat):
+            return
+        with tempfile.NamedTemporaryFile(
+            dir=target_path.parent,
+            prefix=f".{target_path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp_file:
+            tmp_path = Path(tmp_file.name)
+        sqlite_con: sqlite3.Connection | None = None
+        try:
+            sqlite_con = sqlite3.connect(str(tmp_path))
+            _stream_parquet_to_sqlite(parquet_path, sqlite_con)
+            _write_sidecar_meta(sqlite_con, source_stat)
+            sqlite_con.commit()
+            sqlite_con.close()
+            sqlite_con = None
+            os.replace(tmp_path, target_path)
+        except Exception:
+            if sqlite_con is not None:
+                sqlite_con.close()
+            _unlink_quietly(tmp_path)
+            raise
+
+
+def _ensure_sidecar(parquet_path: Path, source_stat: os.stat_result) -> Path:
+    """Return a valid sidecar path for `parquet_path`, building lazily if missing or stale."""
+    primary, fallback = _derive_sidecar_paths(parquet_path)
+    if _is_sidecar_valid(primary, source_stat):
+        return primary
+    if fallback is not None and _is_sidecar_valid(fallback, source_stat):
+        return fallback
+    try:
+        _build_sidecar_file(parquet_path, primary, source_stat)
+        return primary
+    except OSError as exc:
+        if fallback is None or exc.errno not in _READONLY_ERRNOS:
+            raise
+        log.debug(
+            "Primary sidecar dir %s is not writable (%s); falling back to %s",
+            primary.parent,
+            exc,
+            fallback,
+        )
+        _build_sidecar_file(parquet_path, fallback, source_stat)
+        return fallback
+
+
+def _close_thread_connection() -> None:
+    entry: _ThreadIndexConn | None = getattr(_thread_local, "index_conn", None)
+    if entry is not None:
+        entry.con.close()
+        _thread_local.index_conn = None
+
+
+def _thread_conn_matches(
+    entry: _ThreadIndexConn,
+    parquet_path: Path,
+    source_stat: os.stat_result,
+    allowed_paths: tuple[Path, Path | None],
+) -> bool:
+    if (
+        entry.parquet_path != str(parquet_path)
+        or entry.source_size != source_stat.st_size
+        or entry.source_mtime_ns != source_stat.st_mtime_ns
+        or entry.sidecar_path not in allowed_paths
+    ):
+        return False
+    try:
+        sidecar_stat = entry.sidecar_path.stat()
+    except OSError:
+        return False
+    return sidecar_stat.st_ino == entry.sidecar_ino and sidecar_stat.st_mtime_ns == entry.sidecar_mtime_ns
+
+
+def _get_read_connection(parquet_path: Path, source_stat: os.stat_result) -> sqlite3.Connection:
+    """Return this thread's read-only SQLite connection, reopening if source or sidecar changed."""
+    allowed_paths = _derive_sidecar_paths(parquet_path)
+    entry: _ThreadIndexConn | None = getattr(_thread_local, "index_conn", None)
+    if entry is not None and _thread_conn_matches(entry, parquet_path, source_stat, allowed_paths):
+        return entry.con
+
+    _close_thread_connection()
+    sidecar_path = _ensure_sidecar(parquet_path, source_stat)
+    sidecar_stat = sidecar_path.stat()
+    con = sqlite3.connect(_sqlite_ro_uri(sidecar_path), uri=True)
+    _thread_local.index_conn = _ThreadIndexConn(
+        con=con,
+        parquet_path=str(parquet_path),
+        source_size=source_stat.st_size,
+        source_mtime_ns=source_stat.st_mtime_ns,
+        sidecar_path=sidecar_path,
+        sidecar_ino=sidecar_stat.st_ino,
+        sidecar_mtime_ns=sidecar_stat.st_mtime_ns,
+    )
+    return con
+
+
+def _escape_fts5_phrase(normalized_query: str) -> str:
+    """Wrap `normalized_query` as a double-quoted FTS5 phrase literal."""
+    return '"' + normalized_query.replace('"', '""') + '"'
+
+
+def _rows_to_products(rows: Sequence[tuple]) -> tuple[Product, ...]:
+    return tuple(
+        Product(
+            name=name,
+            brand=brand,
+            barcode=barcode,
+            kcal_100g=kcal,
+            protein_g_100g=protein,
+            carbs_g_100g=carbs,
+            fat_g_100g=fat,
+        )
+        for name, brand, barcode, kcal, protein, carbs, fat in rows
+    )
+
+
+def _query_sqlite(con: sqlite3.Connection, normalized_query: str, k: int) -> tuple[Product, ...]:
+    """Query the SQLite sidecar using FTS5 trigram for >= 3 chars or `instr` for 1-2 chars."""
+    if len(normalized_query) >= 3 and "\x00" not in normalized_query:
+        fts_phrase = _escape_fts5_phrase(normalized_query)
+        rows = con.execute(_FTS_QUERY_SQL, (fts_phrase, normalized_query, k)).fetchall()
+    else:
+        rows = con.execute(_SHORT_QUERY_SQL, (normalized_query, k)).fetchall()
+    return _rows_to_products(rows)
+
+
+def _cache_get(key: tuple[str, int, int, str, int]) -> tuple[Product, ...] | None:
     global _cache_hits, _cache_misses
     with _cache_lock:
         value = _search_cache.get(key)
@@ -118,7 +502,7 @@ def _cache_get(key: tuple[str, str, int]) -> tuple[Product, ...] | None:
         return None
 
 
-def _cache_put(key: tuple[str, str, int], value: tuple[Product, ...]) -> None:
+def _cache_put(key: tuple[str, int, int, str, int], value: tuple[Product, ...]) -> None:
     with _cache_lock:
         _search_cache[key] = value
         _search_cache.move_to_end(key)
@@ -126,233 +510,65 @@ def _cache_put(key: tuple[str, str, int], value: tuple[Product, ...]) -> None:
             _search_cache.popitem(last=False)
 
 
-def _ensure_parquet_exists() -> bool:
-    """Verify `PARQUET_PATH` exists; raise unless `OFF_PARQUET_OPTIONAL=1`."""
-    if PARQUET_PATH.exists():
-        return True
-    # Hard-fail rather than silently degrading: a RAG eval that runs
-    # against zero candidates produces a misleading "RAG works"
-    # signal. Caller must explicitly opt out with OFF_PARQUET_OPTIONAL=1
-    # if they want the silent-fallback path (e.g. unit tests that
-    # don't depend on retrieved candidates).
-    if os.getenv("OFF_PARQUET_OPTIONAL") == "1":
-        log.warning("parquet not found at %s; returning empty results (OFF_PARQUET_OPTIONAL=1)", PARQUET_PATH)
-        return False
-    raise FileNotFoundError(
-        f"OFF parquet missing at {PARQUET_PATH}. RAG evaluation requires the "
-        f"6.9GB Open Food Facts `openfoodfacts/product-database` `food` split "
-        f"parquet (set OFF_PARQUET_PATH or see `suites/nutrition/README.md`), "
-        f"or set OFF_PARQUET_OPTIONAL=1 to silently degrade."
-    )
-
-
-def _parse_rows(rows, k: int) -> tuple[Product, ...]:
-    products: list[Product] = []
-    for product_name_field, brands, code, nutriments in rows:
-        name = _extract_name(product_name_field).strip()
-        if not name:
-            continue
-        nutr = _pivot_nutriments(nutriments)
-        kcal = nutr.get("energy-kcal", 0.0)
-        if kcal <= 0:
-            continue
-        products.append(
-            Product(
-                name=name,
-                brand=(brands or "").strip() or " -- ",
-                barcode=str(code or ""),
-                kcal_100g=kcal,
-                protein_g_100g=nutr.get("proteins", 0.0),
-                carbs_g_100g=nutr.get("carbohydrates", 0.0),
-                fat_g_100g=nutr.get("fat", 0.0),
+def _stat_parquet() -> os.stat_result | None:
+    """Stat `PARQUET_PATH`; raise FileNotFoundError unless `OFF_PARQUET_OPTIONAL=1`."""
+    try:
+        return PARQUET_PATH.stat()
+    except FileNotFoundError:
+        # Hard-fail rather than silently degrading: a RAG eval that runs
+        # against zero candidates produces a misleading "RAG works"
+        # signal. Caller must explicitly opt out with OFF_PARQUET_OPTIONAL=1
+        # if they want the silent-fallback path (e.g. unit tests that
+        # don't depend on retrieved candidates).
+        if os.getenv("OFF_PARQUET_OPTIONAL") == "1":
+            log.warning(
+                "parquet not found at %s; returning empty results (OFF_PARQUET_OPTIONAL=1)", PARQUET_PATH
             )
-        )
-        if len(products) >= k:
-            break
-    return tuple(products)
+            return None
+        raise FileNotFoundError(
+            f"OFF parquet missing at {PARQUET_PATH}. RAG evaluation requires the "
+            f"6.9GB Open Food Facts `openfoodfacts/product-database` `food` split "
+            f"parquet (set OFF_PARQUET_PATH or see `suites/nutrition/README.md`), "
+            f"or set OFF_PARQUET_OPTIONAL=1 to silently degrade."
+        ) from None
 
 
-def _execute_single_query(parquet_path: str, normalized_query: str, k: int) -> tuple[Product, ...]:
-    con = _connection()
-    # Evaluate the product_name text predicate before checking nutriments so
-    # nested nutriment arrays are only inspected for name-matched rows.
-    # Checks every text element in product_name (preserving multi-language
-    # fallback when English is not in slot 1) without casting struct wrappers.
-    sql = """
-        SELECT product_name, brands, code, nutriments
-        FROM read_parquet(?)
-        WHERE product_name IS NOT NULL
-          AND len(product_name) > 0
-          AND list_bool_or(list_transform(product_name, x -> contains(lower(coalesce(x.text, '')), ?)))
-          AND nutriments IS NOT NULL
-          AND len(nutriments) > 0
-        ORDER BY code, product_name, brands
-        LIMIT ?
-    """
-    # Pull a buffer larger than k, since some rows will fail nutrient
-    # extraction. ~3x is generally enough.
-    with _con_lock:
-        rows = con.execute(sql, [parquet_path, normalized_query, k * 3]).fetchall()
-    return _parse_rows(rows, k)
-
-
-_RE2_ESCAPE_TABLE = str.maketrans({ch: f"\\{ch}" for ch in r".\+*?()|[]{}^$"})
-# Cap the RE2 alternation pattern length so huge ad-hoc batches fall back to
-# the contains prefilter instead of risking RE2 compilation limits.
-_MAX_RE2_PATTERN_LEN = 65_536
-
-# Materialize name_matched before checking nutriments so DuckDB does not
-# push the nested nutriments filter into the full parquet scan, and defer
-# projecting nutriments until after QUALIFY trims to k * 3 rows per query.
-_BATCH_QUERY_RE2_SQL = """
-    WITH name_matched AS MATERIALIZED (
-        SELECT
-            row_number() OVER () AS row_id,
-            product_name,
-            list_transform(product_name, x -> lower(coalesce(x.text, ''))) AS lower_texts,
-            brands,
-            code,
-            nutriments
-        FROM read_parquet(?)
-        WHERE product_name IS NOT NULL
-          AND len(product_name) > 0
-          AND list_bool_or(list_transform(
-              product_name,
-              x -> regexp_matches(lower(coalesce(x.text, '')), ?)
-          ))
-    ),
-    queries AS (
-        SELECT
-            unnest(?::INTEGER[]) AS q_idx,
-            unnest(?::VARCHAR[]) AS q
-    ),
-    top_matches AS (
-        SELECT
-            q.q_idx,
-            m.row_id,
-            m.product_name,
-            m.brands,
-            m.code
-        FROM name_matched m
-        JOIN queries q
-          ON list_bool_or(list_transform(
-              m.lower_texts,
-              t -> contains(t, q.q)
-          ))
-        WHERE m.nutriments IS NOT NULL
-          AND len(m.nutriments) > 0
-        QUALIFY row_number() OVER (PARTITION BY q.q_idx ORDER BY m.code, m.product_name, m.brands) <= ?
-    )
-    SELECT
-        t.q_idx,
-        t.product_name,
-        t.brands,
-        t.code,
-        m.nutriments
-    FROM top_matches t
-    JOIN name_matched m ON m.row_id = t.row_id
-    ORDER BY t.q_idx, t.code, t.product_name, t.brands
-"""
-
-_BATCH_QUERY_CONTAINS_SQL = """
-    WITH name_matched AS MATERIALIZED (
-        SELECT
-            row_number() OVER () AS row_id,
-            product_name,
-            list_transform(product_name, x -> lower(coalesce(x.text, ''))) AS lower_texts,
-            brands,
-            code,
-            nutriments
-        FROM read_parquet(?)
-        WHERE product_name IS NOT NULL
-          AND len(product_name) > 0
-          AND list_bool_or(list_transform(
-              list_transform(product_name, x -> lower(coalesce(x.text, ''))),
-              t -> list_bool_or(list_transform(?::VARCHAR[], q -> contains(t, q)))
-          ))
-    ),
-    queries AS (
-        SELECT
-            unnest(?::INTEGER[]) AS q_idx,
-            unnest(?::VARCHAR[]) AS q
-    ),
-    top_matches AS (
-        SELECT
-            q.q_idx,
-            m.row_id,
-            m.product_name,
-            m.brands,
-            m.code
-        FROM name_matched m
-        JOIN queries q
-          ON list_bool_or(list_transform(
-              m.lower_texts,
-              t -> contains(t, q.q)
-          ))
-        WHERE m.nutriments IS NOT NULL
-          AND len(m.nutriments) > 0
-        QUALIFY row_number() OVER (PARTITION BY q.q_idx ORDER BY m.code, m.product_name, m.brands) <= ?
-    )
-    SELECT
-        t.q_idx,
-        t.product_name,
-        t.brands,
-        t.code,
-        m.nutriments
-    FROM top_matches t
-    JOIN name_matched m ON m.row_id = t.row_id
-    ORDER BY t.q_idx, t.code, t.product_name, t.brands
-"""
-
-
-def _build_re2_alternation(normalized_queries: Sequence[str]) -> str:
-    """Escape RE2 metacharacters in each normalized query and join with `|`."""
-    return "|".join(q.translate(_RE2_ESCAPE_TABLE) for q in normalized_queries)
+def _execute_single_query(
+    parquet_path: str,
+    normalized_query: str,
+    k: int,
+    source_stat: os.stat_result | None = None,
+) -> tuple[Product, ...]:
+    path = Path(parquet_path)
+    stat = source_stat if source_stat is not None else path.stat()
+    con = _get_read_connection(path, stat)
+    return _query_sqlite(con, normalized_query, k)
 
 
 def _execute_batch_query(
-    parquet_path: str, normalized_queries: Sequence[str], k: int
+    parquet_path: str,
+    normalized_queries: Sequence[str],
+    k: int,
+    source_stat: os.stat_result | None = None,
 ) -> dict[str, tuple[Product, ...]]:
-    con = _connection()
-    query_list = list(normalized_queries)
-    q_indices = list(range(len(query_list)))
-    row_limit = k * 3
-    re2_pattern = _build_re2_alternation(query_list)
-
-    contains_params: list[object] = [parquet_path, query_list, q_indices, query_list, row_limit]
-    if len(re2_pattern) <= _MAX_RE2_PATTERN_LEN:
-        re2_params: list[object] = [parquet_path, re2_pattern, q_indices, query_list, row_limit]
-        with _con_lock:
-            try:
-                rows = con.execute(_BATCH_QUERY_RE2_SQL, re2_params).fetchall()
-            except duckdb.InvalidInputException as exc:
-                log.warning(
-                    "RE2 batch prefilter failed (%s); falling back to contains prefilter",
-                    exc,
-                )
-                rows = con.execute(_BATCH_QUERY_CONTAINS_SQL, contains_params).fetchall()
-    else:
-        log.warning(
-            "RE2 batch pattern length %d exceeds limit %d; falling back to contains prefilter",
-            len(re2_pattern),
-            _MAX_RE2_PATTERN_LEN,
-        )
-        with _con_lock:
-            rows = con.execute(_BATCH_QUERY_CONTAINS_SQL, contains_params).fetchall()
-
-    grouped: list[list[tuple]] = [[] for _ in normalized_queries]
-    for q_idx, product_name_field, brands, code, nutriments in rows:
-        grouped[q_idx].append((product_name_field, brands, code, nutriments))
-
-    return {q: _parse_rows(grouped[idx], k) for idx, q in enumerate(normalized_queries)}
+    path = Path(parquet_path)
+    stat = source_stat if source_stat is not None else path.stat()
+    con = _get_read_connection(path, stat)
+    return {q: _query_sqlite(con, q, k) for q in normalized_queries}
 
 
-def _search_cached(parquet_path: str, normalized_query: str, k: int) -> tuple[Product, ...]:
-    key = (parquet_path, normalized_query, k)
+def _search_cached(
+    parquet_path: str,
+    normalized_query: str,
+    k: int,
+    source_stat: os.stat_result | None = None,
+) -> tuple[Product, ...]:
+    stat = source_stat if source_stat is not None else Path(parquet_path).stat()
+    key = (parquet_path, stat.st_size, stat.st_mtime_ns, normalized_query, k)
     cached = _cache_get(key)
     if cached is not None:
         return cached
-    result = _execute_single_query(parquet_path, normalized_query, k)
+    result = _execute_single_query(parquet_path, normalized_query, k, stat)
     _cache_put(key, result)
     return result
 
@@ -383,27 +599,26 @@ def search(query: str, *, k: int = 20, retries: int = 0) -> list[Product]:
       - energy-kcal per-100g > 0
 
     Note: `retries` arg kept for interface parity with off_retriever.search;
-    DuckDB queries are local + don't fail transiently.
+    local sidecar queries don't fail transiently.
     """
     normalized = query.strip().lower()
     if not normalized:
         return []
-    if not _ensure_parquet_exists():
-        return []
-    if k <= 0:
+    source_stat = _stat_parquet()
+    if source_stat is None or k <= 0:
         return []
 
-    return list(_search_cached(str(PARQUET_PATH), normalized, k))
+    return list(_search_cached(str(PARQUET_PATH), normalized, k, source_stat))
 
 
 def search_many(queries: Sequence[str], *, k: int = 20) -> dict[str, list[Product]]:
-    """Batch-search OFF parquet for multiple queries in a single DuckDB scan.
+    """Batch-search OFF parquet for multiple queries via the SQLite FTS5 sidecar.
 
     Normalizes each query with `query.strip().lower()`, serves cached entries
-    from the bounded lookup cache, scans `PARQUET_PATH` once under `_con_lock`
-    for all remaining uncached queries, populates the cache with immutable
-    `tuple[Product, ...]` values, and returns fresh `list[Product]` copies
-    keyed by normalized query.
+    from the bounded lookup cache, resolves remaining uncached queries against
+    this thread's read-only SQLite sidecar connection, populates the cache with
+    immutable `tuple[Product, ...]` values, and returns fresh `list[Product]`
+    copies keyed by normalized query.
     """
     normalized_queries: list[str] = []
     seen: set[str] = set()
@@ -414,16 +629,16 @@ def search_many(queries: Sequence[str], *, k: int = 20) -> dict[str, list[Produc
             seen.add(normalized)
     if not normalized_queries:
         return {}
-    if not _ensure_parquet_exists():
-        return {q: [] for q in normalized_queries}
-    if k <= 0:
+    source_stat = _stat_parquet()
+    if source_stat is None or k <= 0:
         return {q: [] for q in normalized_queries}
 
     parquet_path = str(PARQUET_PATH)
     results: dict[str, list[Product]] = {}
     uncached: list[str] = []
     for q in normalized_queries:
-        cached = _cache_get((parquet_path, q, k))
+        key = (parquet_path, source_stat.st_size, source_stat.st_mtime_ns, q, k)
+        cached = _cache_get(key)
         if cached is not None:
             results[q] = list(cached)
         else:
@@ -431,14 +646,14 @@ def search_many(queries: Sequence[str], *, k: int = 20) -> dict[str, list[Produc
 
     if len(uncached) == 1:
         q = uncached[0]
-        parsed = _execute_single_query(parquet_path, q, k)
-        _cache_put((parquet_path, q, k), parsed)
+        parsed = _execute_single_query(parquet_path, q, k, source_stat)
+        _cache_put((parquet_path, source_stat.st_size, source_stat.st_mtime_ns, q, k), parsed)
         results[q] = list(parsed)
     elif len(uncached) > 1:
-        batched = _execute_batch_query(parquet_path, uncached, k)
+        batched = _execute_batch_query(parquet_path, uncached, k, source_stat)
         for q in uncached:
             parsed = batched.get(q, ())
-            _cache_put((parquet_path, q, k), parsed)
+            _cache_put((parquet_path, source_stat.st_size, source_stat.st_mtime_ns, q, k), parsed)
             results[q] = list(parsed)
 
     return results

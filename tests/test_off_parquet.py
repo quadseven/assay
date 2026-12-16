@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+import os
+import sqlite3
+import tempfile
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import duckdb
@@ -80,8 +85,10 @@ class _CountingConnection:
 @pytest.fixture(autouse=True)
 def _reset_cache():
     off_parquet.clear_search_cache()
+    off_parquet._close_thread_connection()
     yield
     off_parquet.clear_search_cache()
+    off_parquet._close_thread_connection()
 
 
 def test_repeated_parquet_lookup_hits_cache_and_normalizes_case(monkeypatch, tmp_path):
@@ -134,58 +141,82 @@ def test_cache_keys_on_k_and_parquet_path_and_supports_clear(monkeypatch, tmp_pa
     counting_con = _CountingConnection(real_con)
     monkeypatch.setattr(off_parquet, "_connection", lambda: counting_con)
 
+    sqlite_queries = 0
+    orig_query = off_parquet._query_sqlite
+
+    def _counting_query(con, q, k):
+        nonlocal sqlite_queries
+        sqlite_queries += 1
+        return orig_query(con, q, k)
+
+    monkeypatch.setattr(off_parquet, "_query_sqlite", _counting_query)
+
     try:
         monkeypatch.setattr(off_parquet, "PARQUET_PATH", parquet_a)
         res_a_k5 = off_parquet.search("chicken", k=5)
         res_a_k10 = off_parquet.search("chicken", k=10)
         assert len(res_a_k5) == 1
         assert len(res_a_k10) == 1
-        assert counting_con.execute_count == 2
+        assert counting_con.execute_count == 1
+        assert sqlite_queries == 2
 
         monkeypatch.setattr(off_parquet, "PARQUET_PATH", parquet_b)
         res_b = off_parquet.search("chicken", k=5)
         assert len(res_b) == 2
-        assert counting_con.execute_count == 3
+        assert counting_con.execute_count == 2
+        assert sqlite_queries == 3
 
         off_parquet.clear_search_cache()
         off_parquet.search("chicken", k=5)
-        assert counting_con.execute_count == 4
+        assert counting_con.execute_count == 2
+        assert sqlite_queries == 4
     finally:
         real_con.close()
 
 
-def test_concurrent_cache_misses_never_share_the_connection_at_once(monkeypatch):
-    """lru_cache lets two misses run together; the connection lock keeps them serial."""
-    import threading
-    import time
+def test_concurrent_cache_misses_use_isolated_per_thread_connections(monkeypatch, tmp_path):
+    """Concurrent cache misses run in parallel on isolated per-thread SQLite connections."""
+    parquet_file = tmp_path / "rich.parquet"
+    _write_rich_parquet(parquet_file)
+    monkeypatch.setattr(off_parquet, "PARQUET_PATH", parquet_file)
+    # Pre-build sidecar so all threads exercise the read path concurrently.
+    assert len(off_parquet.search("broccoli", k=3)) == 1
+    off_parquet.clear_search_cache()
 
-    import off_parquet
-
+    num_threads = 6
+    barrier = threading.Barrier(num_threads)
     active, peak, guard = [0], [0], threading.Lock()
+    conn_ids: set[int] = set()
+    orig_query = off_parquet._query_sqlite
 
-    class _Rows:
-        def fetchall(self):
-            return []
-
-    class _Con:
-        def execute(self, sql, params):
-            with guard:
-                active[0] += 1
-                peak[0] = max(peak[0], active[0])
-            time.sleep(0.02)
+    def _tracked_query(con, q, k):
+        with guard:
+            conn_ids.add(id(con))
+            active[0] += 1
+            peak[0] = max(peak[0], active[0])
+        barrier.wait(timeout=5)
+        try:
+            return orig_query(con, q, k)
+        finally:
             with guard:
                 active[0] -= 1
-            return _Rows()
 
-    monkeypatch.setattr(off_parquet, "_con", _Con())
-    off_parquet.clear_search_cache()
-    threads = [threading.Thread(target=off_parquet._search_cached, args=("p", f"q{i}", 3)) for i in range(8)]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join()
-    off_parquet.clear_search_cache()
-    assert peak[0] == 1
+    monkeypatch.setattr(off_parquet, "_query_sqlite", _tracked_query)
+    queries = ["broccoli", "brown sugar", "carrots", "chicken", "garden peas", "sweet corn"]
+
+    def _worker(q: str) -> tuple[str, list]:
+        try:
+            return q, off_parquet.search(q, k=3)
+        finally:
+            off_parquet._close_thread_connection()
+
+    with ThreadPoolExecutor(max_workers=num_threads) as pool:
+        futures = [pool.submit(_worker, q) for q in queries]
+        results = dict(f.result(timeout=15) for f in futures)
+
+    assert peak[0] == num_threads
+    assert len(conn_ids) == num_threads
+    assert all(len(results[q]) == 1 for q in queries)
 
 
 def _write_rich_parquet(path: Path) -> None:
@@ -378,61 +409,83 @@ def test_search_many_uses_cache_for_partial_hits(monkeypatch, tmp_path):
     monkeypatch.setattr(off_parquet, "PARQUET_PATH", parquet_file)
     monkeypatch.setattr(off_parquet, "_connection", lambda: counting_con)
 
+    sqlite_queries = 0
+    orig_query = off_parquet._query_sqlite
+
+    def _counting_query(con, q, k):
+        nonlocal sqlite_queries
+        sqlite_queries += 1
+        return orig_query(con, q, k)
+
+    monkeypatch.setattr(off_parquet, "_query_sqlite", _counting_query)
+
     try:
-        # Warm one keyword via search
+        # Warm one keyword via search (builds sidecar once + 1 SQLite lookup)
         single = off_parquet.search("broccoli", k=4)
         assert counting_con.execute_count == 1
+        assert sqlite_queries == 1
 
-        # Batch with 1 cached + 2 uncached -> exactly 1 additional DuckDB execute
+        # Batch with 1 cached + 2 uncached -> 0 DuckDB rebuilds, 2 SQLite lookups
         batch = off_parquet.search_many(["BROCCOLI", "carrots", "garden peas"], k=4)
-        assert counting_con.execute_count == 2
+        assert counting_con.execute_count == 1
+        assert sqlite_queries == 3
         assert batch["broccoli"] == single
         assert len(batch["carrots"]) == 1
         assert len(batch["garden peas"]) == 1
 
         # Subsequent single search for newly cached keyword hits cache
         assert off_parquet.search("carrots", k=4) == batch["carrots"]
-        assert counting_con.execute_count == 2
+        assert sqlite_queries == 3
     finally:
         real_con.close()
 
 
-def test_concurrent_search_many_never_shares_connection_at_once(monkeypatch, tmp_path):
-    import threading
-    import time
-
-    parquet_file = tmp_path / "dummy.parquet"
-    parquet_file.write_bytes(b"")
+def test_concurrent_search_many_uses_isolated_per_thread_connections(monkeypatch, tmp_path):
+    parquet_file = tmp_path / "rich.parquet"
+    _write_rich_parquet(parquet_file)
     monkeypatch.setattr(off_parquet, "PARQUET_PATH", parquet_file)
+    assert len(off_parquet.search("broccoli", k=3)) == 1
+    off_parquet.clear_search_cache()
 
+    batches = [
+        ["broccoli", "carrots"],
+        ["brown sugar", "chicken"],
+        ["garden peas", "sweet corn"],
+        ["rice", "sugar"],
+    ]
+    barrier = threading.Barrier(len(batches))
     active, peak, guard = [0], [0], threading.Lock()
+    conn_ids: set[int] = set()
+    orig_query = off_parquet._query_sqlite
 
-    class _Rows:
-        def fetchall(self):
-            return []
-
-    class _Con:
-        def execute(self, sql, params):
-            with guard:
-                active[0] += 1
-                peak[0] = max(peak[0], active[0])
-            time.sleep(0.02)
+    def _tracked_query(con, q, k):
+        with guard:
+            first_for_thread = id(con) not in conn_ids
+            conn_ids.add(id(con))
+            active[0] += 1
+            peak[0] = max(peak[0], active[0])
+        if first_for_thread:
+            barrier.wait(timeout=5)
+        try:
+            return orig_query(con, q, k)
+        finally:
             with guard:
                 active[0] -= 1
-            return _Rows()
 
-    monkeypatch.setattr(off_parquet, "_con", _Con())
-    off_parquet.clear_search_cache()
-    threads = [
-        threading.Thread(target=off_parquet.search_many, args=([f"a{i}", f"b{i}"],), kwargs={"k": 3})
-        for i in range(8)
-    ]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join()
-    off_parquet.clear_search_cache()
-    assert peak[0] == 1
+    monkeypatch.setattr(off_parquet, "_query_sqlite", _tracked_query)
+
+    def _worker(qs: list[str]) -> dict[str, list]:
+        try:
+            return off_parquet.search_many(qs, k=3)
+        finally:
+            off_parquet._close_thread_connection()
+
+    with ThreadPoolExecutor(max_workers=len(batches)) as pool:
+        futures = [pool.submit(_worker, b) for b in batches]
+        outputs = [f.result(timeout=15) for f in futures]
+
+    assert (peak[0], len(conn_ids), len(outputs)) == (len(batches), len(batches), len(batches))
+    assert all(v for out in outputs for v in out.values())
 
 
 def test_search_many_matches_sequential_search_with_regex_metacharacters(monkeypatch, tmp_path):
@@ -670,10 +723,10 @@ def test_retrieve_for_rows_batches_frozen_nutribench_csv_in_one_scan(monkeypatch
     try:
         off_parquet.clear_search_cache()
         per_row = [nutribench_runner_rag.retrieve_for_row(desc) for desc in descriptions]
-        assert counting_con.execute_count == 30
+        # Sidecar is built once by DuckDB and reused for all 30 rows.
+        assert counting_con.execute_count == 1
 
         off_parquet.clear_search_cache()
-        counting_con.execute_count = 0
         batched = nutribench_runner_rag.retrieve_for_rows(descriptions)
 
         assert counting_con.execute_count == 1
@@ -781,10 +834,21 @@ def test_retrieve_for_rows_chunks_above_cache_maxsize_without_eviction_rescans(m
     chunk_size = nutribench_runner_rag.BATCH_KEYWORD_CHUNK_SIZE
     expected_scans = math.ceil(len(tokens) / chunk_size)
 
+    batch_calls = 0
+    orig_batch = off_parquet._execute_batch_query
+
+    def _counting_batch(parquet_path, normalized_queries, k, source_stat=None):
+        nonlocal batch_calls
+        batch_calls += 1
+        return orig_batch(parquet_path, normalized_queries, k, source_stat)
+
+    monkeypatch.setattr(off_parquet, "_execute_batch_query", _counting_batch)
+
     try:
         results = nutribench_runner_rag.retrieve_for_rows(descriptions, chunk_size=chunk_size)
 
-        assert counting_con.execute_count == expected_scans == 3
+        assert counting_con.execute_count == 1
+        assert batch_calls == expected_scans == 3
         assert off_parquet.search_cache_info().currsize == off_parquet.SEARCH_CACHE_MAXSIZE
         # First, last unique, and final repeated-evicted rows all resolve with zero extra scans.
         got = (
@@ -806,90 +870,246 @@ def test_retrieve_for_rows_empty_and_invalid_chunk_size():
         nutribench_runner_rag.retrieve_for_rows(["chicken"], chunk_size=0)
 
 
-class _RecordingConnection:
-    def __init__(self, real_con: duckdb.DuckDBPyConnection, *, fail_first_re2: bool = False) -> None:
-        self._real_con = real_con
-        self._fail_first_re2 = fail_first_re2
-        self.executed_sql: list[str] = []
-
-    def execute(self, sql: str, params=None):
-        self.executed_sql.append(sql)
-        if self._fail_first_re2 and "regexp_matches" in sql:
-            self._fail_first_re2 = False
-            raise duckdb.InvalidInputException("Invalid Input Error: simulated RE2 compile failure")
-        return self._real_con.execute(sql, params)
-
-
-def test_batch_query_uses_re2_prefilter_and_defers_nutriments_past_qualify(monkeypatch, tmp_path):
+def test_sidecar_build_metadata_and_reuse_across_cache_clear(monkeypatch, tmp_path):
     parquet_file = tmp_path / "rich.parquet"
     _write_rich_parquet(parquet_file)
 
     real_con = duckdb.connect(":memory:")
-    recording_con = _RecordingConnection(real_con)
+    counting_con = _CountingConnection(real_con)
     monkeypatch.setattr(off_parquet, "PARQUET_PATH", parquet_file)
-    monkeypatch.setattr(off_parquet, "_connection", lambda: recording_con)
+    monkeypatch.setattr(off_parquet, "_connection", lambda: counting_con)
+    monkeypatch.delenv("OFF_INDEX_PATH", raising=False)
 
     try:
-        res = off_parquet.search_many(["broccoli", "carrots"], k=4)
-        assert len(res["broccoli"]) == 1
-        assert len(res["carrots"]) == 1
-        assert len(recording_con.executed_sql) == 1
+        first = off_parquet.search("broccoli", k=5)
+        assert [p.barcode for p in first] == ["2002"]
+        assert counting_con.execute_count == 1
 
-        sql = recording_con.executed_sql[0]
-        assert "regexp_matches(lower(coalesce(x.text, '')), ?)" in sql
-        assert "top_matches AS (" in sql
-        top_matches_select = sql.split("top_matches AS (", 1)[1].split("FROM name_matched m", 1)[0]
-        assert "nutriments" not in top_matches_select
-        outer_select = sql.rsplit("SELECT", 1)[1]
-        assert "m.nutriments" in outer_select
-        assert "JOIN name_matched m ON m.row_id = t.row_id" in outer_select
+        sidecar = parquet_file.with_name(f"{parquet_file.name}.fts5.sqlite")
+        assert sidecar.is_file()
+        stat = parquet_file.stat()
+        meta = off_parquet._read_sidecar_meta(sidecar)
+        assert meta == {
+            "schema_version": off_parquet._INDEX_SCHEMA_VERSION,
+            "source_size": str(stat.st_size),
+            "source_mtime_ns": str(stat.st_mtime_ns),
+        }
+
+        # Filtered rows (NULL nutriments, 0 kcal) were excluded during sidecar build.
+        with sqlite3.connect(off_parquet._sqlite_ro_uri(sidecar), uri=True) as con:
+            barcodes = [r[0] for r in con.execute("SELECT barcode FROM products ORDER BY id").fetchall()]
+        assert "2003" not in barcodes
+        assert "2004" not in barcodes
+
+        # Clearing cache and closing thread connection still reuses the sidecar without rebuilding.
+        off_parquet.clear_search_cache()
+        off_parquet._close_thread_connection()
+        again = off_parquet.search("broccoli", k=5)
+        assert again == first
+        assert counting_con.execute_count == 1
     finally:
         real_con.close()
 
 
-def test_batch_query_falls_back_to_contains_on_re2_compile_error(monkeypatch, tmp_path):
-    parquet_file = tmp_path / "rich.parquet"
-    _write_rich_parquet(parquet_file)
-    monkeypatch.setattr(off_parquet, "PARQUET_PATH", parquet_file)
-
-    queries = ["broccoli", "carrots", "brown sugar"]
-    expected = {q: off_parquet.search(q, k=4) for q in queries}
-    off_parquet.clear_search_cache()
+def test_sidecar_invalidates_on_size_and_mtime_change(monkeypatch, tmp_path):
+    parquet_file = tmp_path / "food.parquet"
+    _write_sample_parquet(parquet_file)
 
     real_con = duckdb.connect(":memory:")
-    recording_con = _RecordingConnection(real_con, fail_first_re2=True)
-    monkeypatch.setattr(off_parquet, "_connection", lambda: recording_con)
+    counting_con = _CountingConnection(real_con)
+    monkeypatch.setattr(off_parquet, "PARQUET_PATH", parquet_file)
+    monkeypatch.setattr(off_parquet, "_connection", lambda: counting_con)
+    monkeypatch.delenv("OFF_INDEX_PATH", raising=False)
 
     try:
-        batched = off_parquet.search_many(queries, k=4)
-        assert batched == expected
-        assert len(recording_con.executed_sql) == 2
-        assert "regexp_matches" in recording_con.executed_sql[0]
-        assert "regexp_matches" not in recording_con.executed_sql[1]
-        assert "contains(t, q)" in recording_con.executed_sql[1]
+        first = off_parquet.search("chicken", k=5)
+        assert len(first) == 1
+        assert counting_con.execute_count == 1
+        initial_conn = off_parquet._thread_local.index_conn.con
+
+        # Size + content change triggers rebuild and stale connection reopen even without clear_search_cache.
+        _write_sample_parquet(parquet_file, extra_item=("Roast Chicken Thigh", 210.0))
+        second = off_parquet.search("chicken", k=5)
+        assert len(second) == 2
+        assert counting_con.execute_count == 2
+        reopened_conn = off_parquet._thread_local.index_conn.con
+        assert reopened_conn is not initial_conn
+
+        # Pure mtime bump with identical size also invalidates and rebuilds sidecar.
+        stat = parquet_file.stat()
+        os.utime(parquet_file, ns=(stat.st_atime_ns, stat.st_mtime_ns + 5_000_000_000))
+        third = off_parquet.search("chicken", k=5)
+        assert len(third) == 2
+        assert counting_con.execute_count == 3
     finally:
         real_con.close()
 
 
-def test_batch_query_falls_back_to_contains_when_pattern_exceeds_limit(monkeypatch, tmp_path):
-    parquet_file = tmp_path / "rich.parquet"
-    _write_rich_parquet(parquet_file)
+def test_short_one_and_two_char_queries_use_instr_fallback(monkeypatch, tmp_path):
+    nutr = [{"name": "energy-kcal", "100g": 100.0}]
+    records = [
+        ([{"lang": "en", "text": "Ox Tail Soup"}], "SoupCo", "7001", nutr),
+        ([{"lang": "en", "text": "Boxed Tea"}], "TeaCo", "7002", nutr),
+        ([{"lang": "en", "text": "Zest Lemon"}], "CitrusCo", "7003", nutr),
+        ([{"lang": "en", "text": "Plain Water"}], "AquaCo", "7004", nutr),
+    ]
+    parquet_file = tmp_path / "short.parquet"
+    _write_custom_parquet(parquet_file, records)
     monkeypatch.setattr(off_parquet, "PARQUET_PATH", parquet_file)
 
-    queries = ["broccoli", "carrots", "brown sugar"]
-    expected = {q: off_parquet.search(q, k=4) for q in queries}
+    assert [p.barcode for p in off_parquet.search("z", k=5)] == ["7003"]
+    assert [p.barcode for p in off_parquet.search("ox", k=5)] == ["7001", "7002"]
+    assert [p.barcode for p in off_parquet.search("ox", k=1)] == ["7001"]
+
     off_parquet.clear_search_cache()
+    batched = off_parquet.search_many(["z", "ox", "zest"], k=5)
+    assert [p.barcode for p in batched["z"]] == ["7003"]
+    assert [p.barcode for p in batched["ox"]] == ["7001", "7002"]
+    assert [p.barcode for p in batched["zest"]] == ["7003"]
+
+
+def test_multilanguage_matching_and_unit_separator_isolation(monkeypatch, tmp_path):
+    nutr = [{"name": "energy-kcal", "100g": 200.0}]
+    records = [
+        (
+            [
+                {"lang": "fr", "text": "Lait Entier"},
+                {"lang": "es", "text": "Leche Entera"},
+                {"lang": "en", "text": "Whole Milk"},
+            ],
+            "DairyCo",
+            "8001",
+            nutr,
+        ),
+    ]
+    parquet_file = tmp_path / "multilang.parquet"
+    _write_custom_parquet(parquet_file, records)
+    monkeypatch.setattr(off_parquet, "PARQUET_PATH", parquet_file)
+
+    for q in ("lait entier", "leche entera", "whole milk"):
+        res = off_parquet.search(q, k=5)
+        assert [p.barcode for p in res] == ["8001"]
+        assert res[0].name == "Whole Milk"
+
+    # Cross-language boundary must not match across the unit separator.
+    assert off_parquet.search("entier leche", k=5) == []
+    assert off_parquet.search("entera whole", k=5) == []
+
+
+def test_fts5_quotes_and_boolean_operators_match_literally(monkeypatch, tmp_path):
+    nutr = [{"name": "energy-kcal", "100g": 180.0}]
+    records = [
+        ([{"lang": "en", "text": 'Chef "Gold" Sauce'}], "BrandA", "9001", nutr),
+        ([{"lang": "en", "text": "Mac AND Cheese"}], "BrandB", "9002", nutr),
+        ([{"lang": "en", "text": "NOT Spicy OR Mild"}], "BrandC", "9003", nutr),
+        ([{"lang": "en", "text": "NEAR East Pilaf"}], "BrandD", "9004", nutr),
+        ([{"lang": "en", "text": "Omega-3: Fish Oil"}], "BrandE", "9005", nutr),
+    ]
+    parquet_file = tmp_path / "fts_special.parquet"
+    _write_custom_parquet(parquet_file, records)
+    monkeypatch.setattr(off_parquet, "PARQUET_PATH", parquet_file)
+
+    queries = [
+        'chef "gold"',
+        "mac and cheese",
+        "not spicy or",
+        "near east",
+        "omega-3: fish",
+    ]
+    expected = {
+        'chef "gold"': ["9001"],
+        "mac and cheese": ["9002"],
+        "not spicy or": ["9003"],
+        "near east": ["9004"],
+        "omega-3: fish": ["9005"],
+    }
+    single = {q: [p.barcode for p in off_parquet.search(q, k=5)] for q in queries}
+    off_parquet.clear_search_cache()
+    batched = {q: [p.barcode for p in ps] for q, ps in off_parquet.search_many(queries, k=5).items()}
+    assert single == expected
+    assert batched == expected
+
+
+def test_off_index_path_override_dir_and_file(monkeypatch, tmp_path):
+    parquet_file = tmp_path / "food.parquet"
+    _write_sample_parquet(parquet_file)
+    monkeypatch.setattr(off_parquet, "PARQUET_PATH", parquet_file)
+
+    index_dir = tmp_path / "custom_index_dir"
+    monkeypatch.setenv("OFF_INDEX_PATH", str(index_dir))
+    assert [p.barcode for p in off_parquet.search("chicken", k=5)] == ["1001"]
+    assert not parquet_file.with_name(f"{parquet_file.name}.fts5.sqlite").exists()
+    assert len(list(index_dir.glob("*.fts5.sqlite"))) == 1
+
+    explicit_file = tmp_path / "explicit" / "custom.sqlite"
+    monkeypatch.setenv("OFF_INDEX_PATH", str(explicit_file))
+    off_parquet.clear_search_cache()
+    assert [p.barcode for p in off_parquet.search("rice", k=5)] == ["1002"]
+    assert explicit_file.is_file()
+
+
+def test_readonly_parquet_dir_falls_back_to_tempdir(monkeypatch, tmp_path):
+    ro_dir = tmp_path / "readonly_data"
+    ro_dir.mkdir()
+    parquet_file = ro_dir / "food.parquet"
+    _write_sample_parquet(parquet_file)
+
+    fallback_root = tmp_path / "fallback_tmp"
+    fallback_root.mkdir()
+    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(fallback_root))
+    monkeypatch.setattr(off_parquet, "PARQUET_PATH", parquet_file)
+    monkeypatch.delenv("OFF_INDEX_PATH", raising=False)
 
     real_con = duckdb.connect(":memory:")
-    recording_con = _RecordingConnection(real_con)
-    monkeypatch.setattr(off_parquet, "_connection", lambda: recording_con)
-    monkeypatch.setattr(off_parquet, "_MAX_RE2_PATTERN_LEN", 5)
+    counting_con = _CountingConnection(real_con)
+    monkeypatch.setattr(off_parquet, "_connection", lambda: counting_con)
+
+    ro_dir.chmod(0o555)
+    try:
+        first = off_parquet.search("chicken", k=5)
+        assert [p.barcode for p in first] == ["1001"]
+        assert counting_con.execute_count == 1
+        assert not (ro_dir / f"{parquet_file.name}.fts5.sqlite").exists()
+        assert len(list((fallback_root / "assay_off_index").glob("*.fts5.sqlite"))) == 1
+
+        # Subsequent cache-miss lookup reuses fallback sidecar without rebuilding.
+        off_parquet.clear_search_cache()
+        off_parquet._close_thread_connection()
+        second = off_parquet.search("rice", k=5)
+        assert [p.barcode for p in second] == ["1002"]
+        assert counting_con.execute_count == 1
+    finally:
+        ro_dir.chmod(0o755)
+        real_con.close()
+
+
+def test_atomic_concurrent_first_run_sidecar_build(monkeypatch, tmp_path):
+    parquet_file = tmp_path / "rich.parquet"
+    _write_rich_parquet(parquet_file)
+
+    real_con = duckdb.connect(":memory:")
+    counting_con = _CountingConnection(real_con)
+    monkeypatch.setattr(off_parquet, "PARQUET_PATH", parquet_file)
+    monkeypatch.setattr(off_parquet, "_connection", lambda: counting_con)
+    monkeypatch.delenv("OFF_INDEX_PATH", raising=False)
+
+    num_threads = 8
+    barrier = threading.Barrier(num_threads)
+
+    def _worker() -> list[str]:
+        try:
+            barrier.wait(timeout=5)
+            return [p.barcode for p in off_parquet.search("broccoli", k=5)]
+        finally:
+            off_parquet._close_thread_connection()
 
     try:
-        batched = off_parquet.search_many(queries, k=4)
-        assert batched == expected
-        assert len(recording_con.executed_sql) == 1
-        assert "regexp_matches" not in recording_con.executed_sql[0]
-        assert "contains(t, q)" in recording_con.executed_sql[0]
+        with ThreadPoolExecutor(max_workers=num_threads) as pool:
+            futures = [pool.submit(_worker) for _ in range(num_threads)]
+            results = [f.result(timeout=15) for f in futures]
+
+        assert counting_con.execute_count == 1
+        assert results == [["2002"]] * num_threads
+        assert list(tmp_path.glob("*.tmp")) == []
     finally:
         real_con.close()
