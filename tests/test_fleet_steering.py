@@ -154,6 +154,34 @@ def test_order_catches_a_rule_moved_after_its_action():
     assert not fs_grade.grade_case(case, reversed_).ok
 
 
+def test_order_scans_all_candidates_across_reversed_root_orders(tmp_path):
+    root_a = tmp_path / "alpha"
+    root_b = tmp_path / "beta"
+    root_a.mkdir()
+    root_b.mkdir()
+    (root_a / "BRIEF.md").write_text("Then code.\nPlan first.\n", encoding="utf-8")
+    (root_b / "BRIEF.md").write_text("Plan first.\nThen code.\n", encoding="utf-8")
+    case = {
+        "id": "x",
+        "title": "x",
+        "checks": [{"kind": "order", "path": "BRIEF.md", "patterns": ["Plan", "code"]}],
+    }
+    forward = fs_grade.grade_case(case, fs_runner.collect_roots([root_a, root_b]))
+    backward = fs_grade.grade_case(case, fs_runner.collect_roots([root_b, root_a]))
+    assert forward.ok and forward.checks[0].where == "beta/BRIEF.md"
+    assert backward.ok and backward.checks[0].where == "beta/BRIEF.md"
+
+    # When no candidate is in order, report the first out-of-order file over missing-pattern candidates.
+    out_of_order = _file("alpha", "BRIEF.md", "Then code.\nPlan first.\n")
+    missing_one = _file("beta", "BRIEF.md", "Plan first.\n")
+    res_first = fs_grade.grade_case(case, _index(out_of_order, missing_one))
+    res_second = fs_grade.grade_case(case, _index(missing_one, out_of_order))
+    assert not res_first.ok and res_first.checks[0].where == "alpha/BRIEF.md"
+    assert "out of order" in res_first.checks[0].detail
+    assert not res_second.ok and res_second.checks[0].where == "alpha/BRIEF.md"
+    assert "out of order" in res_second.checks[0].detail
+
+
 def test_any_of_accepts_one_wording_and_reports_when_none_match():
     index = _index(_file("fleet", "RULES.md", "Proof: decree abc\n"))
     case = {

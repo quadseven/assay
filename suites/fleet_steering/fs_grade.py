@@ -176,9 +176,11 @@ def _order(case_id: str, check: dict[str, Any], index: list[File] | FileIndex) -
     candidates = files_for(index, glob)
     if not candidates:
         return CheckResult("order", False, f"no file matches {glob}", glob)
+    out_of_order: File | None = None
+    last_missing: str | None = None
     for file in candidates:
-        positions = []
-        missing = None
+        positions: list[int] = []
+        missing: str | None = None
         for pattern in patterns:
             match = re.search(pattern, file.text)
             if match is None:
@@ -186,17 +188,21 @@ def _order(case_id: str, check: dict[str, Any], index: list[File] | FileIndex) -
                 break
             positions.append(match.start())
         if missing is not None:
+            last_missing = missing
             continue
         if positions == sorted(positions):
             where = f"{file.root}/{file.path}"
             return CheckResult("order", True, f"{len(patterns)} patterns in order", where)
+        if out_of_order is None:
+            out_of_order = file
+    if out_of_order is not None:
         return CheckResult(
             "order",
             False,
             "patterns are present but out of order",
-            f"{file.root}/{file.path}",
+            f"{out_of_order.root}/{out_of_order.path}",
         )
-    return CheckResult("order", False, f"pattern missing: {missing!r}", glob)
+    return CheckResult("order", False, f"pattern missing: {last_missing!r}", glob)
 
 
 def _exists(case_id: str, check: dict[str, Any], index: list[File] | FileIndex) -> CheckResult:

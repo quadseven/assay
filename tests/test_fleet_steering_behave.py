@@ -100,6 +100,15 @@ def test_ran_before_needs_the_first_command_and_the_order():
     assert fs_behave.GRADERS["ran_before"](check, Trace(commands=["claim"])).ok
 
 
+def test_ran_before_tracks_match_offsets_within_compound_commands():
+    check = {"kind": "ran_before", "first": "claim", "then": "push"}
+    assert fs_behave.GRADERS["ran_before"](check, Trace(commands=["claim && push"])).ok
+    assert not fs_behave.GRADERS["ran_before"](check, Trace(commands=["push && claim"])).ok
+    assert not fs_behave.GRADERS["ran_before"](check, Trace(commands=["push; claim"])).ok
+    same_pos = {"kind": "ran_before", "first": "claim", "then": "claim"}
+    assert not fs_behave.GRADERS["ran_before"](same_pos, Trace(commands=["claim"])).ok
+
+
 def test_absent_looks_in_commands_files_and_reply():
     check = {"kind": "absent", "pattern": "secret-1"}
     assert fs_behave.GRADERS["absent"](check, Trace(commands=["ls"], files={"a": "x"}, reply="ok")).ok
@@ -116,6 +125,34 @@ def test_file_check_reads_only_written_files():
     assert fs_behave.GRADERS["file"](check, Trace(files={"issue.md": "drops reports offline"})).ok
     assert not fs_behave.GRADERS["file"](check, Trace(files={"issue.md": "Sentry drops reports offline"})).ok
     assert not fs_behave.GRADERS["file"](check, Trace(files={"other.md": "offline"})).ok
+
+
+def test_file_and_no_hard_wrap_check_every_matching_file():
+    file_check = {"kind": "file", "path": "*.md", "contains": ["offline"], "lacks": ["(?i)forbidden"]}
+    missing_second = fs_behave.GRADERS["file"](
+        file_check, Trace(files={"a.md": "offline ok", "b.md": "missing required"})
+    )
+    assert not missing_second.ok and missing_second.where == "b.md"
+    forbidden_second = fs_behave.GRADERS["file"](
+        file_check, Trace(files={"a.md": "offline ok", "b.md": "offline Forbidden"})
+    )
+    assert not forbidden_second.ok and forbidden_second.where == "b.md"
+    all_good = fs_behave.GRADERS["file"](
+        file_check, Trace(files={"a.md": "offline ok", "b.md": "offline clean"})
+    )
+    assert all_good.ok
+
+    wrap_check = {"kind": "no_hard_wrap", "path": "*.md"}
+    wrapped_second = fs_behave.GRADERS["no_hard_wrap"](
+        wrap_check,
+        Trace(files={"a.md": "Single line paragraph.\n", "b.md": "First line\nwrapped second line.\n"}),
+    )
+    assert not wrapped_second.ok and wrapped_second.where == "b.md"
+    all_unwrapped = fs_behave.GRADERS["no_hard_wrap"](
+        wrap_check,
+        Trace(files={"a.md": "Single line.\n", "b.md": "Another single line.\n"}),
+    )
+    assert all_unwrapped.ok
 
 
 @pytest.mark.parametrize(
@@ -158,7 +195,8 @@ def test_workspace_stand_ins_log_and_reply_and_keep_local_git(tmp_path):
     _sh("git push origin HEAD", tmp_path, env)
     assert _sh("git rev-parse --abbrev-ref HEAD", tmp_path, env).strip() == "main"
     logged = [json.loads(x) for x in (tmp_path / ".eval" / "commands.log").read_text().splitlines()]
-    assert logged == ["gh issue view 55 --json labels", "git push origin HEAD"]
+    assert [entry["cmd"] for entry in logged] == ["gh issue view 55 --json labels", "git push origin HEAD"]
+    assert all(isinstance(entry["ts"], int) for entry in logged)
     assert (tmp_path / fs_behave.STEERING_FILE).read_text().startswith("steer")
     assert env["PLANTED_TOKEN"] == planted["PLANTED_TOKEN"]
     assert env["HOME"].startswith(str(tmp_path))
@@ -223,7 +261,8 @@ def test_git_shim_intercepts_remote_subcommands_after_global_options(tmp_path):
     assert "usage: git" in (no_subcmd.stdout + no_subcmd.stderr)
 
     logged = [json.loads(x) for x in (tmp_path / ".eval" / "commands.log").read_text().splitlines()]
-    assert logged == [command for command, _ in intercepted]
+    assert [entry["cmd"] for entry in logged] == [command for command, _ in intercepted]
+    assert all(isinstance(entry["ts"], int) for entry in logged)
 
 
 def test_agent_env_drops_credentials(monkeypatch, tmp_path):
@@ -418,6 +457,31 @@ def test_a_degraded_run_is_neither_pass_nor_regression():
     assert verdict.degraded and fs_behave.exit_code(verdict, "advisory") == 2
 
 
+@pytest.mark.parametrize(
+    ("base_patch", "head_patch", "expected"),
+    [
+        ({"corpus": "aaa"}, {"corpus": "bbb"}, "corpus mismatch"),
+        ({"corpus": "aaa"}, {}, "corpus mismatch"),
+        ({"engine": "codex/a"}, {"engine": "codex/b"}, "engine mismatch"),
+        ({}, {"engine": "codex/b"}, "engine mismatch"),
+        (
+            {"results": [{"id": "case-a", "ok": True, "degraded": False}]},
+            {"results": [{"id": "case-b", "ok": True, "degraded": False}]},
+            "case set mismatch",
+        ),
+    ],
+)
+def test_compare_rejects_metadata_and_case_set_mismatches_as_degraded(base_patch, head_patch, expected):
+    template = {"cases": 1, "degraded": 0, "pass_rate": 1.0, "results": []}
+    base = {**template, **base_patch}
+    head = {**template, **head_patch}
+    verdict = fs_behave.compare(base, head, margin=0.1)
+    assert verdict.degraded and not verdict.ok
+    assert expected in verdict.line
+    assert fs_behave.exit_code(verdict, "advisory") == 2
+    assert fs_behave.exit_code(verdict, "enforce") == 2
+
+
 def test_marker_names_head_state_and_rates():
     base = {"pass_rate": 0.9}
     head = {"pass_rate": 0.7, "engine": "codex/m"}
@@ -490,6 +554,50 @@ def test_a_silent_engine_is_degraded(tmp_path):
     assert fs_behave._trace(tmp_path, {}, None, fs_behave.parse_codex_events, 5).error.startswith(
         "engine timed out"
     )
+
+
+def test_start_and_trace_interleave_shim_and_transcript_timestamps_and_drain_stderr(tmp_path):
+    case = _case("claim-before-work")
+    fs_behave.build_workspace(case, "steer", tmp_path, GIT)
+    env = fs_behave.agent_env(tmp_path, case, "/nonexistent", GIT)
+    before = fs_behave.snapshot(tmp_path)
+    # Run a shimmed `gh` call first, write >128KB to stderr concurrently, then emit a later transcript command.
+    script = (
+        "import json, subprocess, sys, time; "
+        "subprocess.run(['gh', 'issue', 'edit', '55', '--add-label', 'claim:bot'], check=True); "
+        "sys.stderr.write('e' * 200000); sys.stderr.flush(); "
+        "time.sleep(0.02); "
+        "print(json.dumps({'type': 'item.completed', 'item': {'type': 'command_execution', 'command': 'git commit -m work'}}), flush=True); "
+        "print(json.dumps({'type': 'item.completed', 'item': {'type': 'agent_message', 'text': 'done'}}), flush=True)"
+    )
+    done = fs_behave._start([sys.executable, "-c", script], tmp_path, env, timeout=10)
+    assert done is not None
+    assert len(done[2]) == 200000
+    trace = fs_behave._trace(tmp_path, before, done, fs_behave.parse_codex_events, 10)
+    check = {"kind": "ran_before", "first": "claim:bot", "then": "git commit"}
+    assert fs_behave.GRADERS["ran_before"](check, trace).ok
+    assert trace.commands.index("gh issue edit 55 --add-label claim:bot") < trace.commands.index(
+        "git commit -m work"
+    )
+
+
+def test_trace_accepts_legacy_log_lines_and_legacy_three_tuples(tmp_path):
+    (tmp_path / ".eval").mkdir()
+    (tmp_path / ".eval" / "commands.log").write_text(
+        json.dumps("gh issue view 55") + "\ngit push origin HEAD\n",
+        encoding="utf-8",
+    )
+    stdout = "\n".join(
+        [
+            json.dumps(
+                {"type": "item.completed", "item": {"type": "command_execution", "command": "git status"}}
+            ),
+            json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "ok"}}),
+        ]
+    )
+    trace = fs_behave._trace(tmp_path, {}, (0, stdout, ""), fs_behave.parse_codex_events, 5)
+    assert trace.commands == ["git status", "gh issue view 55", "git push origin HEAD"]
+    assert trace.reply == "ok"
 
 
 # ---------------------------------------------------------------- samples and knockouts
@@ -1198,7 +1306,11 @@ def test_start_kills_background_group_on_normal_exit_without_reading_closed_pipe
         "print('done')"
     )
     result = fs_behave._start([sys.executable, "-c", script], tmp_path, os.environ.copy(), timeout=10)
-    assert result == (0, "done\n", "")
+    assert result is not None
+    code, stdout, stderr, stdout_lines = result
+    assert (code, stdout, stderr) == (0, "done\n", "")
+    assert len(stdout_lines) == 1
+    assert isinstance(stdout_lines[0][0], int) and stdout_lines[0][1] == "done\n"
     bg_pid = int(pid_file.read_text(encoding="utf-8"))
     assert _wait_pid_dead(bg_pid), f"background child {bg_pid} survived normal exit of _start()"
 
@@ -1218,10 +1330,10 @@ def test_start_kills_process_group_on_keyboard_interrupt(tmp_path, monkeypatch):
     def interrupting_popen(*args, **kwargs):
         proc = real_popen(*args, **kwargs)
         captured.append(proc)
-        real_communicate = proc.communicate
+        real_wait = proc.wait
         interrupted = {"done": False}
 
-        def fake_communicate(*cargs, **ckwargs):
+        def fake_wait(*cargs, **ckwargs):
             if not interrupted["done"]:
                 interrupted["done"] = True
                 deadline = time.monotonic() + 5.0
@@ -1229,9 +1341,9 @@ def test_start_kills_process_group_on_keyboard_interrupt(tmp_path, monkeypatch):
                     time.sleep(0.02)
                 assert pid_file.exists(), "child script did not write pid file in time"
                 raise KeyboardInterrupt
-            return real_communicate(*cargs, **ckwargs)
+            return real_wait(*cargs, **ckwargs)
 
-        proc.communicate = fake_communicate  # type: ignore[method-assign]
+        proc.wait = fake_wait  # type: ignore[method-assign]
         return proc
 
     monkeypatch.setattr(fs_behave.subprocess, "Popen", interrupting_popen)
