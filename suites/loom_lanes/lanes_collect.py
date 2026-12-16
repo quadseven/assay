@@ -21,6 +21,7 @@ published, and that file names no private repo and carries no text from one.
 from __future__ import annotations
 
 import argparse
+import inspect
 import json
 import subprocess
 import sys
@@ -45,28 +46,41 @@ LIMIT = "1000"
 GH_ATTEMPTS = 3
 
 
-def gh(*args: str) -> str:
+def gh(*args: str, semaphore: threading.Semaphore | None = None) -> str:
     try:
         return gh_client.gh(
             *args,
             attempts=GH_ATTEMPTS,
             run_fn=subprocess.run,
             sleep_fn=time.sleep,
+            semaphore=semaphore,
         )
     except gh_client.GitHubError as exc:
         raise SystemExit(str(exc)) from exc
 
 
-def gh_json(*args: str):
+def gh_json(*args: str, semaphore: threading.Semaphore | None = None):
     try:
         return gh_client.gh_json(
             *args,
             attempts=GH_ATTEMPTS,
             run_fn=subprocess.run,
             sleep_fn=time.sleep,
+            semaphore=semaphore,
         )
     except gh_client.GitHubError as exc:
         raise SystemExit(str(exc)) from exc
+
+
+def _accepts_semaphore(fn) -> bool:
+    try:
+        param = inspect.signature(fn).parameters.get("semaphore")
+    except (TypeError, ValueError):
+        return False
+    return param is not None and param.kind in (
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        inspect.Parameter.KEYWORD_ONLY,
+    )
 
 
 def _repo_is_private(repo: str, call) -> bool:
@@ -179,6 +193,8 @@ def collect_repo(
     sem = semaphore if semaphore is not None else threading.Semaphore(gh_workers)
 
     def _guarded(fn, *args: str):
+        if _accepts_semaphore(fn):
+            return fn(*args, semaphore=sem)
         with sem:
             return fn(*args)
 

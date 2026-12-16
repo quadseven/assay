@@ -1047,3 +1047,214 @@ def test_replay_pr_number_and_reply_cache_are_invariant_to_stream_order_and_subs
         sys.path[:] = saved_path
         for name in set(sys.modules) - saved_mods:
             del sys.modules[name]
+
+
+class _CountingSemaphore(threading.Semaphore):
+    def __init__(self, value: int = 1) -> None:
+        super().__init__(value)
+        self._count_lock = threading.Lock()
+        self.acquires = 0
+
+    def acquire(self, blocking: bool = True, timeout: float | None = None) -> bool:
+        acquired = super().acquire(blocking=blocking, timeout=timeout)
+        if acquired:
+            with self._count_lock:
+                self.acquires += 1
+        return acquired
+
+    __enter__ = acquire
+
+
+def _make_retry_runner(lock: threading.Lock, state: dict, healthy_ran: threading.Event):
+    import json
+    import subprocess
+
+    def _reply(cmd):
+        endpoint = cmd[2]
+        with lock:
+            n = state["attempts"].get(endpoint, 0)
+            state["attempts"][endpoint] = n + 1
+        is_c0 = ("0" * 40 in endpoint) or endpoint.endswith("/pulls/10")
+        if is_c0 and n == 0:
+            return subprocess.CompletedProcess(cmd, 1, "", "HTTP 503 Service Unavailable")
+        if not is_c0:
+            healthy_ran.set()
+        if "/compare/" in endpoint:
+            return subprocess.CompletedProcess(cmd, 0, DIFF, "")
+        return subprocess.CompletedProcess(cmd, 0, json.dumps({"title": "T", "body": "B"}), "")
+
+    def fake_run(cmd, capture_output=True, text=True, timeout=None):
+        with lock:
+            state["active"] += 1
+            state["peak"] = max(state["peak"], state["active"])
+        try:
+            return _reply(cmd)
+        finally:
+            with lock:
+                state["active"] -= 1
+
+    return fake_run
+
+
+def test_replay_releases_semaphore_during_retry_sleep(tmp_path, monkeypatch):
+    import functools
+
+    import gh_client
+
+    cache = gh_client.DiskCache(tmp_path / "cache")
+    lock = threading.Lock()
+    state: dict = {"active": 0, "peak": 0, "attempts": {}}
+    healthy_ran = threading.Event()
+    cases = [
+        {**_case("c0"), "pr": 10, "head_sha": "0" * 40},
+        {**_case("c1"), "pr": 11, "head_sha": "1" * 40},
+    ]
+
+    def fake_sleep(_delay: float) -> None:
+        assert healthy_ran.wait(timeout=2.0), "semaphore permits remained held across retry sleep"
+
+    monkeypatch.setattr(gh_client.subprocess, "run", _make_retry_runner(lock, state, healthy_ran))
+    monkeypatch.setattr(gh_client.time, "sleep", fake_sleep)
+
+    rows = replay.replay(
+        cases,
+        lambda fx: [_review() for _ in fx],
+        fetch_diff=functools.partial(replay.compare_diff, cache=cache),
+        fetch_text=functools.partial(replay.pr_text, cache=cache),
+        gh_workers=2,
+        allow_unverified=True,
+    )
+
+    assert healthy_ran.is_set()
+    assert state["peak"] <= 2
+    assert [rows["c0"]["status"], rows["c1"]["status"]] == ["scored", "scored"]
+
+
+def test_replay_warm_cache_hits_acquire_zero_permits(tmp_path, monkeypatch):
+    import functools
+
+    import gh_client
+
+    cache = gh_client.DiskCache(tmp_path / "cache")
+    warm_case = {**_case("warm"), "pr": 21, "head_sha": "1" * 40}
+    cache.write(("compare_diff", warm_case["repo"], warm_case["base_sha"], warm_case["head_sha"]), DIFF)
+    cache.write(("pr_text", warm_case["repo"], str(warm_case["pr"])), {"title": "T21", "body": "B"})
+
+    created: list[_CountingSemaphore] = []
+
+    def make_semaphore(value: int) -> _CountingSemaphore:
+        sem = _CountingSemaphore(value)
+        created.append(sem)
+        return sem
+
+    monkeypatch.setattr(replay.threading, "Semaphore", make_semaphore)
+
+    rows = replay.replay(
+        [warm_case],
+        lambda fx: [_review() for _ in fx],
+        fetch_diff=functools.partial(replay.compare_diff, cache=cache),
+        fetch_text=functools.partial(replay.pr_text, cache=cache),
+        gh_workers=2,
+        allow_unverified=True,
+    )
+
+    assert rows["warm"]["status"] == "scored"
+    assert created and created[-1].acquires == 0
+
+
+def test_replay_warm_cache_does_not_block_behind_retrying_cache_miss(tmp_path, monkeypatch):
+    import functools
+    import json
+    import subprocess
+
+    import gh_client
+
+    cache = gh_client.DiskCache(tmp_path / "cache")
+    cold_case = {**_case("cold"), "pr": 20, "head_sha": "0" * 40}
+    warm_case = {**_case("warm"), "pr": 21, "head_sha": "1" * 40}
+    cache.write(("compare_diff", warm_case["repo"], warm_case["base_sha"], warm_case["head_sha"]), DIFF)
+    cache.write(("pr_text", warm_case["repo"], str(warm_case["pr"])), {"title": "T21", "body": "B"})
+
+    warm_reviewed = threading.Event()
+    cold_attempts: dict[str, int] = {}
+    lock = threading.Lock()
+
+    def fake_run(cmd, capture_output=True, text=True, timeout=None):
+        endpoint = cmd[2]
+        with lock:
+            n = cold_attempts.get(endpoint, 0)
+            cold_attempts[endpoint] = n + 1
+        if n == 0:
+            return subprocess.CompletedProcess(cmd, 1, "", "HTTP 503 Service Unavailable")
+        if "/compare/" in endpoint:
+            return subprocess.CompletedProcess(cmd, 0, DIFF, "")
+        return subprocess.CompletedProcess(cmd, 0, json.dumps({"title": "T20", "body": "B"}), "")
+
+    def fake_sleep(_delay: float) -> None:
+        assert warm_reviewed.wait(timeout=2.0), "warm cache case blocked behind retrying cold case"
+
+    def streaming_review(fixtures):
+        out = []
+        for fx in fixtures:
+            if fx["id"] == "warm":
+                warm_reviewed.set()
+            out.append(_review())
+        return out
+
+    monkeypatch.setattr(gh_client.subprocess, "run", fake_run)
+    monkeypatch.setattr(gh_client.time, "sleep", fake_sleep)
+
+    rows = replay.replay(
+        [cold_case, warm_case],
+        streaming_review,
+        fetch_diff=functools.partial(replay.compare_diff, cache=cache),
+        fetch_text=functools.partial(replay.pr_text, cache=cache),
+        gh_workers=2,
+        stream=True,
+        allow_unverified=True,
+    )
+
+    assert warm_reviewed.is_set()
+    assert [rows["cold"]["status"], rows["warm"]["status"]] == ["scored", "scored"]
+
+
+def test_replay_legacy_fetchers_without_semaphore_still_bound_concurrency():
+    import functools
+
+    assert replay._accepts_semaphore(replay.compare_diff)
+    assert replay._accepts_semaphore(replay.pr_text)
+    assert replay._accepts_semaphore(functools.partial(replay.compare_diff, no_cache=True))
+    assert replay._accepts_semaphore(functools.partial(replay.pr_text, no_cache=True))
+
+    tracker = _ConcurrencyTracker()
+
+    def legacy_diff(repo, base, head):
+        tracker.enter("diff", head)
+        try:
+            time.sleep(0.01)
+            return DIFF
+        finally:
+            tracker.exit()
+
+    def legacy_text(repo, number):
+        tracker.enter("text", str(number))
+        try:
+            time.sleep(0.01)
+            return {"title": f"T{number}", "body": "B"}
+        finally:
+            tracker.exit()
+
+    assert not replay._accepts_semaphore(legacy_diff)
+    assert not replay._accepts_semaphore(legacy_text)
+
+    cases = [{**_case(f"c{i}"), "pr": i, "head_sha": f"{i}" * 40} for i in range(4)]
+    rows = replay.replay(
+        cases,
+        lambda fx: [_review() for _ in fx],
+        legacy_diff,
+        legacy_text,
+        gh_workers=2,
+        allow_unverified=True,
+    )
+    assert list(rows) == ["c0", "c1", "c2", "c3"]
+    assert tracker.peak <= 2

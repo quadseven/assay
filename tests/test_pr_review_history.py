@@ -685,3 +685,56 @@ def test_historical_runner_shares_semaphore_when_gh_workers_gt_1(tmp_path, monke
     assert isinstance(seen_semaphores[0], threading.Semaphore)
     assert seen_semaphores[0] is seen_semaphores[1] is seen_semaphores[2]
     assert 2 <= peak <= 3
+
+
+def test_collect_releases_semaphore_during_retry_sleep(tmp_path, monkeypatch):
+    import json
+    import subprocess
+    import threading
+
+    import gh_client
+
+    head_sha = "9" * 40
+    lock = threading.Lock()
+    state = {"active": 0, "peak": 0, "run_attempts": 0}
+    other_ran = threading.Event()
+
+    def _response(cmd):
+        endpoint = cmd[2].split("?")[0]
+        if endpoint.endswith("/check-runs"):
+            with lock:
+                state["run_attempts"] += 1
+                first_try = state["run_attempts"] == 1
+            if first_try:
+                return subprocess.CompletedProcess(cmd, 1, "", "HTTP 503 Service Unavailable")
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"check_runs": [_run()]}), "")
+        other_ran.set()
+        if endpoint.endswith("/check-suites"):
+            payload = {"check_suites": [{"created_at": "2026-11-01T00:01:00Z"}]}
+            return subprocess.CompletedProcess(cmd, 0, json.dumps(payload), "")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    def fake_run(cmd, capture_output=True, text=True, timeout=None):
+        with lock:
+            state["active"] += 1
+            state["peak"] = max(state["peak"], state["active"])
+        try:
+            return _response(cmd)
+        finally:
+            with lock:
+                state["active"] -= 1
+
+    def fake_sleep(_delay: float) -> None:
+        assert other_ran.wait(timeout=2.0), "semaphore permit remained held across retry sleep"
+
+    monkeypatch.setattr(gh_client.subprocess, "run", fake_run)
+    monkeypatch.setattr(gh_client.time, "sleep", fake_sleep)
+    cache = gh_client.DiskCache(tmp_path / "cache")
+    sem = threading.Semaphore(1)
+
+    got = h.collect("quadseven/x", 99, head_sha, "2026-11-02T00:00:00Z", cache=cache, semaphore=sem)
+
+    assert other_ran.is_set()
+    assert state["peak"] == 1
+    assert state["run_attempts"] == 2
+    assert got["pushed_at"] == "2026-11-01T00:01:00Z"

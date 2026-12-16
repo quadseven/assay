@@ -10,8 +10,10 @@ digests are absent, malformed, or mismatched unless explicitly bypassed with
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import re
+import threading
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
@@ -55,6 +57,17 @@ def pr_text_digest(title: str | None, body: str | None) -> str:
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
+def _accepts_semaphore(fn: Callable[..., object]) -> bool:
+    try:
+        param = inspect.signature(fn).parameters.get("semaphore")
+    except (TypeError, ValueError):
+        return False
+    return param is not None and param.kind in (
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        inspect.Parameter.KEYWORD_ONLY,
+    )
+
+
 def fetch_compare_diff(
     repo: str,
     base_sha: str,
@@ -63,18 +76,29 @@ def fetch_compare_diff(
     cache: gh_client.DiskCache | None = None,
     no_cache: bool = False,
     gh_fn: Callable[..., str] | None = None,
+    semaphore: threading.Semaphore | None = None,
 ) -> str:
     """Fetch unified diff via the immutable `repos/{repo}/compare/{base}...{head}` endpoint."""
     disk = cache if cache is not None else gh_client.DiskCache()
     runner = gh_fn if gh_fn is not None else gh_client.gh
+    args = (
+        "api",
+        f"repos/{repo}/compare/{base_sha}...{head_sha}",
+        "-H",
+        "Accept: application/vnd.github.diff",
+    )
+
+    def _fetch() -> str:
+        if semaphore is None:
+            return runner(*args)
+        if _accepts_semaphore(runner):
+            return runner(*args, semaphore=semaphore)
+        with semaphore:
+            return runner(*args)
+
     return disk.get_or_fetch(
         ("compare_diff", repo, base_sha, head_sha),
-        lambda: runner(
-            "api",
-            f"repos/{repo}/compare/{base_sha}...{head_sha}",
-            "-H",
-            "Accept: application/vnd.github.diff",
-        ),
+        _fetch,
         no_cache=no_cache,
     )
 

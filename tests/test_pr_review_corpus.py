@@ -864,3 +864,33 @@ def test_pr_review_readme_sync_helpers_catch_synthetic_undocumented_flag_and_key
     )
     synthetic_keys = _extract_build_case_keys_from_source(synthetic_corpus, filename="synthetic.py")
     assert _find_missing_readme_corpus_keys(readme_text, synthetic_keys) == ["synthetic_undocumented_key"]
+
+
+def test_gh_wrappers_forward_optional_semaphore(monkeypatch):
+    import threading
+
+    seen: list[tuple[str, tuple[str, ...], threading.Semaphore | None]] = []
+
+    def fake_gh(*args, attempts=gh_client.DEFAULT_ATTEMPTS, semaphore=None):
+        seen.append(("gh", args, semaphore))
+        return "ok"
+
+    def fake_gh_json(*args, attempts=gh_client.DEFAULT_ATTEMPTS, semaphore=None):
+        seen.append(("gh_json", args, semaphore))
+        return {"ok": True}
+
+    monkeypatch.setattr(gh_client, "gh", fake_gh)
+    monkeypatch.setattr(gh_client, "gh_json", fake_gh_json)
+    sem = threading.Semaphore(2)
+
+    assert corpus.gh("api", "repos/example/r") == "ok"
+    assert corpus.gh("api", "repos/example/r", semaphore=sem) == "ok"
+    assert corpus.gh_json("api", "repos/example/r") == {"ok": True}
+    assert corpus.gh_json("api", "repos/example/r", semaphore=sem) == {"ok": True}
+
+    assert seen == [
+        ("gh", ("api", "repos/example/r"), None),
+        ("gh", ("api", "repos/example/r"), sem),
+        ("gh_json", ("api", "repos/example/r"), None),
+        ("gh_json", ("api", "repos/example/r"), sem),
+    ]

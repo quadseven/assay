@@ -51,6 +51,8 @@ the historical path.
 from __future__ import annotations
 
 import argparse
+import functools
+import inspect
 import json
 import os
 import queue
@@ -77,6 +79,17 @@ DEFAULT_CACHE = HERE.parents[1] / ".cache" / "pr_review"
 _HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+\d+(?:,\d+)? @@", re.M)
 
 
+def _accepts_semaphore(fn: Callable[..., object]) -> bool:
+    try:
+        param = inspect.signature(fn).parameters.get("semaphore")
+    except (TypeError, ValueError):
+        return False
+    return param is not None and param.kind in (
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        inspect.Parameter.KEYWORD_ONLY,
+    )
+
+
 def compare_diff(
     repo: str,
     base: str,
@@ -84,6 +97,7 @@ def compare_diff(
     *,
     cache: gh_client.DiskCache | None = None,
     no_cache: bool = False,
+    semaphore: threading.Semaphore | None = None,
 ) -> str:
     """The diff between two shas, as GitHub renders it."""
     return replay_digests.fetch_compare_diff(
@@ -93,6 +107,7 @@ def compare_diff(
         cache=cache,
         no_cache=no_cache,
         gh_fn=corpus.gh,
+        semaphore=semaphore,
     )
 
 
@@ -102,11 +117,18 @@ def pr_text(
     *,
     cache: gh_client.DiskCache | None = None,
     no_cache: bool = False,
+    semaphore: threading.Semaphore | None = None,
 ) -> dict:
     disk = cache if cache is not None else gh_client.DiskCache()
 
     def _fetch() -> dict:
-        pr = corpus.gh_json("api", f"repos/{repo}/pulls/{number}")
+        if semaphore is None:
+            pr = corpus.gh_json("api", f"repos/{repo}/pulls/{number}")
+        elif _accepts_semaphore(corpus.gh_json):
+            pr = corpus.gh_json("api", f"repos/{repo}/pulls/{number}", semaphore=semaphore)
+        else:
+            with semaphore:
+                pr = corpus.gh_json("api", f"repos/{repo}/pulls/{number}")
         return {"title": pr.get("title") or "", "body": pr.get("body") or ""}
 
     return disk.get_or_fetch(("pr_text", repo, str(number)), _fetch, no_cache=no_cache)
@@ -200,10 +222,16 @@ def _guarded_call(semaphore: threading.Semaphore, fn, *args):
         return fn(*args)
 
 
+def _call_with_semaphore(semaphore: threading.Semaphore, fn, *args):
+    if _accepts_semaphore(fn):
+        return fn(*args, semaphore=semaphore)
+    return _guarded_call(semaphore, fn, *args)
+
+
 def _fetch_pair(
     case: dict,
-    fetch_diff: Callable[[str, str, str], str],
-    fetch_text: Callable[[str, int], dict],
+    fetch_diff: Callable[..., str],
+    fetch_text: Callable[..., dict],
     semaphore: threading.Semaphore | None,
 ) -> tuple[str, dict]:
     if semaphore is None:
@@ -214,9 +242,9 @@ def _fetch_pair(
         return diff, text
     with ThreadPoolExecutor(max_workers=2) as pair_pool:
         diff_fut = pair_pool.submit(
-            _guarded_call, semaphore, fetch_diff, case["repo"], case["base_sha"], case["head_sha"]
+            _call_with_semaphore, semaphore, fetch_diff, case["repo"], case["base_sha"], case["head_sha"]
         )
-        text_fut = pair_pool.submit(_guarded_call, semaphore, fetch_text, case["repo"], case["pr"])
+        text_fut = pair_pool.submit(_call_with_semaphore, semaphore, fetch_text, case["repo"], case["pr"])
         try:
             diff = diff_fut.result()
             if not diff.strip():
@@ -499,10 +527,8 @@ def main(argv: list[str] | None = None) -> int:
     rows = replay(
         cases,
         _pipeline_review(args),
-        fetch_diff=lambda repo, base, head: compare_diff(
-            repo, base, head, cache=disk_cache, no_cache=args.no_cache
-        ),
-        fetch_text=lambda repo, number: pr_text(repo, number, cache=disk_cache, no_cache=args.no_cache),
+        fetch_diff=functools.partial(compare_diff, cache=disk_cache, no_cache=args.no_cache),
+        fetch_text=functools.partial(pr_text, cache=disk_cache, no_cache=args.no_cache),
         gh_workers=args.gh_workers,
         digests=digests,
         allow_unverified=args.allow_unverified,
