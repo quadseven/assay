@@ -196,64 +196,149 @@ def _execute_single_query(parquet_path: str, normalized_query: str, k: int) -> t
     return _parse_rows(rows, k)
 
 
+_RE2_ESCAPE_TABLE = str.maketrans({ch: f"\\{ch}" for ch in r".\+*?()|[]{}^$"})
+# Cap the RE2 alternation pattern length so huge ad-hoc batches fall back to
+# the contains prefilter instead of risking RE2 compilation limits.
+_MAX_RE2_PATTERN_LEN = 65_536
+
+# Materialize name_matched before checking nutriments so DuckDB does not
+# push the nested nutriments filter into the full parquet scan, and defer
+# projecting nutriments until after QUALIFY trims to k * 3 rows per query.
+_BATCH_QUERY_RE2_SQL = """
+    WITH name_matched AS MATERIALIZED (
+        SELECT
+            row_number() OVER () AS row_id,
+            product_name,
+            list_transform(product_name, x -> lower(coalesce(x.text, ''))) AS lower_texts,
+            brands,
+            code,
+            nutriments
+        FROM read_parquet(?)
+        WHERE product_name IS NOT NULL
+          AND len(product_name) > 0
+          AND list_bool_or(list_transform(
+              product_name,
+              x -> regexp_matches(lower(coalesce(x.text, '')), ?)
+          ))
+    ),
+    queries AS (
+        SELECT
+            unnest(?::INTEGER[]) AS q_idx,
+            unnest(?::VARCHAR[]) AS q
+    ),
+    top_matches AS (
+        SELECT
+            q.q_idx,
+            m.row_id,
+            m.product_name,
+            m.brands,
+            m.code
+        FROM name_matched m
+        JOIN queries q
+          ON list_bool_or(list_transform(
+              m.lower_texts,
+              t -> contains(t, q.q)
+          ))
+        WHERE m.nutriments IS NOT NULL
+          AND len(m.nutriments) > 0
+        QUALIFY row_number() OVER (PARTITION BY q.q_idx ORDER BY m.code, m.product_name, m.brands) <= ?
+    )
+    SELECT
+        t.q_idx,
+        t.product_name,
+        t.brands,
+        t.code,
+        m.nutriments
+    FROM top_matches t
+    JOIN name_matched m ON m.row_id = t.row_id
+    ORDER BY t.q_idx, t.code, t.product_name, t.brands
+"""
+
+_BATCH_QUERY_CONTAINS_SQL = """
+    WITH name_matched AS MATERIALIZED (
+        SELECT
+            row_number() OVER () AS row_id,
+            product_name,
+            list_transform(product_name, x -> lower(coalesce(x.text, ''))) AS lower_texts,
+            brands,
+            code,
+            nutriments
+        FROM read_parquet(?)
+        WHERE product_name IS NOT NULL
+          AND len(product_name) > 0
+          AND list_bool_or(list_transform(
+              list_transform(product_name, x -> lower(coalesce(x.text, ''))),
+              t -> list_bool_or(list_transform(?::VARCHAR[], q -> contains(t, q)))
+          ))
+    ),
+    queries AS (
+        SELECT
+            unnest(?::INTEGER[]) AS q_idx,
+            unnest(?::VARCHAR[]) AS q
+    ),
+    top_matches AS (
+        SELECT
+            q.q_idx,
+            m.row_id,
+            m.product_name,
+            m.brands,
+            m.code
+        FROM name_matched m
+        JOIN queries q
+          ON list_bool_or(list_transform(
+              m.lower_texts,
+              t -> contains(t, q.q)
+          ))
+        WHERE m.nutriments IS NOT NULL
+          AND len(m.nutriments) > 0
+        QUALIFY row_number() OVER (PARTITION BY q.q_idx ORDER BY m.code, m.product_name, m.brands) <= ?
+    )
+    SELECT
+        t.q_idx,
+        t.product_name,
+        t.brands,
+        t.code,
+        m.nutriments
+    FROM top_matches t
+    JOIN name_matched m ON m.row_id = t.row_id
+    ORDER BY t.q_idx, t.code, t.product_name, t.brands
+"""
+
+
+def _build_re2_alternation(normalized_queries: Sequence[str]) -> str:
+    """Escape RE2 metacharacters in each normalized query and join with `|`."""
+    return "|".join(q.translate(_RE2_ESCAPE_TABLE) for q in normalized_queries)
+
+
 def _execute_batch_query(
     parquet_path: str, normalized_queries: Sequence[str], k: int
 ) -> dict[str, tuple[Product, ...]]:
     con = _connection()
     query_list = list(normalized_queries)
-    # Materialize name_matched before checking nutriments so DuckDB does not
-    # push the nested nutriments filter into the full parquet scan.
-    sql = """
-        WITH name_matched AS MATERIALIZED (
-            SELECT
-                product_name,
-                brands,
-                code,
-                nutriments
-            FROM read_parquet(?)
-            WHERE product_name IS NOT NULL
-              AND len(product_name) > 0
-              AND list_bool_or(list_transform(
-                  list_transform(product_name, x -> lower(coalesce(x.text, ''))),
-                  t -> list_bool_or(list_transform(?::VARCHAR[], q -> contains(t, q)))
-              ))
-        ),
-        queries AS (
-            SELECT
-                unnest(?::INTEGER[]) AS q_idx,
-                unnest(?::VARCHAR[]) AS q
-        ),
-        expanded AS (
-            SELECT
-                q.q_idx,
-                m.product_name,
-                m.brands,
-                m.code,
-                m.nutriments
-            FROM name_matched m
-            JOIN queries q
-              ON list_bool_or(list_transform(
-                  m.product_name,
-                  x -> contains(lower(coalesce(x.text, '')), q.q)
-              ))
-            WHERE m.nutriments IS NOT NULL
-              AND len(m.nutriments) > 0
-        )
-        SELECT q_idx, product_name, brands, code, nutriments
-        FROM expanded
-        QUALIFY row_number() OVER (PARTITION BY q_idx ORDER BY code, product_name, brands) <= ?
-        ORDER BY q_idx, code, product_name, brands
-    """
-    params: list[object] = [
-        parquet_path,
-        query_list,
-        list(range(len(query_list))),
-        query_list,
-        k * 3,
-    ]
+    q_indices = list(range(len(query_list)))
+    row_limit = k * 3
+    re2_pattern = _build_re2_alternation(query_list)
 
-    with _con_lock:
-        rows = con.execute(sql, params).fetchall()
+    contains_params: list[object] = [parquet_path, query_list, q_indices, query_list, row_limit]
+    if len(re2_pattern) <= _MAX_RE2_PATTERN_LEN:
+        re2_params: list[object] = [parquet_path, re2_pattern, q_indices, query_list, row_limit]
+        with _con_lock:
+            try:
+                rows = con.execute(_BATCH_QUERY_RE2_SQL, re2_params).fetchall()
+            except duckdb.InvalidInputException as exc:
+                log.warning(
+                    "RE2 batch prefilter failed (%s); falling back to contains prefilter",
+                    exc,
+                )
+                rows = con.execute(_BATCH_QUERY_CONTAINS_SQL, contains_params).fetchall()
+    else:
+        log.warning(
+            "RE2 batch pattern length %d exceeds limit %d; falling back to contains prefilter",
+            len(re2_pattern),
+            _MAX_RE2_PATTERN_LEN,
+        )
+        with _con_lock:
+            rows = con.execute(_BATCH_QUERY_CONTAINS_SQL, contains_params).fetchall()
 
     grouped: list[list[tuple]] = [[] for _ in normalized_queries]
     for q_idx, product_name_field, brands, code, nutriments in rows:
