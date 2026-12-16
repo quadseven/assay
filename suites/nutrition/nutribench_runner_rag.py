@@ -47,6 +47,7 @@ from nutribench_core import (  # noqa: E402 -- must follow the sys.path insert a
     format_axis_summary_lines,
     format_axis_value,
     grade_row,
+    is_transport_error,
     parse_json,
 )
 from nutribench_runner import (  # noqa: E402 -- must follow the sys.path insert above
@@ -371,10 +372,16 @@ def main() -> int:
         )
         kw_str = "+".join(keywords[:3])[:30]
         if parsed is None:
-            metrics.record_parse_failure(elapsed)
-            print(
-                f"  {i + 1:3d}/{len(rows)} PARSE-FAIL  {elapsed:5.1f}s  cand={len(candidates):2d}  kw=[{kw_str}]  {raw[:60]}"
-            )
+            if is_transport_error(raw):
+                metrics.record_error()
+                print(
+                    f"  {i + 1:3d}/{len(rows)} HTTP-ERROR  {elapsed:5.1f}s  cand={len(candidates):2d}  kw=[{kw_str}]  {raw[:60]}"
+                )
+            else:
+                metrics.record_parse_failure(elapsed)
+                print(
+                    f"  {i + 1:3d}/{len(rows)} PARSE-FAIL  {elapsed:5.1f}s  cand={len(candidates):2d}  kw=[{kw_str}]  {raw[:60]}"
+                )
             continue
         row_grade = grade_row(row, parsed, tol=TOLERANCE)
         metrics.record_row(row_grade, elapsed)
@@ -402,7 +409,7 @@ def main() -> int:
         print(f"  p95 latency: {p95:.1f}s")
         print(f"  mean latency: {mean_lat:.1f}s")
     print()
-    return 0
+    return 1 if metrics.error_rows > 0 else 0
 
 
 if __name__ == "__main__":

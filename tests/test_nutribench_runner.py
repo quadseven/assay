@@ -8,6 +8,7 @@ number in the README at once.
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import math
 import re
@@ -15,12 +16,13 @@ import sys
 from pathlib import Path
 
 import duckdb
+import nutribench_core as core
 import nutribench_judge as judge
 import nutribench_runner as runner
 import nutribench_runner_cot as cot_runner
 import nutribench_runner_rag as rag_runner
 import pytest
-from nutribench_core import AXES, RunMetrics, format_axis_summary_lines, grade_row
+from nutribench_core import AXES, RetryPolicy, RunMetrics, format_axis_summary_lines, grade_row
 from nutribench_runner import NB_RESPONSE_SCHEMA, within_tolerance
 
 
@@ -313,3 +315,253 @@ def test_load_split_is_parameterized_and_deterministic_with_quoted_path(monkeypa
     top_two_first = runner.load_split("quoted", 2)
     top_two_second = runner.load_split("quoted", 2)
     assert top_two_first == top_two_second == all_rows_first[:2]
+
+
+def test_run_metrics_record_error_excludes_errors_from_rates_and_latencies():
+    expected = {"energy": 400.0, "protein": 20.0, "carb": 50.0, "fat": 10.0}
+    passing = grade_row(expected, {"energy": 400.0, "protein": 20.0, "carb": 50.0, "fat": 10.0})
+    metrics = RunMetrics()
+    metrics.record_row(passing, 1.0)
+    metrics.record_error()
+    metrics.record_row(passing, 3.0)
+    metrics.record_error()
+
+    assert metrics.total_rows == 2
+    assert metrics.parsed_rows == 2
+    assert metrics.error_rows == 2
+    assert metrics.parse_rate() == pytest.approx(1.0)
+    for axis in AXES:
+        assert metrics.axis_pass_rate(axis) == pytest.approx(1.0)
+    assert metrics.latencies == [1.0, 3.0]
+    assert metrics.mean_latency() == pytest.approx(2.0)
+    assert metrics.p95_latency() == pytest.approx(3.0)
+
+    lines = format_axis_summary_lines(metrics)
+    assert lines[0] == "  transport errors: 2"
+    assert lines[1] == "  pass rate by axis (within +/-20% of ground truth):"
+    assert len(lines) == 2 + len(AXES)
+
+
+def test_format_axis_summary_lines_reports_errors_when_zero_evaluated_rows():
+    metrics = RunMetrics()
+    metrics.record_error()
+    metrics.record_error()
+
+    assert metrics.total_rows == 0
+    assert metrics.error_rows == 2
+    assert metrics.parse_rate() == 0.0
+    assert metrics.mean_latency() is None
+    assert metrics.p95_latency() is None
+    assert format_axis_summary_lines(metrics) == ["  transport errors: 2"]
+
+
+def test_retry_policy_backoff_jitter_and_retry_after():
+    policy = RetryPolicy(max_attempts=4, base_delay_s=0.5, max_delay_s=8.0, jitter_ratio=0.25)
+
+    for code in (429, 500, 502, 503, 504):
+        assert policy.is_retryable_status(code) is True
+    for code in (200, 400, 401, 403, 404, None):
+        assert policy.is_retryable_status(code) is False
+
+    # Neutral jitter (rand_fn=0.5 -> factor=1.0) follows pure exponential backoff.
+    assert policy.compute_delay(1, rand_fn=lambda: 0.5) == pytest.approx(0.5)
+    assert policy.compute_delay(2, rand_fn=lambda: 0.5) == pytest.approx(1.0)
+    assert policy.compute_delay(3, rand_fn=lambda: 0.5) == pytest.approx(2.0)
+    assert policy.compute_delay(10, rand_fn=lambda: 0.5) == pytest.approx(8.0)
+
+    # Jitter bounds +/-25%.
+    assert policy.compute_delay(1, rand_fn=lambda: 0.0) == pytest.approx(0.375)
+    assert policy.compute_delay(1, rand_fn=lambda: 1.0) == pytest.approx(0.625)
+
+    # Retry-After numeric seconds, HTTP-date, and max_delay_s cap.
+    assert policy.compute_delay(1, retry_after="2.5") == pytest.approx(2.5)
+    assert policy.compute_delay(1, retry_after="120") == pytest.approx(8.0)
+    assert core.parse_retry_after("Wed, 21 Oct 2015 07:28:10 GMT", now=1445412480.0) == pytest.approx(10.0)
+    assert core.parse_retry_after("not-a-date") is None
+    assert core.parse_retry_after(float("nan")) is None
+
+
+@pytest.mark.parametrize(
+    ("failure_kind", "retry_after"),
+    [
+        (429, "1.5"),
+        (500, None),
+        (502, None),
+        (503, "2"),
+        (504, None),
+        ("timeout", None),
+        ("conn_reset", None),
+    ],
+)
+def test_post_json_retries_transient_faults_and_honors_retry_after(monkeypatch, failure_kind, retry_after):
+    sleeps: list[float] = []
+    monkeypatch.setattr(core.time, "sleep", sleeps.append)
+    attempts: list[dict] = []
+
+    class _FakeResp:
+        def __init__(self, status: int, body: bytes, headers: dict[str, str] | None = None):
+            self.status = status
+            self.reason = "Err" if status >= 400 else "OK"
+            self._body = body
+            self.headers = headers or {}
+
+        def read(self) -> bytes:
+            return self._body
+
+    class _FakeConn:
+        def __init__(self, host, port=None, timeout=None):
+            self.rec = {"closed": False}
+            attempts.append(self.rec)
+
+        def request(self, method, url, body=None, headers=None):
+            if len(attempts) == 1 and failure_kind == "timeout":
+                raise TimeoutError("timed out")
+            if len(attempts) == 1 and failure_kind == "conn_reset":
+                raise ConnectionResetError("connection reset")
+
+        def getresponse(self):
+            if len(attempts) == 1 and isinstance(failure_kind, int):
+                hdrs = {"Retry-After": retry_after} if retry_after else {}
+                return _FakeResp(failure_kind, b"try again", headers=hdrs)
+            return _FakeResp(200, b'{"response": "ok"}')
+
+        def close(self):
+            self.rec["closed"] = True
+
+    monkeypatch.setattr(http.client, "HTTPConnection", _FakeConn)
+    out = runner._post_json(
+        "http://localhost:11434/api/generate",
+        {"model": "m"},
+        timeout=5.0,
+        retry_policy=RetryPolicy(max_attempts=3, base_delay_s=0.2, max_delay_s=5.0, jitter_ratio=0.0),
+    )
+
+    assert out == {"response": "ok"}
+    assert len(attempts) == 2
+    assert all(rec["closed"] for rec in attempts)
+    assert len(sleeps) == 1
+    if retry_after is not None:
+        assert sleeps[0] == pytest.approx(float(retry_after))
+    else:
+        assert sleeps[0] == pytest.approx(0.2)
+
+
+@pytest.mark.parametrize("status_code", [400, 401, 403, 404])
+def test_post_json_does_not_retry_non_transient_client_errors(monkeypatch, status_code):
+    sleeps: list[float] = []
+    monkeypatch.setattr(core.time, "sleep", sleeps.append)
+    attempts = 0
+
+    class _FakeResp:
+        def __init__(self):
+            self.status = status_code
+            self.reason = "Client Error"
+            self.headers = {"Retry-After": "1"}
+
+        def read(self) -> bytes:
+            return b"bad request"
+
+    class _FakeConn:
+        def __init__(self, host, port=None, timeout=None):
+            nonlocal attempts
+            attempts += 1
+
+        def request(self, method, url, body=None, headers=None):
+            return None
+
+        def getresponse(self):
+            return _FakeResp()
+
+        def close(self):
+            return None
+
+    monkeypatch.setattr(http.client, "HTTPConnection", _FakeConn)
+    with pytest.raises(http.client.HTTPException, match=f"HTTP {status_code}"):
+        runner._post_json("http://localhost:11434/api/generate", {"model": "m"}, timeout=5.0)
+
+    assert attempts == 1
+    assert sleeps == []
+
+
+@pytest.mark.parametrize("mod", [runner, cot_runner, rag_runner], ids=["base", "cot", "rag"])
+def test_ollama_runners_separate_transport_errors_and_exit_nonzero(monkeypatch, capsys, mod):
+    row = {"meal_description": "oatmeal bowl", "energy": 400.0, "protein": 20.0, "carb": 50.0, "fat": 10.0}
+    rows = [row] * 4
+    passing_payload = (
+        '{"reasoning": "400 kcal total", "energy": 400, "protein": 20, "carb": 50, "fat": 10}'
+        if mod is cot_runner
+        else '{"energy": 400, "protein": 20, "carb": 50, "fat": 10}'
+    )
+    outcomes: list[object] = [
+        {"response": passing_payload},
+        http.client.HTTPException("HTTP 503 Service Unavailable"),
+        {"response": passing_payload},
+        http.client.HTTPException("HTTP 429 Too Many Requests"),
+    ]
+    it = iter(outcomes)
+
+    def fake_post(url, payload, *, headers=None, timeout):
+        item = next(it)
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+    monkeypatch.setattr(mod, "_post_json", fake_post)
+    monkeypatch.setattr(mod, "load_split", lambda split, max_rows: rows)
+    if mod is rag_runner:
+        monkeypatch.setattr(mod, "retrieve_for_row", lambda desc: ([], ["oatmeal"]))
+    monkeypatch.setattr(sys, "argv", [f"{mod.__name__}.py", "--model", "local-model", "--max-rows", "4"])
+
+    assert mod.main() == 1
+    stdout = capsys.readouterr().out
+    assert "HTTP-ERROR" in stdout
+    assert "PARSE-FAIL" not in stdout
+    assert "parse rate: 100.0%  (2/2)" in stdout
+    assert "transport errors: 2" in stdout
+    axis_rates = re.findall(r"^ +(\w+) +([\d.]+%) +MAE=([\d.]+) +MAPE=([\d.]+%)$", stdout, re.MULTILINE)
+    assert len(axis_rates) == 4
+    assert all(rate == "100.0%" for _, rate, _, _ in axis_rates)
+
+
+def test_base_runner_output_refuses_to_write_http_error_into_frozen_slice(monkeypatch, tmp_path, capsys):
+    slice_file = Path(runner.__file__).with_name("eval_prompts_nutribench.csv")
+    output = tmp_path / "corrupted.json"
+    calls = 0
+
+    def fake_post(url, payload, *, headers=None, timeout):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise http.client.HTTPException("HTTP 503 Service Unavailable")
+        return {"response": '{"energy": 290, "protein": 12.33, "carb": 30, "fat": 5}'}
+
+    monkeypatch.setattr(runner, "_post_json", fake_post)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "nutribench_runner.py",
+            "--model",
+            "local-model",
+            "--slice-file",
+            str(slice_file),
+            "--output",
+            str(output),
+        ],
+    )
+
+    assert runner.main() == 1
+    assert not output.exists()
+    captured = capsys.readouterr()
+    assert "refusing to write --output" in captured.err
+    assert "transport errors: 1" in captured.out
+
+    with pytest.raises(ValueError, match="refusing to write transport error"):
+        runner._write_slice_output(
+            output,
+            model="local-model",
+            corpus=b"meal_description\n",
+            responses=[{"response": "http_error: HTTP 503 Service Unavailable", "elapsed_s": 1.0}],
+            think=None,
+        )
+    assert not output.exists()

@@ -47,6 +47,7 @@ from nutribench_core import (  # noqa: E402 -- must follow the sys.path insert a
     format_axis_summary_lines,
     format_axis_value,
     grade_row,
+    is_transport_error,
     parse_json,
 )
 from nutribench_runner import (  # noqa: E402 -- must follow the sys.path insert above
@@ -143,8 +144,12 @@ def main() -> int:
     for i, row in enumerate(rows):
         parsed, elapsed, raw = ollama_generate_cot(model=args.model, meal_description=row["meal_description"])
         if parsed is None:
-            metrics.record_parse_failure(elapsed)
-            print(f"  {i + 1:3d}/{len(rows)} PARSE-FAIL  {elapsed:5.1f}s  {raw[:80]}")
+            if is_transport_error(raw):
+                metrics.record_error()
+                print(f"  {i + 1:3d}/{len(rows)} HTTP-ERROR  {elapsed:5.1f}s  {raw[:80]}")
+            else:
+                metrics.record_parse_failure(elapsed)
+                print(f"  {i + 1:3d}/{len(rows)} PARSE-FAIL  {elapsed:5.1f}s  {raw[:80]}")
             continue
         reasoning_raw = parsed.get("reasoning")
         reasoning = reasoning_raw if isinstance(reasoning_raw, str) else ""
@@ -177,7 +182,7 @@ def main() -> int:
         print(f"  p95 latency: {p95:.1f}s")
         print(f"  mean latency: {mean_lat:.1f}s")
     print()
-    return 0
+    return 1 if metrics.error_rows > 0 else 0
 
 
 if __name__ == "__main__":

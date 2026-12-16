@@ -59,12 +59,16 @@ if str(_HERE) not in sys.path:
 
 from nutribench_core import (  # noqa: E402 -- must follow the sys.path insert above
     AXES,
+    DEFAULT_RETRY_POLICY,
     TOLERANCE,
+    RetryPolicy,
     RunMetrics,
     format_axis_summary_lines,
     format_axis_value,
     grade_row,
+    is_transport_error,
     parse_json,
+    run_with_retry,
 )
 from nutribench_core import (  # noqa: E402 -- re-exported for backward compatibility
     within_tolerance as within_tolerance,
@@ -145,14 +149,47 @@ def _validate_http_url(url: str) -> urllib.parse.ParseResult:
     return parsed
 
 
+class _HTTPStatusError(http.client.HTTPException):
+    """Non-2xx HTTP error carrying status code and optional Retry-After header."""
+
+    def __init__(self, message: str, *, status_code: int, retry_after: str | None = None) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.retry_after = retry_after
+
+
+def _extract_retry_after(resp: object) -> str | None:
+    headers = getattr(resp, "headers", None)
+    if headers is not None and hasattr(headers, "get"):
+        return headers.get("Retry-After")
+    getheader = getattr(resp, "getheader", None)
+    if callable(getheader):
+        return getheader("Retry-After")
+    return None
+
+
+def _is_retryable_http_client_error(
+    exc: Exception,
+    policy: RetryPolicy,
+) -> tuple[bool, str | float | int | None]:
+    if isinstance(exc, _HTTPStatusError):
+        if policy.is_retryable_status(exc.status_code):
+            return True, exc.retry_after
+        return False, None
+    if isinstance(exc, (TimeoutError, ConnectionError, OSError, http.client.HTTPException)):
+        return True, None
+    return False, None
+
+
 def _post_json(
     url: str,
     payload: dict,
     *,
     headers: dict[str, str] | None = None,
     timeout: float,
+    retry_policy: RetryPolicy = DEFAULT_RETRY_POLICY,
 ) -> dict:
-    """POST JSON to a validated http(s) URL using stdlib http.client."""
+    """POST JSON to a validated http(s) URL using stdlib http.client with bounded retry."""
     parsed = _validate_http_url(url)
     target = parsed.path or "/"
     if parsed.params:
@@ -164,19 +201,40 @@ def _post_json(
         req_headers.update(headers)
     body = json.dumps(payload).encode("utf-8")
     conn_cls = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
-    conn = conn_cls(parsed.hostname, parsed.port, timeout=timeout)
-    try:
-        conn.request("POST", target, body=body, headers=req_headers)
-        resp = conn.getresponse()
-        raw_body = resp.read()
-        if not (200 <= resp.status < 300):
-            detail = raw_body.decode("utf-8", errors="replace").strip()
-            msg = f"HTTP {resp.status} {resp.reason}".strip()
-            if detail:
-                msg = f"{msg}: {detail[:200]}"
-            raise http.client.HTTPException(msg)
-    finally:
-        conn.close()
+
+    def _attempt() -> bytes:
+        conn = conn_cls(parsed.hostname, parsed.port, timeout=timeout)
+        try:
+            conn.request("POST", target, body=body, headers=req_headers)
+            resp = conn.getresponse()
+            raw_body = resp.read()
+            if not (200 <= resp.status < 300):
+                detail = raw_body.decode("utf-8", errors="replace").strip()
+                msg = f"HTTP {resp.status} {resp.reason}".strip()
+                if detail:
+                    msg = f"{msg}: {detail[:200]}"
+                raise _HTTPStatusError(
+                    msg,
+                    status_code=resp.status,
+                    retry_after=_extract_retry_after(resp),
+                )
+            return raw_body
+        finally:
+            conn.close()
+
+    raw_body = run_with_retry(
+        _attempt,
+        is_retryable=lambda exc: _is_retryable_http_client_error(exc, retry_policy),
+        policy=retry_policy,
+        on_retry=lambda attempt, exc, delay: log.warning(
+            "HTTP POST transient error (%s) on attempt %d/%d: %s; retrying in %.2fs",
+            target,
+            attempt,
+            retry_policy.max_attempts,
+            exc,
+            delay,
+        ),
+    )
     return json.loads(raw_body.decode("utf-8"))
 
 
@@ -270,6 +328,8 @@ def _write_slice_output(
     responses: list[dict],
     think: bool | None,
 ) -> None:
+    if any(is_transport_error(entry.get("response")) for entry in responses):
+        raise ValueError("refusing to write transport error into frozen slice output")
     record = {
         "model": model,
         "corpus_sha256": hashlib.sha256(corpus).hexdigest(),
@@ -310,12 +370,18 @@ def main() -> int:
         parsed, elapsed, raw = ollama_generate_nb(
             model=args.model, meal_description=row["meal_description"], think=args.think
         )
+        if parsed is None:
+            if is_transport_error(raw):
+                metrics.record_error()
+                print(f"  {i + 1:3d}/{len(rows)} HTTP-ERROR  {elapsed:5.1f}s  {raw[:80]}")
+            else:
+                if args.output:
+                    responses.append({"response": raw, "elapsed_s": elapsed})
+                metrics.record_parse_failure(elapsed)
+                print(f"  {i + 1:3d}/{len(rows)} PARSE-FAIL  {elapsed:5.1f}s  {raw[:80]}")
+            continue
         if args.output:
             responses.append({"response": raw, "elapsed_s": elapsed})
-        if parsed is None:
-            metrics.record_parse_failure(elapsed)
-            print(f"  {i + 1:3d}/{len(rows)} PARSE-FAIL  {elapsed:5.1f}s  {raw[:80]}")
-            continue
         row_grade = grade_row(row, parsed, tol=TOLERANCE)
         metrics.record_row(row_grade, elapsed)
         line_status = [f"{axis[0]}={'ok' if row_grade.axes[axis].passed else 'X'}" for axis in AXES]
@@ -340,14 +406,20 @@ def main() -> int:
         print(f"  mean latency: {mean_lat:.1f}s")
     print()
     if args.output:
-        _write_slice_output(
-            args.output,
-            model=args.model,
-            corpus=corpus,
-            responses=responses,
-            think=args.think,
-        )
-    return 0
+        if metrics.error_rows > 0:
+            print(
+                f"ERROR: refusing to write --output {args.output}: {metrics.error_rows} transport error(s) occurred",
+                file=sys.stderr,
+            )
+        else:
+            _write_slice_output(
+                args.output,
+                model=args.model,
+                corpus=corpus,
+                responses=responses,
+                think=args.think,
+            )
+    return 1 if metrics.error_rows > 0 else 0
 
 
 if __name__ == "__main__":
