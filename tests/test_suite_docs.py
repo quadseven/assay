@@ -406,6 +406,15 @@ def test_suite_scripts_ast_parity_with_readmes():
     assert not errors, "Suite script AST parity drift:\n- " + "\n- ".join(errors)
 
 
+def test_review_quality_readme_documents_runner_flags():
+    readme = (ROOT / "suites" / "review_quality" / "README.md").read_text(encoding="utf-8")
+    expected_flags = ("--timeout", "--system-file", "--gh-workers", "--no-cache")
+    missing = [flag for flag in expected_flags if flag not in readme]
+    assert not missing, "suites/review_quality/README.md is missing rq_runner.py CLI flag(s): " + ", ".join(
+        missing
+    )
+
+
 # ---------------------------------------------------------------------------
 # Synthetic unit tests
 # ---------------------------------------------------------------------------
