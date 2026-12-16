@@ -29,7 +29,7 @@ _SUITES_README_ROW_RE = re.compile(r"^\|\s*\[`([A-Za-z0-9_]+)/`\]\(\1/(?:README\
 
 
 def _extract_section(markdown: str, heading: str) -> str:
-    """Return the body under `## <heading>`, ignoring fenced code blocks."""
+    """Return the verbatim body under `## <heading>`, ignoring `## ` headings inside fenced code blocks."""
     return extract_sections(markdown).get(heading, "")
 
 

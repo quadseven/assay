@@ -364,7 +364,13 @@ def strip_fenced_blocks(text: str) -> str:
 
 
 def extract_sections(text: str) -> dict[str, str]:
-    """Map each `## ` heading to the body under it, skipping fenced code blocks."""
+    """Map each `## ` heading to its verbatim body (including fenced code blocks).
+
+    Fence state is tracked only so `## ` lines inside fenced code blocks are
+    not treated as section headings; callers (such as Mermaid fence checks and
+    CI command checks) expect fenced code blocks and their delimiter lines to
+    remain intact in the returned section body.
+    """
     out: dict[str, list[str]] = {}
     current: str | None = None
     fenced = False

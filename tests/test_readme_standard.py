@@ -309,6 +309,30 @@ class ReadmeStandardTest(unittest.TestCase):
                 [],
             )
 
+    def test_extract_sections_preserves_fenced_blocks_and_ignores_fenced_headings(self):
+        md = (
+            "# Title\n\n"
+            "## How it works\n\n"
+            "```mermaid\n"
+            "graph LR\n"
+            "  A --> B\n"
+            "```\n\n"
+            "```bash\n"
+            "## Not a section heading\n"
+            "echo hi\n"
+            "```\n\n"
+            "After fence.\n\n"
+            "## Next\n\n"
+            "Next body.\n"
+        )
+        sections = extract_sections(md)
+        self.assertEqual(list(sections), ["How it works", "Next"])
+        body = sections["How it works"]
+        self.assertEqual(body.count("```mermaid"), 1)
+        self.assertIn("```bash\n## Not a section heading\necho hi\n```", body)
+        self.assertIn("After fence.", body)
+        self.assertEqual(sections["Next"].strip(), "Next body.")
+
     def test_scoreboard_walkthrough_paths_follow_its_directory_changes(self):
         errors = _find_walkthrough_path_errors(self.text, ROOT)
         self.assertEqual(errors, [], "\n".join(errors))
