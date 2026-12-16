@@ -7,9 +7,11 @@ scanner that drops such a file prints CLEAN over whatever else the file holds.
 
 from __future__ import annotations
 
+import errno
 import io
 import os
 import re
+import stat
 import subprocess
 import sys
 import tempfile
@@ -45,7 +47,7 @@ class ScanTreeReadsEveryFile(unittest.TestCase):
     def test_a_file_that_cannot_be_read_is_a_finding(self):
         (self.root / "notes.txt").write_text("nothing here\n", encoding="utf-8")
 
-        with mock.patch.object(Path, "read_bytes", side_effect=PermissionError("denied")):
+        with mock.patch.object(leakscan, "_read_contained_bytes", side_effect=PermissionError("denied")):
             findings = leakscan.scan_tree(self.root, leakscan.PATTERNS)
 
         self.assertEqual([("unreadable-file", "notes.txt", 0, "PermissionError")], findings)
@@ -200,7 +202,7 @@ class ScopedSelfExemption(unittest.TestCase):
         original_bytes = leakscan.SELF_PATH.read_bytes()
         appended = original_bytes + f"\n# leaked {CONTROL}\n".encode()
         expected_line = len(appended.decode("utf-8").splitlines())
-        with mock.patch.object(Path, "read_bytes", return_value=appended):
+        with mock.patch.object(leakscan, "_read_contained_bytes", return_value=appended):
             findings = leakscan.scan_tree(leakscan.SELF_PATH, leakscan.PATTERNS)
 
         self.assertIn(("rfc1918-ip", leakscan.SELF_PATH.name, expected_line), [f[:3] for f in findings])
@@ -508,6 +510,235 @@ class PatternAnchorsAndParity(unittest.TestCase):
 
         self.assertEqual([], findings)
         self.assertEqual(1, confirm_spy.call_count)
+
+
+class SymlinkRejectionAndContainment(unittest.TestCase):
+    """Symlinks must never be followed or read; scan_tree fails closed instead."""
+
+    def setUp(self):
+        self._dir = tempfile.TemporaryDirectory()
+        self.base = Path(self._dir.name)
+        self.repo = self.base / "repo"
+        self.repo.mkdir()
+        self.canary_value = "inert_canary_value_123456"
+        self.canary_line = "api_" + f"key = '{self.canary_value}'\n"
+        self.outside = self.base / "outside_canary.txt"
+        self.outside.write_text(self.canary_line, encoding="utf-8")
+
+    def tearDown(self):
+        self._dir.cleanup()
+
+    def _run_cli(self, *argv: str) -> tuple[int | str | None, str]:
+        out = io.StringIO()
+        env = {k: v for k, v in os.environ.items() if k != "LEAKSCAN_TERMS"}
+        with (
+            mock.patch.dict(os.environ, env, clear=True),
+            mock.patch.object(leakscan, "TERMS_DEFAULT", self.base / "absent.txt"),
+            mock.patch.object(sys, "argv", ["leakscan.py", *argv]),
+            redirect_stdout(out),
+            redirect_stderr(io.StringIO()),
+        ):
+            try:
+                code = leakscan.main()
+            except SystemExit as stop:
+                code = stop.code
+        return code, out.getvalue()
+
+    def test_tracked_symlink_outside_root_is_rejected_without_reading_target(self):
+        subprocess.run(["git", "-C", str(self.repo), "init", "-q"], check=True)
+        link = self.repo / "canary-link.txt"
+        link.symlink_to("../outside_canary.txt")
+        subprocess.run(["git", "-C", str(self.repo), "add", "canary-link.txt"], check=True)
+
+        findings = leakscan.scan_tree(self.repo, leakscan.PATTERNS)
+        self.assertEqual(
+            [(leakscan.SYMLINK_NOT_SCANNED, "canary-link.txt", 0, "symlink not followed")], findings
+        )
+
+        code, out = self._run_cli(str(self.repo))
+        self.assertEqual(1, code)
+        self.assertIn(leakscan.SYMLINK_NOT_SCANNED, out)
+        self.assertNotIn(self.canary_value, out)
+        self.assertNotIn("CLEAN", out)
+
+    def test_untracked_symlink_outside_root_is_rejected_without_reading_target(self):
+        subprocess.run(["git", "-C", str(self.repo), "init", "-q"], check=True)
+        (self.repo / "untracked-link.txt").symlink_to(self.outside)
+
+        findings = leakscan.scan_tree(self.repo, leakscan.PATTERNS)
+        self.assertEqual(
+            [(leakscan.SYMLINK_NOT_SCANNED, "untracked-link.txt", 0, "symlink not followed")],
+            findings,
+        )
+
+        code, out = self._run_cli(str(self.repo))
+        self.assertEqual(1, code)
+        self.assertNotIn(self.canary_value, out)
+
+    def test_symlink_to_git_config_is_rejected_without_reading_target(self):
+        subprocess.run(["git", "-C", str(self.repo), "init", "-q"], check=True)
+        git_cfg = self.repo / ".git" / "config"
+        git_cfg.write_text(git_cfg.read_text(encoding="utf-8") + f"\n# {self.canary_line}", encoding="utf-8")
+        (self.repo / "git-cfg-link.txt").symlink_to(".git/config")
+        subprocess.run(["git", "-C", str(self.repo), "add", "git-cfg-link.txt"], check=True)
+
+        findings = leakscan.scan_tree(self.repo, leakscan.PATTERNS)
+        self.assertEqual(
+            [(leakscan.SYMLINK_NOT_SCANNED, "git-cfg-link.txt", 0, "symlink not followed")],
+            findings,
+        )
+
+        code, out = self._run_cli(str(self.repo))
+        self.assertEqual(1, code)
+        self.assertNotIn(self.canary_value, out)
+
+    def test_intermediate_directory_symlink_is_rejected(self):
+        outside_dir = self.base / "outside_dir"
+        outside_dir.mkdir()
+        (outside_dir / "nested.txt").write_text(self.canary_line, encoding="utf-8")
+        (self.repo / "dir-link").symlink_to(outside_dir)
+
+        findings = leakscan.scan_tree(self.repo, leakscan.PATTERNS)
+        self.assertEqual([(leakscan.SYMLINK_NOT_SCANNED, "dir-link", 0, "symlink not followed")], findings)
+
+        nested_candidate = self.repo / "dir-link" / "nested.txt"
+        with mock.patch.object(leakscan, "_candidate_files", return_value=[nested_candidate]):
+            nested_findings = leakscan.scan_tree(self.repo, leakscan.PATTERNS)
+        self.assertEqual(
+            [(leakscan.SYMLINK_NOT_SCANNED, str(Path("dir-link") / "nested.txt"), 0, "symlink not followed")],
+            nested_findings,
+        )
+
+    def test_symlink_passed_directly_as_root_is_rejected(self):
+        root_link = self.base / "root-link.txt"
+        root_link.symlink_to(self.outside)
+
+        findings = leakscan.scan_tree(root_link, leakscan.PATTERNS)
+        self.assertEqual(
+            [(leakscan.SYMLINK_NOT_SCANNED, "root-link.txt", 0, "symlink not followed")], findings
+        )
+
+        code, out = self._run_cli(str(root_link))
+        self.assertEqual(1, code)
+        self.assertIn(leakscan.SYMLINK_NOT_SCANNED, out)
+        self.assertNotIn(self.canary_value, out)
+        self.assertNotIn("CLEAN", out)
+
+    def test_dir_fd_fallback_and_fd_cleanup_on_error(self):
+        sample = self.repo / "plain.txt"
+        sample.write_text("clean example.com 192.0.2.1\n", encoding="utf-8")
+
+        with mock.patch.object(os, "supports_dir_fd", set()):
+            data = leakscan._read_contained_bytes(self.repo.resolve(), ("plain.txt",))
+        self.assertEqual(b"clean example.com 192.0.2.1\n", data)
+
+        fake_fd = 99
+        fake_stat = mock.Mock(st_mode=stat.S_IFIFO)
+        with (
+            mock.patch.object(os, "fstat", return_value=fake_stat),
+            mock.patch.object(os, "close") as close_mock,
+        ):
+            self.assertIsNone(leakscan._read_fd_bytes(fake_fd))
+        close_mock.assert_called_once_with(fake_fd)
+
+        eloop = OSError(errno.ELOOP, "Too many levels of symbolic links")
+        with mock.patch.object(leakscan, "_read_contained_bytes", side_effect=eloop):
+            findings = leakscan.scan_tree(self.repo, leakscan.PATTERNS)
+        self.assertEqual([(leakscan.SYMLINK_NOT_SCANNED, "plain.txt", 0, "symlink not followed")], findings)
+
+
+class RedactedStdoutOutput(unittest.TestCase):
+    """CLI stdout must mask matched spans so raw values are never echoed."""
+
+    def setUp(self):
+        self._dir = tempfile.TemporaryDirectory()
+        self.root = Path(self._dir.name)
+
+    def tearDown(self):
+        self._dir.cleanup()
+
+    def _run_cli(self, *argv: str) -> tuple[int | str | None, str]:
+        out = io.StringIO()
+        env = {k: v for k, v in os.environ.items() if k != "LEAKSCAN_TERMS"}
+        with (
+            mock.patch.dict(os.environ, env, clear=True),
+            mock.patch.object(leakscan, "TERMS_DEFAULT", self.root / "absent.txt"),
+            mock.patch.object(sys, "argv", ["leakscan.py", *argv]),
+            redirect_stdout(out),
+            redirect_stderr(io.StringIO()),
+        ):
+            try:
+                code = leakscan.main()
+            except SystemExit as stop:
+                code = stop.code
+        return code, out.getvalue()
+
+    def test_stdout_redacts_matched_builtin_and_multi_pattern_lines(self):
+        canary_literal = "api_" + "key = 'inert_canary_value_123456'"
+        canary_ip = CONTROLS["rfc1918-ip"]
+        (self.root / "sample.txt").write_text(
+            f"prefix {canary_ip} and {canary_literal} suffix\n",
+            encoding="utf-8",
+        )
+
+        code, out = self._run_cli(str(self.root))
+        self.assertEqual(1, code)
+        self.assertIn(leakscan.REDACTED, out)
+        self.assertNotIn(canary_literal, out)
+        self.assertNotIn(canary_ip, out)
+        self.assertIn("sample.txt:1:", out)
+
+    def test_stdout_redacts_local_terms_and_long_line_boundary_matches(self):
+        first_needle = "Synthetic-Redact-Needle"
+        second_needle = "Other-Local-Marker"
+        terms_file = self.root / "terms.txt"
+        terms_file.write_text(f"{first_needle}\n{second_needle}\n", encoding="utf-8")
+
+        canary_literal = "api_" + "key = 'inert_canary_value_123456'"
+        padded_line = ("x" * 150) + " " + canary_literal + "\n"
+        scan_dir = self.root / "target"
+        scan_dir.mkdir()
+        (scan_dir / "long.txt").write_text(
+            f"hit {first_needle.upper()} and {second_needle.lower()} here\n{padded_line}",
+            encoding="utf-8",
+        )
+
+        code, out = self._run_cli("--terms", str(terms_file), str(scan_dir))
+        self.assertEqual(1, code)
+        self.assertIn(leakscan.REDACTED, out)
+        self.assertIn("### local-term[#1]", out)
+        self.assertIn("### local-term[#2]", out)
+        for term in (first_needle, second_needle):
+            self.assertNotIn(term, out)
+            self.assertNotIn(term.lower(), out)
+            self.assertNotIn(term.upper(), out)
+            self.assertNotIn(term.lower(), out.lower())
+        self.assertNotIn(canary_literal, out)
+        self.assertNotIn(canary_literal[:14], out)
+
+    def test_redact_line_preserves_ordinary_text_and_non_matching_surrounding_text(self):
+        local_pattern = (
+            "local-term[synthetic-redact-needle]",
+            r"(?i)" + re.escape("synthetic-redact-needle"),
+            "synthetic-redact-needle",
+        )
+        plan, _ = leakscan._build_scan_plan(leakscan.PATTERNS + [local_pattern], None)
+        lazy_local_rx: dict[int, re.Pattern[str]] = {}
+
+        ordinary_lines = [
+            "plain prose without findings",
+            "status: ok | host=example.com | addr=192.0.2.1",
+            "a | b : c/d (example.com) [192.0.2.1]",
+        ]
+        for line in ordinary_lines:
+            self.assertEqual(line, leakscan._redact_line(line, plan, lazy_local_rx))
+
+        canary_ip = CONTROLS["rfc1918-ip"]
+        mixed_line = f"note: host=example.com | addr={canary_ip} | fallback=192.0.2.1"
+        self.assertEqual(
+            f"note: host=example.com | addr={leakscan.REDACTED} | fallback=192.0.2.1",
+            leakscan._redact_line(mixed_line, plan, lazy_local_rx),
+        )
 
 
 if __name__ == "__main__":
