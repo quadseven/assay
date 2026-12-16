@@ -8,11 +8,14 @@ checkout.
 
 from __future__ import annotations
 
+import argparse
 import gc
 import http.client
 import json
 import logging
 import os
+import re
+import subprocess
 import threading
 import time
 import warnings
@@ -1130,3 +1133,115 @@ def test_collect_roots_and_read_contained_text_minimize_open_and_resolve_calls(t
     resolve_calls = 0
     assert fs_paths.read_contained_text(root, target) == "rule\n"
     assert resolve_calls == 2
+
+
+def test_forbid_fails_when_zero_files_match():
+    index = _index(_file("fleet", "RULES.md", "No forbidden text here.\n"))
+    result = fs_grade.grade_case(
+        {
+            "id": "x",
+            "title": "x",
+            "checks": [{"kind": "forbid", "path": "MISSING.md", "pattern": "forbidden"}],
+        },
+        index,
+    )
+    assert not result.ok
+    assert result.checks[0].kind == "forbid"
+    assert "no file matches" in result.checks[0].detail
+
+
+def test_baseline_regression_exits_zero_without_check_and_one_with_check(tmp_path, capsys):
+    root = tmp_path / "fleet"
+    root.mkdir()
+    (root / "RULES.md").write_text("nothing useful\n", encoding="utf-8")
+    baseline = tmp_path / "baseline.json"
+    baseline.write_text(
+        json.dumps({"version": 1, "min_cases": 1, "pass_rate": 1.0, "cases": {"bot-identity": True}}) + "\n",
+        encoding="utf-8",
+    )
+    argv = [
+        "--root",
+        str(root),
+        "--only",
+        "bot-identity",
+        "--baseline",
+        str(baseline),
+        "--min-cases",
+        "1",
+    ]
+    assert fs_runner.main(argv) == 0
+    assert "REGRESSION" in capsys.readouterr().err
+
+    assert fs_runner.main([*argv, "--check"]) == 1
+    assert "REGRESSION" in capsys.readouterr().err
+
+
+def test_journal_cmd_skips_jsonl_on_success_and_falls_back_when_unset_or_failed(
+    tmp_path, monkeypatch, capsys
+):
+    results_dir = tmp_path / "results"
+    jsonl = results_dir / "fleet_scorecard.jsonl"
+    monkeypatch.setattr(fs_runner, "RESULTS", results_dir)
+    case_results = [fs_grade.CaseResult(id="a", title="a")]
+
+    calls: list[list[str]] = []
+
+    def fake_run(argv, check=False):
+        calls.append(list(argv))
+        if argv[0] == "fail-journal":
+            raise subprocess.CalledProcessError(1, argv)
+        return subprocess.CompletedProcess(argv, 0)
+
+    monkeypatch.setattr(fs_runner.subprocess, "run", fake_run)
+
+    # Succeeding --journal-cmd returns early without writing fleet_scorecard.jsonl.
+    fs_runner.journal(fs_runner.parse_args(["--journal", "--journal-cmd", "wow-journal"]), case_results)
+    assert len(calls) == 1 and calls[0][:2] == ["wow-journal", "Fleet Scorecard"]
+    assert not jsonl.exists()
+
+    # Failing --journal-cmd falls back to appending to fleet_scorecard.jsonl.
+    fs_runner.journal(fs_runner.parse_args(["--journal", "--journal-cmd", "fail-journal"]), case_results)
+    assert "journal command failed" in capsys.readouterr().err
+    assert len(jsonl.read_text(encoding="utf-8").splitlines()) == 1
+
+    # Unset --journal-cmd writes directly to fleet_scorecard.jsonl.
+    fs_runner.journal(fs_runner.parse_args(["--journal"]), case_results)
+    assert len(jsonl.read_text(encoding="utf-8").splitlines()) == 2
+
+
+def _runner_cli_flags(monkeypatch: pytest.MonkeyPatch) -> set[str]:
+    """Inspect public CLI flags registered in fs_runner.parse_args."""
+    captured: list[argparse.ArgumentParser] = []
+
+    def _capture(
+        self: argparse.ArgumentParser,
+        args: list[str] | None = None,
+        namespace: argparse.Namespace | None = None,
+    ) -> argparse.Namespace:
+        captured.append(self)
+        return argparse.Namespace()
+
+    monkeypatch.setattr(argparse.ArgumentParser, "parse_args", _capture)
+    fs_runner.parse_args([])
+    assert len(captured) == 1
+    return {
+        opt for action in captured[0]._actions for opt in action.option_strings if opt not in ("-h", "--help")
+    }
+
+
+def _missing_runner_cli_docs(readme_text: str, flags: set[str]) -> list[str]:
+    static_doc = readme_text.split("## The behaviour arm", 1)[0]
+    return sorted(
+        flag for flag in flags if not re.search(rf"(?<![\w-]){re.escape(flag)}(?![\w-])", static_doc)
+    )
+
+
+def test_readme_documents_fs_runner_cli_flags(monkeypatch):
+    flags = _runner_cli_flags(monkeypatch)
+    assert {"--root", "--check", "--min-cases", "--only", "--journal-cmd", "--engine-timeout"} <= flags
+    readme = (SUITE / "README.md").read_text(encoding="utf-8")
+    missing = _missing_runner_cli_docs(readme, flags)
+    assert not missing, f"undocumented fs_runner flags: {missing}"
+    # Guard against false passes: removing a tracked flag must be detected.
+    without_min_cases = re.sub(r"(?<![\w-])--min-cases(?![\w-])", "--removed", readme)
+    assert "--min-cases" in _missing_runner_cli_docs(without_min_cases, flags)

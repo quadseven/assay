@@ -1378,8 +1378,10 @@ def test_start_returns_none_and_kills_process_group_on_timeout(tmp_path):
 KEY_OPERATOR_FLAGS = frozenset({"--full", "--jobs", "--samples", "--base", "--head", "--gate", "--head-sha"})
 
 
-def _behave_cli_surface(monkeypatch: pytest.MonkeyPatch) -> tuple[set[str], set[str]]:
-    """Inspect subcommands and public flags registered in fs_behave.parse_args."""
+def _behave_cli_surface(
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[set[str], set[str], dict[str, set[str]]]:
+    """Inspect subcommands, public flags, and required positionals in fs_behave.parse_args."""
     captured: list[argparse.ArgumentParser] = []
 
     def _capture(
@@ -1404,12 +1406,24 @@ def _behave_cli_surface(monkeypatch: pytest.MonkeyPatch) -> tuple[set[str], set[
         for opt in action.option_strings
         if opt not in ("-h", "--help")
     }
-    return subcommands, flags
+    positionals: dict[str, set[str]] = {}
+    for cmd, subparser in sub_action.choices.items():
+        req_pos = {
+            action.dest
+            for action in subparser._actions
+            if not action.option_strings and action.nargs not in ("?", "*")
+        }
+        if req_pos:
+            positionals[cmd] = req_pos
+    return subcommands, flags, positionals
 
 
 def _missing_cli_docs(
-    readme_text: str, subcommands: set[str], flags: set[str]
-) -> tuple[list[str], list[str]]:
+    readme_text: str,
+    subcommands: set[str],
+    flags: set[str],
+    positionals: dict[str, set[str]],
+) -> tuple[list[str], list[str], list[str]]:
     section_start = readme_text.index("## The behaviour arm")
     section_end = readme_text.index("## What these numbers are not", section_start)
     behave_doc = readme_text[section_start:section_end]
@@ -1421,18 +1435,35 @@ def _missing_cli_docs(
     missing_flags = sorted(
         flag for flag in flags if not re.search(rf"(?<![\w-]){re.escape(flag)}(?![\w-])", behave_doc)
     )
-    return missing_subcommands, missing_flags
+    missing_positionals: list[str] = []
+    for cmd, req_pos in sorted(positionals.items()):
+        row_match = re.search(rf"^\|\s*`{re.escape(cmd)}`\s*\|.*$", behave_doc, re.MULTILINE)
+        row_text = row_match.group(0) if row_match else ""
+        for arg in sorted(req_pos):
+            if not re.search(rf"`{re.escape(arg)}`", row_text):
+                missing_positionals.append(f"{cmd} {arg}")
+    return missing_subcommands, missing_flags, missing_positionals
 
 
 def test_readme_documents_cli_subcommands_and_flags(monkeypatch):
-    subcommands, flags = _behave_cli_surface(monkeypatch)
+    subcommands, flags, positionals = _behave_cli_surface(monkeypatch)
     assert KEY_OPERATOR_FLAGS <= flags
+    assert "rule" in positionals.get("knockout", set())
     readme = (HERE / "suites" / "fleet_steering" / "README.md").read_text(encoding="utf-8")
-    missing_subcommands, missing_flags = _missing_cli_docs(readme, subcommands, flags)
+    missing_subcommands, missing_flags, missing_positionals = _missing_cli_docs(
+        readme, subcommands, flags, positionals
+    )
     assert not missing_subcommands, f"undocumented fs_behave subcommands: {missing_subcommands}"
     assert not missing_flags, f"undocumented fs_behave flags: {missing_flags}"
-    # Guard against false passes: removing a tracked flag or subcommand must be detected.
+    assert not missing_positionals, f"undocumented fs_behave positional args: {missing_positionals}"
+    # Guard against false passes: removing a tracked flag, subcommand, or positional must be detected.
     without_head = re.sub(r"(?<![\w-])--head(?![\w-])", "--removed", readme)
-    assert "--head" in _missing_cli_docs(without_head, subcommands, flags)[1]
+    assert "--head" in _missing_cli_docs(without_head, subcommands, flags, positionals)[1]
     without_compare = re.sub(r"(?:fs_behave\.py\s+compare\b|`compare`)", "removed", readme)
-    assert "compare" in _missing_cli_docs(without_compare, subcommands, flags)[0]
+    assert "compare" in _missing_cli_docs(without_compare, subcommands, flags, positionals)[0]
+    without_rule = re.sub(
+        r"(\|\s*`knockout`\s*\|[^\n]*)`rule`",
+        r"\1removed",
+        readme,
+    )
+    assert "knockout rule" in _missing_cli_docs(without_rule, subcommands, flags, positionals)[2]
