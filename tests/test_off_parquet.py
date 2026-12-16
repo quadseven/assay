@@ -998,8 +998,17 @@ def test_multilanguage_matching_and_unit_separator_isolation(monkeypatch, tmp_pa
 
 def test_escape_fts5_phrase_preserves_ordinary_text_and_escapes_quotes():
     """Ordinary text and non-quote punctuation pass through unchanged inside FTS5 quotes."""
-    assert off_parquet._escape_fts5_phrase("organic brown sugar") == '"organic brown sugar"'
-    assert off_parquet._escape_fts5_phrase("omega-3 | fish: oil (raw)") == '"omega-3 | fish: oil (raw)"'
+    for plain in (
+        "rolled oats",
+        "bar|baz",
+        "whole wheat",
+        "organic brown sugar",
+        "omega-3 | fish: oil (raw)",
+    ):
+        escaped = off_parquet._escape_fts5_phrase(plain)
+        assert escaped == f'"{plain}"'
+        assert escaped[1:-1] == plain
+    assert off_parquet._escape_fts5_phrase('12" pizza') == '"12"" pizza"'
     assert off_parquet._escape_fts5_phrase('chef "gold" sauce') == '"chef ""gold"" sauce"'
 
 
@@ -1014,7 +1023,10 @@ def test_batch_query_uses_sqlite_fts5_sidecar_and_handles_large_batches(monkeypa
     monkeypatch.setattr(off_parquet, "_connection", lambda: counting_con)
     monkeypatch.delenv("OFF_INDEX_PATH", raising=False)
 
-    queries = ["broccoli", "carrots", "brown sugar"] + [f"nonexistent_item_{i:03d}" for i in range(60)]
+    special_misses = ['12" pizza', "bar|baz", "a+b[c](d)*", "NOT spice OR mild"]
+    padding_misses = [f"nonexistent_item_{i:03d}" for i in range(250)]
+    queries = ["broccoli", "carrots", "brown sugar", *special_misses, *padding_misses]
+    assert sum(len(q) for q in queries) > 4096
     try:
         expected = {q: off_parquet.search(q, k=4) for q in ("broccoli", "carrots", "brown sugar")}
         assert counting_con.execute_count == 1
@@ -1023,7 +1035,8 @@ def test_batch_query_uses_sqlite_fts5_sidecar_and_handles_large_batches(monkeypa
         batched = off_parquet.search_many(queries, k=4)
         assert counting_con.execute_count == 1
         assert {q: batched[q] for q in expected} == expected
-        assert all(batched[f"nonexistent_item_{i:03d}"] == [] for i in range(60))
+        assert all(batched[q.strip().lower()] == [] for q in special_misses)
+        assert all(batched[q] == [] for q in padding_misses)
     finally:
         real_con.close()
 
