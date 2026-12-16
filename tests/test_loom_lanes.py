@@ -835,6 +835,59 @@ class TestCollectorPhaseOverlap(unittest.TestCase):
         self.assertLessEqual(par_state["peak"], 4)
         self.assertEqual(par_result, seq_result)
 
+    def test_collect_repo_releases_semaphore_during_retry_sleep(self):
+        completed = lanes_collect.subprocess.CompletedProcess
+        lock = threading.Lock()
+        state = {"active": 0, "peak": 0, "pr_attempts": 0}
+        other_ran = threading.Event()
+
+        def fake_run(cmd, capture_output=True, text=True, timeout=None):
+            with lock:
+                state["active"] += 1
+                state["peak"] = max(state["peak"], state["active"])
+            try:
+                sub = tuple(cmd[1:3])
+                if sub == ("repo", "view"):
+                    return completed(cmd, 0, json.dumps({"isPrivate": False}), "")
+                if sub == ("pr", "list"):
+                    with lock:
+                        state["pr_attempts"] += 1
+                        first_try = state["pr_attempts"] == 1
+                    if first_try:
+                        return completed(cmd, 1, "", "HTTP 503 Service Unavailable")
+                    return completed(cmd, 0, "[]", "")
+                if sub == ("issue", "list"):
+                    other_ran.set()
+                    return completed(cmd, 0, "[]", "")
+                raise AssertionError(f"unexpected cmd: {cmd}")
+            finally:
+                with lock:
+                    state["active"] -= 1
+
+        def fake_sleep(_delay: float) -> None:
+            self.assertTrue(
+                other_ran.wait(timeout=2.0),
+                "semaphore permit remained held across retry sleep",
+            )
+
+        sem = threading.Semaphore(1)
+        with (
+            patch.object(lanes_collect.subprocess, "run", side_effect=fake_run),
+            patch.object(lanes_collect.time, "sleep", side_effect=fake_sleep),
+        ):
+            result = lanes_collect.collect_repo(
+                "example/widgets",
+                "2026-10-05T00:00:00Z",
+                "grug-tribe[bot]",
+                gh_workers=2,
+                semaphore=sem,
+            )
+
+        self.assertTrue(other_ran.is_set())
+        self.assertEqual(state["peak"], 1)
+        self.assertEqual(state["pr_attempts"], 2)
+        self.assertEqual(result["prs"], [])
+
 
 class TestDocumentationAlignment(unittest.TestCase):
     def test_readme_documents_cli_flags(self):

@@ -28,6 +28,7 @@ import hashlib
 import json
 import re
 import sys
+import threading
 from pathlib import Path
 
 import prr_diff
@@ -62,13 +63,21 @@ class CorpusDrift(RuntimeError):
     """cases.json no longer matches the digest recorded beside it."""
 
 
-def gh(*args: str, attempts: int = gh_client.DEFAULT_ATTEMPTS) -> str:
+def gh(
+    *args: str,
+    attempts: int = gh_client.DEFAULT_ATTEMPTS,
+    semaphore: threading.Semaphore | None = None,
+) -> str:
     """Run `gh`; retry transport faults, 5xx, truncated JSON, and rate limits."""
-    return gh_client.gh(*args, attempts=attempts)
+    return gh_client.gh(*args, attempts=attempts, semaphore=semaphore)
 
 
-def gh_json(*args: str, attempts: int = gh_client.DEFAULT_ATTEMPTS):
-    return gh_client.gh_json(*args, attempts=attempts)
+def gh_json(
+    *args: str,
+    attempts: int = gh_client.DEFAULT_ATTEMPTS,
+    semaphore: threading.Semaphore | None = None,
+):
+    return gh_client.gh_json(*args, attempts=attempts, semaphore=semaphore)
 
 
 def is_private(repo: str) -> bool:
