@@ -567,6 +567,7 @@ def test_run_rejects_non_positive_concurrency():
 
 def test_run_warmup_reuses_single_client_and_completes_before_scored_calls(monkeypatch):
     import asyncio
+    import itertools
 
     import httpx
     import rq_runner
@@ -583,26 +584,25 @@ def test_run_warmup_reuses_single_client_and_completes_before_scored_calls(monke
     cases = [rq_corpus.build_case("sql_injection", "10k"), rq_corpus.build_case("lock_leak", "10k")]
     probe_diff = rq_corpus.build_case("off_by_one", "10k").diff
 
-    events: list[tuple[str, str]] = []
+    events: list[str] = []
     seen_clients: list[httpx.AsyncClient] = []
     warm_active = 0
     scored_started_during_warm = False
 
-    async def fake_call(client, _key, model, _extra, diff, _system=rq_runner.SYSTEM):
+    async def fake_call(client, _key, _model, _extra, diff, _system=rq_runner.SYSTEM):
         nonlocal warm_active, scored_started_during_warm
         seen_clients.append(client)
         if diff == probe_diff:
             warm_active += 1
-            events.append(("warm_start", model))
+            events.append("warm_start")
             try:
                 await asyncio.sleep(0.02)
             finally:
-                events.append(("warm_end", model))
+                events.append("warm_end")
                 warm_active -= 1
         else:
-            if warm_active > 0:
-                scored_started_during_warm = True
-            events.append(("scored_start", model))
+            scored_started_during_warm = scored_started_during_warm or warm_active > 0
+            events.append("scored_start")
             await asyncio.sleep(0.005)
         return {"text": '{"findings":[]}', "seconds": 0.01, "in_tok": 10, "out_tok": 5}
 
@@ -613,15 +613,15 @@ def test_run_warmup_reuses_single_client_and_completes_before_scored_calls(monke
 
     assert len(clients_created) == 1
     assert len(seen_clients) == len(models) + len(models) * len(cases) * 2
-    assert all(c is clients_created[0] for c in seen_clients)
+    assert set(seen_clients) == {clients_created[0]}
     assert not scored_started_during_warm
 
-    last_warm_end = max(i for i, (kind, _m) in enumerate(events) if kind == "warm_end")
-    first_scored_start = min(i for i, (kind, _m) in enumerate(events) if kind == "scored_start")
+    last_warm_end = len(events) - 1 - events[::-1].index("warm_end")
+    first_scored_start = events.index("scored_start")
     assert last_warm_end < first_scored_start
 
     got = [(r["model"], r["case"], r["rep"]) for r in rows]
-    expected = [(m, c.case_id, rep) for m in models for c in cases for rep in range(2)]
+    expected = [(m, c.case_id, rep) for m, c, rep in itertools.product(models, cases, range(2))]
     assert got == expected
 
 
@@ -736,6 +736,37 @@ def test_run_warmup_probe_failure_does_not_abort_other_probes_or_scored_calls(mo
     assert seen_models.count("hy3") == 2
     assert seen_models.count("glm-5.2") == 2
     assert seen_models.count("kimi-k2.7-code") == 2
+
+
+def test_run_warmup_isolates_uncaught_probe_exception(monkeypatch):
+    import asyncio
+
+    import httpx
+    import rq_runner
+
+    probe_diff = rq_corpus.build_case("off_by_one", "10k").diff
+    seen: list[tuple[str, bool]] = []
+    seen_clients: list[httpx.AsyncClient] = []
+
+    async def fake_call(client, _key, model, _extra, diff, _system=rq_runner.SYSTEM):
+        is_probe = diff == probe_diff
+        seen.append((model, is_probe))
+        seen_clients.append(client)
+        if is_probe and model == "hy3":
+            raise httpx.ConnectError("simulated uncaught warmup failure")
+        await asyncio.sleep(0.01)
+        return {"text": '{"findings":[]}', "seconds": 0.01, "in_tok": 1, "out_tok": 1}
+
+    monkeypatch.setattr(rq_runner, "call", fake_call)
+    models = ["hy3", "glm-5.2", "kimi-k2.7-code"]
+    cases = [rq_corpus.build_case("sql_injection", "10k")]
+
+    rows = asyncio.run(rq_runner.run(models, reps=1, concurrency=4, key="k", cases=cases, warmup=True))
+    assert len(rows) == len(models)
+    assert all(r["status"] == "empty" for r in rows)
+    assert len(set(seen_clients)) == 1
+    assert [m for m, is_probe in seen if is_probe] == [rq_runner.MODELS[m][0] for m in models]
+    assert [m for m, is_probe in seen if not is_probe] == [rq_runner.MODELS[m][0] for m in models]
 
 
 def test_main_warmup_uses_single_event_loop_single_client_and_deterministic_order(monkeypatch, tmp_path):

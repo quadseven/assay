@@ -279,7 +279,7 @@ async def _warm(
             async with limit:
                 await call(active_client, key, model, extra, probe, system)
 
-        await asyncio.gather(*(one(name) for name in names))
+        await asyncio.gather(*(one(name) for name in names), return_exceptions=True)
 
     if client is not None:
         await _run_probes(client)
