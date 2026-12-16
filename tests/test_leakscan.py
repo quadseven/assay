@@ -716,6 +716,30 @@ class RedactedStdoutOutput(unittest.TestCase):
         self.assertNotIn(canary_literal, out)
         self.assertNotIn(canary_literal[:14], out)
 
+    def test_redact_line_preserves_ordinary_text_and_non_matching_surrounding_text(self):
+        local_pattern = (
+            "local-term[synthetic-redact-needle]",
+            r"(?i)" + re.escape("synthetic-redact-needle"),
+            "synthetic-redact-needle",
+        )
+        plan, _ = leakscan._build_scan_plan(leakscan.PATTERNS + [local_pattern], None)
+        lazy_local_rx: dict[int, re.Pattern[str]] = {}
+
+        ordinary_lines = [
+            "plain prose without findings",
+            "status: ok | host=example.com | addr=192.0.2.1",
+            "a | b : c/d (example.com) [192.0.2.1]",
+        ]
+        for line in ordinary_lines:
+            self.assertEqual(line, leakscan._redact_line(line, plan, lazy_local_rx))
+
+        canary_ip = CONTROLS["rfc1918-ip"]
+        mixed_line = f"note: host=example.com | addr={canary_ip} | fallback=192.0.2.1"
+        self.assertEqual(
+            f"note: host=example.com | addr={leakscan.REDACTED} | fallback=192.0.2.1",
+            leakscan._redact_line(mixed_line, plan, lazy_local_rx),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
