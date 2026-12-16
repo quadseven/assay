@@ -21,9 +21,40 @@ from __future__ import annotations
 import fnmatch
 import re
 import threading
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from typing import Any
+
+
+def _file_names(root_name: str, rel_posix: str) -> tuple[str, ...]:
+    return (rel_posix, f"{root_name}/{rel_posix}", rel_posix.rsplit("/", 1)[-1])
+
+
+def matches_globs(root_name: str, rel_posix: str, globs: Iterable[str]) -> bool:
+    """True when a file at `root_name`/`rel_posix` matches any glob in `globs`."""
+    names = _file_names(root_name, rel_posix)
+    return any(fnmatch.fnmatchcase(name, glob) for glob in globs for name in names)
+
+
+def case_globs(case: dict[str, Any]) -> tuple[str, ...]:
+    """Unique path globs referenced by a case's checks (including `any_of`), in order."""
+    seen: dict[str, None] = {}
+    for check in case["checks"]:
+        if "any_of" in check:
+            for option in check.get("any_of", []):
+                seen.setdefault(option["path"], None)
+        else:
+            seen.setdefault(check["path"], None)
+    return tuple(seen)
+
+
+def cases_globs(cases: Iterable[dict[str, Any]]) -> tuple[str, ...]:
+    """Unique path globs referenced across `cases`, in encounter order."""
+    seen: dict[str, None] = {}
+    for case in cases:
+        for glob in case_globs(case):
+            seen.setdefault(glob, None)
+    return tuple(seen)
 
 
 @dataclass(frozen=True)
@@ -34,11 +65,7 @@ class File:
     names: tuple[str, ...] = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
-        object.__setattr__(
-            self,
-            "names",
-            (self.path, f"{self.root}/{self.path}", self.path.rsplit("/", 1)[-1]),
-        )
+        object.__setattr__(self, "names", _file_names(self.root, self.path))
 
 
 class FileIndex:
