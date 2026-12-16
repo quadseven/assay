@@ -39,12 +39,13 @@ the published numbers.
 
 | Module | Arm |
 |---|---|
+| `nutribench_core.py` | shared pure-stdlib parsing, grading (`grade_row`, `RunMetrics`), and cloud provider (`PROVIDERS`) helpers |
 | `nutribench_runner.py` | base -- meal description straight to a local model under a 4-field JSON schema |
 | `nutribench_runner_cot.py` | chain-of-thought -- same, with a `reasoning` string forced first in the schema |
 | `nutribench_runner_rag.py` | retrieval -- extracts food keywords, pulls Open Food Facts candidates, injects them before the description |
-| `nutribench_runner_cloud.py` | cloud -- OpenAI-compatible endpoints, with a thinking-mode toggle |
-| `nutribench_provider.py` | promptfoo provider dispatching to any of the above |
-| `nutribench_judge.py` | the grading rule; pure, 10 unit tests |
+| `nutribench_runner_cloud.py` | cloud -- OpenAI-compatible endpoints with bounded concurrent requests (`--concurrency`) and a `--no-thinking` toggle |
+| `nutribench_provider.py` | promptfoo provider dispatching only `kind: ollama` and `kind: cloud` cells |
+| `nutribench_judge.py` | promptfoo grading wrapper around `nutribench_core.py` (tested in [`tests/test_nutribench_judge.py`](../../tests/test_nutribench_judge.py)) |
 | `off_parquet.py` | Open Food Facts retriever, DuckDB over a local parquet dump |
 | `off_retriever.py` | standalone Open Food Facts API client and `Product` dataclass module |
 
@@ -192,15 +193,24 @@ OLLAMA_BASE_URL=http://localhost:11434 OLLAMA_TIMEOUT=120 \
   uv run python nutribench_runner.py --model nemotron-3-nano:30b-a3b-q4_K_M \
     --no-think --slice-file eval_prompts_nutribench.csv --output results/reproduction.json
 
+# Chain-of-thought arm. Add --show-reasoning to print the first 200 chars of
+# each row's scratchpad.
+OLLAMA_BASE_URL=http://localhost:11434 \
+  uv run python nutribench_runner_cot.py \
+    --model nemotron-3-nano:30b-a3b-q4_K_M --split v2 --max-rows 30 --show-reasoning
+
 # Retrieval arm. Additionally needs the Open Food Facts `food` split parquet
 # at suites/nutrition/data/food.parquet (or set OFF_PARQUET_PATH).
 OLLAMA_BASE_URL=http://localhost:11434 \
   uv run python nutribench_runner_rag.py --model nemotron-3-nano:30b-a3b-q4_K_M --split v2 --max-rows 30
 
-# Cloud arm.
+# Cloud arm. Uses bounded concurrent requests (--concurrency defaults to 4;
+# pass --concurrency 1 for serial execution). Pass --no-thinking to disable
+# hidden-CoT on reasoning models.
 POOLSIDE_API_KEY=<your Poolside API key> \
   uv run python nutribench_runner_cloud.py \
-    --provider poolside --model poolside/laguna-xs.2 --split v2 --max-rows 30
+    --provider poolside --model poolside/laguna-xs.2 --split v2 --max-rows 30 \
+    --concurrency 4 --no-thinking
 ```
 
 The frozen base run sends one request at a time with the four-field JSON

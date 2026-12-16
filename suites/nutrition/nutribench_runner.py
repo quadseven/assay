@@ -20,12 +20,14 @@ Usage:
         --split v2 \\
         --max-rows 50
 
-Splits available (under data/nutribench/):
-  v1/who_meal_metric          --  WHO meals, metric units (5,532 rows)
-  v1/who_meal_natural         --  WHO meals, natural language (5,532 rows)
-  v1/wweia_meal_metric        --  US WWEIA meals, metric (5,532 rows)
-  v1/wweia_meal_natural       --  US WWEIA meals, natural language (5,532 rows)
+Splits available (under data/nutribench/, matching SPLIT_PATHS):
+  v1/who_natural              --  WHO meals, natural language (5,532 rows)
+  v1/who_metric               --  WHO meals, metric units (5,532 rows)
+  v1/wweia_natural            --  US WWEIA meals, natural language (5,532 rows)
+  v1/wweia_metric             --  US WWEIA meals, metric (5,532 rows)
   v2/train                    --  v2 (24 countries, 15,617 rows)
+  v2                          --  alias for v2/train
+  v1                          --  alias for v1/wweia_natural
 
 Reference scores from the HF model card `prathch2/nutrition_openfoodfacts_rag`:
   Base Gemma-3-270M:    carb=0%, energy=40%, fat=40%, protein=20%
