@@ -73,6 +73,8 @@ reasoning on "Cold night, isn't it?".
 cd suites/persona_chat
 uv run python probe.py --url http://<node>:<port> --model <served-id>
 uv run python probe.py --url ... --model ... --max-tokens 2000   # a slower thinker
+uv run python probe.py --url ... --model ... --timeout 30 --fail-fast   # quick triage
+uv run python probe.py --url ... --model ... --prompts greeting,refusal_bait
 ```
 
 ## Note on module names
