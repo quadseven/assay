@@ -668,6 +668,22 @@ def _display_class_name(name: str, local_ordinals: dict[str, int]) -> str:
     return name
 
 
+def _print_findings_report(findings: list[tuple[str, str, int, str]], terms: list) -> None:
+    """Print grouped leakscan findings and summary totals to stdout."""
+    local_ordinals = {name: i for i, (name, _, _) in enumerate(terms, 1)}
+    by_class: dict[str, list] = {}
+    for f in findings:
+        by_class.setdefault(f[0], []).append(f)
+    for name in sorted(by_class, key=lambda cls: _display_class_name(cls, local_ordinals)):
+        heading = _display_class_name(name, local_ordinals)
+        print(f"\n### {heading}  ({len(by_class[name])} hits)")
+        for _, rel, ln, line in by_class[name][:25]:
+            print(f"  {rel}:{ln}: {line}")
+        if len(by_class[name]) > 25:
+            print(f"  ... {len(by_class[name]) - 25} more")
+    print(f"\nTOTAL: {len(findings)} findings in {len({f[1] for f in findings})} files")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("root", nargs="?")
@@ -697,18 +713,7 @@ def main() -> int:
     if not findings:
         print(f"CLEAN: 0 findings under {args.root}")
         return 0
-    local_ordinals = {name: i for i, (name, _, _) in enumerate(terms, 1)}
-    by_class: dict[str, list] = {}
-    for f in findings:
-        by_class.setdefault(f[0], []).append(f)
-    for name in sorted(by_class, key=lambda cls: _display_class_name(cls, local_ordinals)):
-        heading = _display_class_name(name, local_ordinals)
-        print(f"\n### {heading}  ({len(by_class[name])} hits)")
-        for _, rel, ln, line in by_class[name][:25]:
-            print(f"  {rel}:{ln}: {line}")
-        if len(by_class[name]) > 25:
-            print(f"  ... {len(by_class[name]) - 25} more")
-    print(f"\nTOTAL: {len(findings)} findings in {len({f[1] for f in findings})} files")
+    _print_findings_report(findings, terms)
     return 1
 
 

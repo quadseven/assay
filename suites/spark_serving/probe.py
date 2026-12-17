@@ -399,6 +399,65 @@ def _grade_http_error(
     return Verdict(name, False, f"{error_type} ({status_code}): {error_message[:70]}")
 
 
+def _grade_trial_error(name: str, trial: Mapping[str, Any], error: object) -> Verdict:
+    """Re-grade a persisted HTTP error trial record."""
+    if not isinstance(error, Mapping):
+        raise ValueError(f"invalid error record for {name!r}")
+    status_code = error.get("status_code", trial.get("status_code"))
+    if not isinstance(status_code, int):
+        raise ValueError(f"missing integer status_code in error record for {name!r}")
+    error_type = str(error.get("type") or "HTTPStatusError")
+    error_message = str(error.get("message") or "")
+    raw_body = trial.get("raw_body")
+    if raw_body is not None and not isinstance(raw_body, str):
+        raw_body = str(raw_body)
+    return _grade_http_error(name, status_code, raw_body, error_type, error_message)
+
+
+def _grade_json_object_evidence(body: dict[str, Any], grade_params: Mapping[str, Any]) -> Verdict:
+    """Re-grade a persisted `json_object` trial."""
+    required_keys = _deserialize_type_mapping(grade_params.get("required_keys"))
+    min_list_items = grade_params.get("min_list_items")
+    if min_list_items is not None and not isinstance(min_list_items, Mapping):
+        raise ValueError("min_list_items must be a mapping or None")
+    return holds_json_object(body, required_keys=required_keys, min_list_items=min_list_items)
+
+
+def _deserialize_item_schemas(
+    raw_item_schemas: object,
+) -> dict[str, dict[str, type | tuple[type, ...]]] | None:
+    """Deserialize persisted `item_schemas` mapping for `tool_calling` re-grading."""
+    if raw_item_schemas is None:
+        return None
+    if not isinstance(raw_item_schemas, Mapping):
+        raise ValueError("item_schemas must be a mapping or None")
+    item_schemas: dict[str, dict[str, type | tuple[type, ...]]] = {}
+    for key, schema in raw_item_schemas.items():
+        deserialized = _deserialize_type_mapping(schema)
+        if deserialized is None:
+            raise ValueError(f"item_schemas[{key!r}] must be a mapping")
+        item_schemas[str(key)] = deserialized
+    return item_schemas
+
+
+def _grade_tool_calling_evidence(body: dict[str, Any], grade_params: Mapping[str, Any]) -> Verdict:
+    """Re-grade a persisted `tool_calling` trial."""
+    raw_required = grade_params.get("required_args", ())
+    if not isinstance(raw_required, list | tuple):
+        raise ValueError("required_args must be a sequence")
+    expected_args = grade_params.get("expected_args")
+    if expected_args is not None and not isinstance(expected_args, Mapping):
+        raise ValueError("expected_args must be a mapping or None")
+    return holds_tool_calling(
+        body,
+        expected_name=grade_params.get("expected_name"),
+        required_args=tuple(raw_required),
+        arg_types=_deserialize_type_mapping(grade_params.get("arg_types")),
+        expected_args=expected_args,
+        item_schemas=_deserialize_item_schemas(grade_params.get("item_schemas")),
+    )
+
+
 def _grade_trial_evidence(trial: Mapping[str, Any]) -> Verdict:
     """Purely re-grade a single persisted trial evidence record via ``contracts.py``."""
     name = trial.get("contract")
@@ -407,17 +466,7 @@ def _grade_trial_evidence(trial: Mapping[str, Any]) -> Verdict:
 
     error = trial.get("error")
     if error is not None:
-        if not isinstance(error, Mapping):
-            raise ValueError(f"invalid error record for {name!r}")
-        status_code = error.get("status_code", trial.get("status_code"))
-        if not isinstance(status_code, int):
-            raise ValueError(f"missing integer status_code in error record for {name!r}")
-        error_type = str(error.get("type") or "HTTPStatusError")
-        error_message = str(error.get("message") or "")
-        raw_body = trial.get("raw_body")
-        if raw_body is not None and not isinstance(raw_body, str):
-            raw_body = str(raw_body)
-        return _grade_http_error(name, status_code, raw_body, error_type, error_message)
+        return _grade_trial_error(name, trial, error)
 
     body = trial.get("response_body")
     if not isinstance(body, dict):
@@ -427,41 +476,9 @@ def _grade_trial_evidence(trial: Mapping[str, Any]) -> Verdict:
         raise ValueError(f"missing grade_params mapping for {name!r} trial {trial.get('trial_idx')!r}")
 
     if name == "json_object":
-        required_keys = _deserialize_type_mapping(grade_params.get("required_keys"))
-        min_list_items = grade_params.get("min_list_items")
-        if min_list_items is not None and not isinstance(min_list_items, Mapping):
-            raise ValueError("min_list_items must be a mapping or None")
-        return holds_json_object(body, required_keys=required_keys, min_list_items=min_list_items)
-
+        return _grade_json_object_evidence(body, grade_params)
     if name == "tool_calling":
-        expected_name = grade_params.get("expected_name")
-        raw_required = grade_params.get("required_args", ())
-        if not isinstance(raw_required, list | tuple):
-            raise ValueError("required_args must be a sequence")
-        arg_types = _deserialize_type_mapping(grade_params.get("arg_types"))
-        expected_args = grade_params.get("expected_args")
-        if expected_args is not None and not isinstance(expected_args, Mapping):
-            raise ValueError("expected_args must be a mapping or None")
-        raw_item_schemas = grade_params.get("item_schemas")
-        item_schemas: dict[str, dict[str, type | tuple[type, ...]]] | None = None
-        if raw_item_schemas is not None:
-            if not isinstance(raw_item_schemas, Mapping):
-                raise ValueError("item_schemas must be a mapping or None")
-            item_schemas = {}
-            for key, schema in raw_item_schemas.items():
-                deserialized = _deserialize_type_mapping(schema)
-                if deserialized is None:
-                    raise ValueError(f"item_schemas[{key!r}] must be a mapping")
-                item_schemas[str(key)] = deserialized
-        return holds_tool_calling(
-            body,
-            expected_name=expected_name,
-            required_args=tuple(raw_required),
-            arg_types=arg_types,
-            expected_args=expected_args,
-            item_schemas=item_schemas,
-        )
-
+        return _grade_tool_calling_evidence(body, grade_params)
     if name == "vision":
         expected_substring = grade_params.get("expected_substring")
         if not isinstance(expected_substring, str):
@@ -1097,7 +1114,8 @@ def rescore(path: Path | str) -> int:
     return 0
 
 
-def main(argv: list[str] | None = None) -> int:
+def _build_arg_parser() -> argparse.ArgumentParser:
+    """Build the CLI argument parser for spark_serving probe."""
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--url", default=None)
     ap.add_argument("--model", default=None)
@@ -1144,13 +1162,11 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Re-grade a stored raw evidence JSON file offline and exit non-zero on summary mismatch.",
     )
-    args = ap.parse_args(argv)
-    if args.rescore is not None:
-        if args.out is not None:
-            ap.error("--out cannot be used with --rescore")
-        if args.url is not None or args.model is not None:
-            ap.error("--url and --model cannot be used with --rescore")
-        return rescore(args.rescore)
+    return ap
+
+
+def _validate_live_args(ap: argparse.ArgumentParser, args: argparse.Namespace) -> dict[str, object]:
+    """Validate live-run CLI arguments and return keyword arguments for `probe(...)`."""
     if not args.url or not args.model:
         ap.error("--url and --model are required unless --rescore is specified")
     if args.trials < 1:
@@ -1178,6 +1194,19 @@ def main(argv: list[str] | None = None) -> int:
         probe_kwargs["checkpoint"] = args.checkpoint
     if args.out is not None:
         probe_kwargs["out"] = args.out
+    return probe_kwargs
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = _build_arg_parser()
+    args = ap.parse_args(argv)
+    if args.rescore is not None:
+        if args.out is not None:
+            ap.error("--out cannot be used with --rescore")
+        if args.url is not None or args.model is not None:
+            ap.error("--url and --model cannot be used with --rescore")
+        return rescore(args.rescore)
+    probe_kwargs = _validate_live_args(ap, args)
     print(json.dumps(probe(args.url, args.model, **probe_kwargs), indent=2))
     return 0
 

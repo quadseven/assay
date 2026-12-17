@@ -493,6 +493,26 @@ def test_reply_cache_finalizer_closes_handle_without_context_manager(tmp_path):
     assert handle.closed
 
 
+def _set_current_run(expected: object, unset: object) -> None:
+    """Set or clear thread-local `lr_pipeline._CURRENT.run` for stress-test submissions."""
+    if expected is unset:
+        if hasattr(lr_pipeline._CURRENT, "run"):
+            del lr_pipeline._CURRENT.run
+    else:
+        lr_pipeline._CURRENT.run = expected
+
+
+def _assert_context_stress_batches(batches) -> None:
+    """Assert every submitted task observed its expected context or raised as requested."""
+    for batch in batches:
+        for future, expected, should_fail in batch:
+            if should_fail:
+                with pytest.raises(RuntimeError, match="expected task failure"):
+                    future.result()
+            else:
+                assert future.result() == (expected, expected)
+
+
 def test_context_executor_stress_isolates_and_restores_current_run():
     unset = object()
     submitters = 4
@@ -516,15 +536,10 @@ def test_context_executor_stress_isolates_and_restores_current_run():
             for idx in range(per_submitter):
                 expected = unset if idx % 4 == 0 else object()
                 should_fail = idx % 5 == 0
-                if expected is unset:
-                    if hasattr(lr_pipeline._CURRENT, "run"):
-                        del lr_pipeline._CURRENT.run
-                else:
-                    lr_pipeline._CURRENT.run = expected
+                _set_current_run(expected, unset)
                 submitted.append((pool.submit(check_task, expected, should_fail), expected, should_fail))
         finally:
-            if hasattr(lr_pipeline._CURRENT, "run"):
-                del lr_pipeline._CURRENT.run
+            _set_current_run(unset, unset)
         return submitted
 
     with lr_pipeline._ContextThreadPoolExecutor(max_workers=2) as pool:
@@ -533,13 +548,7 @@ def test_context_executor_stress_isolates_and_restores_current_run():
                 f.result() for f in [callers.submit(submit_batch, pool, sid) for sid in range(submitters)]
             ]
 
-        for batch in batches:
-            for future, expected, should_fail in batch:
-                if should_fail:
-                    with pytest.raises(RuntimeError, match="expected task failure"):
-                        future.result()
-                else:
-                    assert future.result() == (expected, expected)
+        _assert_context_stress_batches(batches)
 
         # Verify both reused worker threads have no stale _CURRENT.run when submitted unset.
         reuse_barrier = threading.Barrier(2, timeout=5)

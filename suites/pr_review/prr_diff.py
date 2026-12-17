@@ -33,6 +33,32 @@ def _path(line: str) -> str | None:
     return target[2:] if target.startswith(("a/", "b/")) else target
 
 
+def _parse_hunk_header(line: str, current: FileDiff) -> tuple[int, int] | None:
+    """Parse a unified diff hunk header, recording the hunk range on `current`."""
+    m = _HUNK.match(line)
+    if not m:
+        return None
+    old_ln, new_ln = int(m.group(1)), int(m.group(3))
+    count = int(m.group(4)) if m.group(4) is not None else 1
+    current.hunks.append((new_ln, new_ln + max(count, 1) - 1))
+    return old_ln, new_ln
+
+
+def _apply_diff_line(current: FileDiff, line: str, old_ln: int, new_ln: int) -> tuple[int, int]:
+    """Record one added, removed, or context line and return updated line numbers."""
+    tag, body = line[0], line[1:]
+    if tag == "+":
+        current.added[new_ln] = body
+        return old_ln, new_ln + 1
+    if tag == "-":
+        current.removed.append((old_ln, body))
+        return old_ln + 1, new_ln
+    if tag == " ":
+        current.context.append((new_ln, body))
+        return old_ln + 1, new_ln + 1
+    return old_ln, new_ln
+
+
 def parse_diff(text: str) -> dict[str, FileDiff]:
     """Map each file's post-change path to its added, removed and context lines."""
     files: dict[str, FileDiff] = {}
@@ -48,30 +74,15 @@ def parse_diff(text: str) -> dict[str, FileDiff]:
             continue
         if line.startswith("+++ "):
             path = _path(line) or old_path
-            if path is None:
-                current = None
-                continue
-            current = files.setdefault(path, FileDiff(path))
-            continue
-        m = _HUNK.match(line)
-        if m and current is not None:
-            old_ln, new_ln = int(m.group(1)), int(m.group(3))
-            count = int(m.group(4)) if m.group(4) is not None else 1
-            current.hunks.append((new_ln, new_ln + max(count, 1) - 1))
+            current = files.setdefault(path, FileDiff(path)) if path is not None else None
             continue
         if current is None or not line or line.startswith("\\"):
             continue
-        tag, body = line[0], line[1:]
-        if tag == "+":
-            current.added[new_ln] = body
-            new_ln += 1
-        elif tag == "-":
-            current.removed.append((old_ln, body))
-            old_ln += 1
-        elif tag == " ":
-            current.context.append((new_ln, body))
-            old_ln += 1
-            new_ln += 1
+        hunk = _parse_hunk_header(line, current)
+        if hunk is not None:
+            old_ln, new_ln = hunk
+            continue
+        old_ln, new_ln = _apply_diff_line(current, line, old_ln, new_ln)
     return files
 
 

@@ -89,6 +89,41 @@ def _normalize_flag_token(tok: str) -> str | None:
     return None
 
 
+def _check_invocation_subcommand(inv: PythonInvocation, spec, rel_readme: str) -> list[str]:
+    """Validate the first positional subcommand token when the target script defines subcommands."""
+    if not (spec.subcommands and inv.script_args):
+        return []
+    first_arg = inv.script_args[0].strip("[]")
+    if (
+        not first_arg
+        or first_arg.startswith("-")
+        or (first_arg.startswith("<") and first_arg.endswith(">"))
+        or first_arg in spec.subcommands
+    ):
+        return []
+    return [
+        f"{rel_readme} block {inv.block_index}: unknown subcommand {first_arg!r} "
+        f"for {inv.script_arg} (expected one of {sorted(spec.subcommands)})"
+    ]
+
+
+def _filter_flags_with_help_fallback(
+    inv: PythonInvocation,
+    unknown_flags: list[str],
+    help_cache: dict[tuple[Path, str], set[str]] | None,
+) -> list[str]:
+    """Filter out flags that appear in the script's `--help` output."""
+    assert inv.script_arg is not None
+    cache = help_cache if help_cache is not None else {}
+    cache_key = (inv.cwd, inv.script_arg)
+    help_flags = cache.get(cache_key)
+    if help_flags is None:
+        proc = run_script_help(inv.cwd, inv.script_arg)
+        help_flags = extract_help_flags(proc.stdout + "\n" + proc.stderr) if proc.returncode == 0 else set()
+        cache[cache_key] = help_flags
+    return [flag for flag in unknown_flags if flag not in help_flags]
+
+
 def validate_invocation_cli(
     inv: PythonInvocation,
     *,
@@ -105,20 +140,7 @@ def validate_invocation_cli(
     )
     tree = ast.parse(inv.script_path.read_text(encoding="utf-8"), filename=str(inv.script_path))
     spec = extract_cli_spec(tree)
-    errors: list[str] = []
-
-    if spec.subcommands and inv.script_args:
-        first_arg = inv.script_args[0].strip("[]")
-        if (
-            first_arg
-            and not first_arg.startswith("-")
-            and not (first_arg.startswith("<") and first_arg.endswith(">"))
-        ):
-            if first_arg not in spec.subcommands:
-                errors.append(
-                    f"{rel_readme} block {inv.block_index}: unknown subcommand {first_arg!r} "
-                    f"for {inv.script_arg} (expected one of {sorted(spec.subcommands)})"
-                )
+    errors = _check_invocation_subcommand(inv, spec, rel_readme)
 
     unknown_flags: list[str] = []
     for tok in inv.script_args:
@@ -129,16 +151,7 @@ def validate_invocation_cli(
             unknown_flags.append(flag)
 
     if unknown_flags and allow_help_fallback:
-        cache = help_cache if help_cache is not None else {}
-        cache_key = (inv.cwd, inv.script_arg)
-        help_flags = cache.get(cache_key)
-        if help_flags is None:
-            proc = run_script_help(inv.cwd, inv.script_arg)
-            help_flags = (
-                extract_help_flags(proc.stdout + "\n" + proc.stderr) if proc.returncode == 0 else set()
-            )
-            cache[cache_key] = help_flags
-        unknown_flags = [flag for flag in unknown_flags if flag not in help_flags]
+        unknown_flags = _filter_flags_with_help_fallback(inv, unknown_flags, help_cache)
 
     for flag in unknown_flags:
         errors.append(

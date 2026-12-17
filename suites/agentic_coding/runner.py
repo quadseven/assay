@@ -214,27 +214,20 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def _check_rescore_conflicts(args: argparse.Namespace) -> str | None:
-    conflicts: list[str] = []
-    if args.agent is not None:
-        conflicts.append("--agent")
-    if args.label is not None:
-        conflicts.append("--label")
-    if args.endpoint is not None:
-        conflicts.append("--endpoint")
-    if args.endpoint_model is not None:
-        conflicts.append("--endpoint-model")
-    if args.env:
-        conflicts.append("--env")
-    if args.task:
-        conflicts.append("--task")
-    if args.out:
-        conflicts.append("--out")
-    if args.resume:
-        conflicts.append("--resume")
-    if args.workers is not None:
-        conflicts.append("--workers")
-    if args.timeout is not None:
-        conflicts.append("--timeout")
+    # Match the parser defaults. Explicit zeroes are still live options.
+    live_flags = (
+        ("--agent", args.agent is not None),
+        ("--label", args.label is not None),
+        ("--endpoint", args.endpoint is not None),
+        ("--endpoint-model", args.endpoint_model is not None),
+        ("--env", bool(args.env)),
+        ("--task", bool(args.task)),
+        ("--out", bool(args.out)),
+        ("--resume", args.resume),
+        ("--workers", args.workers is not None),
+        ("--timeout", args.timeout is not None),
+    )
+    conflicts = [flag for flag, supplied in live_flags if supplied]
     if conflicts:
         return f"--rescore cannot be combined with {', '.join(conflicts)}"
     return None
@@ -247,7 +240,10 @@ def main(argv: list[str] | None = None) -> int:
             print(conflict, file=sys.stderr)
             return 2
         return rescore_file(Path(args.rescore))
+    return _run_live(args)
 
+
+def _run_live(args: argparse.Namespace) -> int:
     missing = [
         flag
         for flag, val in (("--agent", args.agent), ("--label", args.label), ("--endpoint", args.endpoint))

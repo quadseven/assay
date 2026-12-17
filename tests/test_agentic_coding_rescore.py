@@ -334,3 +334,9 @@ def test_rescore_cli_validation_and_malformed_files(
     )
     assert runner.main(["--rescore", str(missing_evidence)]) == 2
     assert "before" in capsys.readouterr().err
+
+
+def test_rescore_conflicts_keep_cli_order_and_explicit_zeroes(capsys: pytest.CaptureFixture[str]) -> None:
+    result = runner.main(["--rescore", "offline.json", "--timeout", "0", "--workers", "0", "--label", ""])
+    assert result == 2
+    assert capsys.readouterr().err == "--rescore cannot be combined with --label, --workers, --timeout\n"

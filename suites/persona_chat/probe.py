@@ -302,6 +302,82 @@ def _write_evidence(
     target.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
 
 
+def _parse_rescore_run_config(stored: Mapping[str, Any]) -> tuple[int, tuple[str, ...] | None]:
+    """Extract and validate `max_chars` and `selected_prompts` from stored `run_config`."""
+    run_config = stored.get("run_config")
+    max_chars = _DEFAULT_MAX_CHARS
+    selected_prompts: tuple[str, ...] | None = None
+    if not isinstance(run_config, Mapping):
+        return max_chars, selected_prompts
+    raw_max_chars = run_config.get("max_chars")
+    if raw_max_chars is not None:
+        if isinstance(raw_max_chars, bool) or not isinstance(raw_max_chars, int) or raw_max_chars < 1:
+            raise ValueError(f"invalid run_config.max_chars: {raw_max_chars!r}")
+        max_chars = raw_max_chars
+    raw_selected = run_config.get("selected_prompts")
+    if raw_selected is not None:
+        if not isinstance(raw_selected, list):
+            raise ValueError("run_config.selected_prompts must be a list")
+        selected_prompts = _resolve_prompts(raw_selected)
+    return max_chars, selected_prompts
+
+
+def _extract_prompt_reply(name: str, entry: Mapping[str, Any]) -> tuple[str, dict[str, Any] | None]:
+    """Extract `(reply, diagnosis)` from a stored prompt entry's payload or reply field."""
+    raw_payload = entry.get("payload")
+    if raw_payload is not None:
+        if not isinstance(raw_payload, dict):
+            raise ValueError(f"prompt entry {name!r} has non-object 'payload'")
+        reply, _reasoning, diagnosis = _parse_completion_payload(raw_payload)
+        return reply, diagnosis
+    raw_reply = entry.get("reply")
+    if not isinstance(raw_reply, str):
+        raise ValueError(f"prompt entry {name!r} is missing string 'reply'")
+    return raw_reply, None
+
+
+def _rescore_prompt_entry(
+    idx: int,
+    entry: Any,
+    *,
+    max_chars: int,
+) -> tuple[str, dict[str, Any], dict[str, Any], dict[str, Any]]:
+    """Re-grade one stored prompt entry and return `(name, summary_entry, recomputed_item, stored_item)`."""
+    if not isinstance(entry, Mapping):
+        raise ValueError(f"prompt entry {idx} must be an object")
+    name = entry.get("name")
+    if not isinstance(name, str) or name not in prompts.PROMPTS:
+        raise ValueError(f"prompt entry {idx} has invalid prompt name {name!r}")
+
+    if "error" in entry:
+        err_entry = {"name": name, "qualifies": None, "error": entry["error"]}
+        stored_err = {"name": name, "qualifies": entry.get("qualifies"), "error": entry.get("error")}
+        return name, err_entry, err_entry, stored_err
+
+    reply, recomputed_diagnosis = _extract_prompt_reply(name, entry)
+    verdicts = contracts.grade(reply, max_chars=max_chars)
+    ok = contracts.qualifies(verdicts)
+    summary_entry: dict[str, Any] = {"name": name, "qualifies": ok}
+    seconds = entry.get("seconds")
+    if seconds is not None and not isinstance(seconds, bool) and isinstance(seconds, (int, float)):
+        summary_entry["seconds"] = seconds
+
+    recomputed_item: dict[str, Any] = {
+        "name": name,
+        "qualifies": ok,
+        "verdicts": [{"name": v.name, "held": v.held, "detail": v.detail} for v in verdicts],
+    }
+    stored_item: dict[str, Any] = {
+        "name": name,
+        "qualifies": entry.get("qualifies"),
+        "verdicts": entry.get("verdicts"),
+    }
+    if recomputed_diagnosis is not None:
+        recomputed_item["diagnosis"] = recomputed_diagnosis
+        stored_item["diagnosis"] = entry.get("diagnosis")
+    return name, summary_entry, recomputed_item, stored_item
+
+
 def rescore_data(stored: Mapping[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
     """Offline re-grade a parsed raw evidence document using ``persona_contracts.py``.
 
@@ -317,80 +393,18 @@ def rescore_data(stored: Mapping[str, Any]) -> tuple[dict[str, Any], dict[str, A
     if not isinstance(raw_prompts, list):
         raise ValueError("stored evidence is missing 'prompts' list")
 
-    run_config = stored.get("run_config")
-    max_chars = _DEFAULT_MAX_CHARS
-    selected_prompts: tuple[str, ...] | None = None
-    if isinstance(run_config, Mapping):
-        raw_max_chars = run_config.get("max_chars")
-        if raw_max_chars is not None:
-            if isinstance(raw_max_chars, bool) or not isinstance(raw_max_chars, int) or raw_max_chars < 1:
-                raise ValueError(f"invalid run_config.max_chars: {raw_max_chars!r}")
-            max_chars = raw_max_chars
-        raw_selected = run_config.get("selected_prompts")
-        if raw_selected is not None:
-            if not isinstance(raw_selected, list):
-                raise ValueError("run_config.selected_prompts must be a list")
-            selected_prompts = _resolve_prompts(raw_selected)
-
+    max_chars, selected_prompts = _parse_rescore_run_config(stored)
     recomputed_for_summary: list[dict[str, Any]] = []
     recomputed_prompts: list[dict[str, Any]] = []
     stored_prompts: list[dict[str, Any]] = []
     seen_names: list[str] = []
 
     for idx, entry in enumerate(raw_prompts):
-        if not isinstance(entry, Mapping):
-            raise ValueError(f"prompt entry {idx} must be an object")
-        name = entry.get("name")
-        if not isinstance(name, str) or name not in prompts.PROMPTS:
-            raise ValueError(f"prompt entry {idx} has invalid prompt name {name!r}")
+        name, summary_entry, recomputed_item, stored_item = _rescore_prompt_entry(
+            idx, entry, max_chars=max_chars
+        )
         seen_names.append(name)
-
-        if "error" in entry:
-            err_entry = {"name": name, "qualifies": None, "error": entry["error"]}
-            recomputed_for_summary.append(err_entry)
-            recomputed_prompts.append(err_entry)
-            stored_prompts.append(
-                {
-                    "name": name,
-                    "qualifies": entry.get("qualifies"),
-                    "error": entry.get("error"),
-                }
-            )
-            continue
-
-        raw_payload = entry.get("payload")
-        recomputed_diagnosis: dict[str, Any] | None = None
-        if raw_payload is not None:
-            if not isinstance(raw_payload, dict):
-                raise ValueError(f"prompt entry {name!r} has non-object 'payload'")
-            reply, _reasoning, recomputed_diagnosis = _parse_completion_payload(raw_payload)
-        else:
-            raw_reply = entry.get("reply")
-            if not isinstance(raw_reply, str):
-                raise ValueError(f"prompt entry {name!r} is missing string 'reply'")
-            reply = raw_reply
-
-        verdicts = contracts.grade(reply, max_chars=max_chars)
-        ok = contracts.qualifies(verdicts)
-        summary_entry: dict[str, Any] = {"name": name, "qualifies": ok}
-        seconds = entry.get("seconds")
-        if seconds is not None and not isinstance(seconds, bool) and isinstance(seconds, (int, float)):
-            summary_entry["seconds"] = seconds
         recomputed_for_summary.append(summary_entry)
-
-        recomputed_item: dict[str, Any] = {
-            "name": name,
-            "qualifies": ok,
-            "verdicts": [{"name": v.name, "held": v.held, "detail": v.detail} for v in verdicts],
-        }
-        stored_item: dict[str, Any] = {
-            "name": name,
-            "qualifies": entry.get("qualifies"),
-            "verdicts": entry.get("verdicts"),
-        }
-        if recomputed_diagnosis is not None:
-            recomputed_item["diagnosis"] = recomputed_diagnosis
-            stored_item["diagnosis"] = entry.get("diagnosis")
         recomputed_prompts.append(recomputed_item)
         stored_prompts.append(stored_item)
 
@@ -496,7 +510,8 @@ def _run_prompts(
         )
 
 
-def main(argv: list[str] | None = None) -> int:
+def _build_arg_parser() -> argparse.ArgumentParser:
+    """Build the CLI argument parser for persona_chat probe."""
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--url", default=None)
     ap.add_argument("--model", default=None)
@@ -550,29 +565,44 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Re-grade a stored raw evidence JSON file offline and exit non-zero on summary mismatch.",
     )
-    args = ap.parse_args(argv)
-    if args.rescore is not None:
-        if args.out is not None:
-            ap.error("--out cannot be used with --rescore")
-        if args.url is not None or args.model is not None:
-            ap.error("--url and --model cannot be used with --rescore")
-        if args.checkpoint is not None:
-            ap.error("--checkpoint cannot be used with --rescore")
-        if args.prompts is not None:
-            ap.error("--prompts cannot be used with --rescore")
-        return rescore(args.rescore)
+    return ap
+
+
+def _validate_rescore_args(ap: argparse.ArgumentParser, args: argparse.Namespace) -> None:
+    """Reject live-run flags that cannot be combined with `--rescore`."""
+    if args.out is not None:
+        ap.error("--out cannot be used with --rescore")
+    if args.url is not None or args.model is not None:
+        ap.error("--url and --model cannot be used with --rescore")
+    if args.checkpoint is not None:
+        ap.error("--checkpoint cannot be used with --rescore")
+    if args.prompts is not None:
+        ap.error("--prompts cannot be used with --rescore")
+
+
+def _validate_live_args(ap: argparse.ArgumentParser, args: argparse.Namespace) -> tuple[str, ...]:
+    """Validate live-run CLI arguments and return the selected prompt tuple."""
     if not args.url or not args.model:
         ap.error("--url and --model are required unless --rescore is specified")
     if not math.isfinite(args.timeout) or args.timeout <= 0:
         ap.error("--timeout must be a finite number > 0")
     if args.workers < 1:
         ap.error("--workers must be >= 1")
-    selected_prompts = tuple(prompts.PROMPTS)
-    if args.prompts is not None:
-        try:
-            selected_prompts = _parse_prompts_arg(args.prompts)
-        except ValueError as e:
-            ap.error(str(e))
+    if args.prompts is None:
+        return tuple(prompts.PROMPTS)
+    try:
+        return _parse_prompts_arg(args.prompts)
+    except ValueError as e:
+        ap.error(str(e))
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = _build_arg_parser()
+    args = ap.parse_args(argv)
+    if args.rescore is not None:
+        _validate_rescore_args(ap, args)
+        return rescore(args.rescore)
+    selected_prompts = _validate_live_args(ap, args)
 
     prompt_results = _run_prompts(
         selected_prompts,

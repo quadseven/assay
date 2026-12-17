@@ -51,8 +51,15 @@ line-length = 110
 target-version = "py311"
 
 [tool.ruff.lint]
-select = ["E", "F", "I", "UP", "B"]
+select = ["E", "F", "I", "UP", "B", "C901"]
 ignore = ["E501"]
+
+[tool.ruff.lint.mccabe]
+max-complexity = 10
+
+[tool.ruff.lint.per-file-ignores]
+# Out of scope for this change; tracked for a dedicated review_quality cleanup.
+"suites/review_quality/rq_plants_v2.py" = ["C901"]
 
 [tool.uv]
 package = false

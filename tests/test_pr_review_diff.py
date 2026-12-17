@@ -119,3 +119,56 @@ def test_cluster_splits_on_the_gap():
 
 def test_whole_pr_locations_cover_every_added_run():
     assert d.whole_pr_locations(d.parse_diff(PR)) == [("app/core.py", 11, 13), ("app/new.py", 1, 2)]
+
+
+def test_parse_hunk_header_handles_omitted_counts_and_non_headers():
+    fd = d.FileDiff("app/one.py")
+    assert d._parse_hunk_header("not a hunk header", fd) is None
+    assert d._parse_hunk_header("@@ -7 +9 @@", fd) == (7, 9)
+    assert fd.hunks == [(9, 9)]
+    assert d._parse_hunk_header("@@ -10,2 +20,3 @@ def fn():", fd) == (10, 20)
+    assert fd.hunks == [(9, 9), (20, 22)]
+
+
+def test_apply_diff_line_tracks_added_removed_context_and_ignores_other_tags():
+    fd = d.FileDiff("app/one.py")
+    old_ln, new_ln = d._apply_diff_line(fd, "+added", 1, 10)
+    assert (old_ln, new_ln) == (1, 11)
+    old_ln, new_ln = d._apply_diff_line(fd, "-removed", old_ln, new_ln)
+    assert (old_ln, new_ln) == (2, 11)
+    old_ln, new_ln = d._apply_diff_line(fd, " context", old_ln, new_ln)
+    assert (old_ln, new_ln) == (3, 12)
+    old_ln, new_ln = d._apply_diff_line(fd, "?ignored", old_ln, new_ln)
+    assert (old_ln, new_ln) == (3, 12)
+    assert fd.added == {10: "added"}
+    assert fd.removed == [(1, "removed")]
+    assert fd.context == [(11, "context")]
+
+
+def test_parse_diff_handles_no_newline_marker_multiple_hunks_and_dev_null_pair():
+    text = (
+        "diff --git a/empty b/empty\n"
+        "--- /dev/null\n"
+        "+++ /dev/null\n"
+        "@@ -0,0 +0,0 @@\n"
+        "+should be ignored\n"
+        "diff --git a/app/multi.py b/app/multi.py\n"
+        "--- a/app/multi.py\n"
+        "+++ b/app/multi.py\n"
+        "@@ -1 +1 @@\n"
+        "-old_a\n"
+        "\\ No newline at end of file\n"
+        "+new_a\n"
+        "\\ No newline at end of file\n"
+        "@@ -10,2 +10,2 @@\n"
+        " keep\n"
+        "-old_b\n"
+        "+new_b\n"
+    )
+    files = d.parse_diff(text)
+    assert list(files) == ["app/multi.py"]
+    fd = files["app/multi.py"]
+    assert fd.hunks == [(1, 1), (10, 11)]
+    assert fd.added == {1: "new_a", 11: "new_b"}
+    assert fd.removed == [(1, "old_a"), (11, "old_b")]
+    assert fd.context == [(10, "keep")]
