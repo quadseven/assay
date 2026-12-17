@@ -42,6 +42,9 @@ from pathlib import Path
 _HERE = Path(__file__).resolve().parent
 if str(_HERE) not in sys.path:
     sys.path.insert(0, str(_HERE))
+_TOOLS = str(Path(__file__).resolve().parents[2] / "tools")
+if _TOOLS not in sys.path:
+    sys.path.insert(0, _TOOLS)
 
 from nutribench_core import (  # noqa: E402 -- must follow the sys.path insert above
     AXES,
@@ -52,13 +55,13 @@ from nutribench_core import (  # noqa: E402 -- must follow the sys.path insert a
     format_axis_value,
     grade_row,
     is_transport_error,
-    map_bounded_ordered,
     parse_json,
 )
 from nutribench_runner import (  # noqa: E402 -- must follow the sys.path insert above
     NB_RESPONSE_SCHEMA,
     SPLIT_PATHS,
     _post_json,
+    _run_rows_bounded,
     _validate_http_url,
     load_split,
 )
@@ -358,6 +361,12 @@ def main() -> int:
     p.add_argument("--split", default="v2", choices=list(SPLIT_PATHS))
     p.add_argument("--max-rows", type=int, default=20)
     p.add_argument(
+        "--checkpoint",
+        type=Path,
+        default=None,
+        help="JSONL checkpoint file for resuming interrupted runs",
+    )
+    p.add_argument(
         "--concurrency",
         type=int,
         default=1,
@@ -380,14 +389,23 @@ def main() -> int:
     candidate_counts: list[int] = []
 
     row_pairs = list(zip(rows, retrieved, strict=True))
-    results = map_bounded_ordered(
-        lambda pair: ollama_generate_rag(
+    checkpoint_metadata = {
+        "runner": "rag",
+        "model": args.model,
+        "split": args.split,
+        "max_rows": args.max_rows,
+        "rows": len(rows),
+    }
+    results = _run_rows_bounded(
+        rows,
+        lambda idx, row: ollama_generate_rag(
             model=args.model,
-            meal_description=pair[0]["meal_description"],
-            candidates=pair[1][0],
+            meal_description=row["meal_description"],
+            candidates=retrieved[idx][0],
         ),
-        row_pairs,
         concurrency=args.concurrency,
+        checkpoint_path=args.checkpoint,
+        checkpoint_metadata=checkpoint_metadata,
     )
     for i, ((row, (candidates, keywords)), (parsed, elapsed, raw)) in enumerate(
         zip(row_pairs, results, strict=True)
