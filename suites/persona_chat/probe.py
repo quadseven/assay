@@ -1,7 +1,7 @@
 """Fire the persona prompts at a served endpoint and report verdicts + speed.
 
 The thin IO seam, mirroring spark_serving/probe.py. Every decision about what
-a response MEANS lives in `contracts.py` (pure, unit-tested); this module only
+a response MEANS lives in `persona_contracts.py` (pure, unit-tested); this module only
 performs requests and hands bodies over.
 
     python probe.py --url http://<node>:<port> --model <served-id>
