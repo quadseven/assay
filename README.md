@@ -221,9 +221,10 @@ attempts. Those cells publish no qualification rate. Decode speed alone does
 not establish coding ability, and measurements on different corpora are not
 directly comparable.
 
-The current runner checks read, write, process and network boundaries before
-each attempt and grades generated tests in a second box without network
-access. It refuses to run when its containment prerequisites or probes fail.
+The current runner proves read, write, process and network containment
+boundaries at sweep preflight and grades shipped and hidden tests in two
+disjoint boxes without network access. It refuses to run when its containment
+prerequisites or probes fail.
 [The suite README](suites/agentic_coding/README.md) explains those boundaries
 and the measurement limits. These checks establish harness containment,
 not the correctness of an unmeasured model.
