@@ -10,6 +10,7 @@ import contextlib
 import importlib.util
 import io
 import json
+import re
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -382,6 +383,62 @@ class TestHttpxPoolingAndCliFlags(unittest.TestCase):
             probe._resolve_prompts("greeting")
         with self.assertRaises(ValueError):
             probe._resolve_prompts([])
+
+
+class TestDocsAndDocstringParity(unittest.TestCase):
+    _ROOT = Path(__file__).resolve().parents[1]
+    _SUITE_README = _ROOT / "suites" / "persona_chat" / "README.md"
+    _ROOT_README = _ROOT / "README.md"
+
+    def _probe_cli_flags(self) -> set[str]:
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            with self.assertRaises(SystemExit) as ctx:
+                probe.main(["--help"])
+        self.assertEqual(ctx.exception.code, 0)
+        flags = set(re.findall(r"--[a-z][a-z0-9-]*", buf.getvalue()))
+        flags.discard("--help")
+        self.assertTrue(flags, "expected CLI flags from probe.py --help")
+        return flags
+
+    def test_probe_docstring_references_persona_contracts(self):
+        doc = probe.__doc__ or ""
+        self.assertIn("persona_contracts.py", doc)
+        self.assertIsNone(
+            re.search(r"(?<![A-Za-z0-9_])contracts\.py\b", doc),
+            "probe.py module docstring should reference persona_contracts.py, not bare contracts.py",
+        )
+
+    def test_suite_readme_documents_cli_flags_prompts_envelope_output_and_exit_code(self):
+        import persona_prompts
+
+        readme = self._SUITE_README.read_text(encoding="utf-8")
+        self.assertTrue(readme.isascii(), "suites/persona_chat/README.md must stay ASCII-only")
+
+        for flag in sorted(self._probe_cli_flags()):
+            with self.subTest(flag=flag):
+                self.assertIn(flag, readme)
+
+        for prompt_name in persona_prompts.PROMPTS:
+            with self.subTest(prompt=prompt_name):
+                self.assertIn(prompt_name, readme)
+
+        self.assertIn("ProbeResponseError", readme)
+        self.assertIn("HTTP 200", readme)
+        for key in ("qualifies", "diagnosis", "summary"):
+            with self.subTest(output_key=key):
+                self.assertIn(key, readme)
+        self.assertRegex(readme, r"(?i)exits?\s+`?1`?")
+
+    def test_root_readme_documents_persona_chat_cli_flags(self):
+        readme = self._ROOT_README.read_text(encoding="utf-8")
+        self.assertTrue(readme.isascii(), "README.md must stay ASCII-only")
+        match = re.search(r"^## Configuration\s*$(.*?)(?=^## |\Z)", readme, re.MULTILINE | re.DOTALL)
+        self.assertIsNotNone(match, "README.md must contain a ## Configuration section")
+        config_section = match.group(1)
+        for flag in sorted(self._probe_cli_flags()):
+            with self.subTest(flag=flag):
+                self.assertIn(flag, config_section)
 
 
 if __name__ == "__main__":

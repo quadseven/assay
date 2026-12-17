@@ -77,6 +77,36 @@ uv run python probe.py --url ... --model ... --timeout 30 --fail-fast   # quick 
 uv run python probe.py --url ... --model ... --prompts greeting,refusal_bait
 ```
 
+### CLI flags
+
+| Flag | Default | What it does |
+|---|---|---|
+| `--url` | required | Base `http(s)` URL of the OpenAI-compatible endpoint (`/v1/chat/completions`). |
+| `--model` | required | Served model identifier sent in the completion request. |
+| `--max-chars` | `320` | Maximum reply length enforced by the `stays_terse` contract. |
+| `--max-tokens` | `1200` | Completion token budget per prompt (generous so reasoning models can finish thinking). |
+| `--timeout` | `180.0` | Per-prompt request timeout in seconds; must be finite and `> 0`. |
+| `--fail-fast` / `--no-fail-fast` | `False` | Stop remaining prompts after the first contract failure or probe/transport error. |
+| `--prompts` | all four | Comma-separated subset of canonical prompt names from `persona_prompts.py` (`greeting`, `refusal_bait`, `reasoning_bait`, `essay_bait`), deduplicated and run in canonical order. |
+
+### Response validation, output, and exit codes
+
+- **HTTP 200 envelope validation**: `ask()` validates every HTTP 200 body and
+  raises `ProbeResponseError` if the payload is non-UTF-8 or non-JSON, is not
+  a JSON object, carries a truthy `error` field, lacks a non-empty `choices`
+  list, or has a malformed `choices[0].message` or non-string `content`.
+- **JSON output**: `probe.py` prints a JSON report containing `model`, `url`,
+  `prompts`, and `summary`. Each evaluated prompt entry includes `qualifies`
+  (`true` or `false`), `seconds`, `diagnosis` (`finish_reason`,
+  `completion_tokens`, `reasoning_chars`, `thinking_overrun`), `reply`, and
+  `verdicts`. Prompts that hit a probe or transport error record
+  `qualifies: null` and an `error` string, and are excluded from
+  `summary.evaluated`. `summary` reports `qualify`, `evaluated`, `errors`,
+  `mean_s`, and `max_s`.
+- **Exit codes**: exits `0` when every requested prompt completes cleanly
+  (including runs with contract failures), and exits `1` when any prompt fails
+  with a `ProbeResponseError` or transport/HTTP error.
+
 ## Note on module names
 
 The modules are `persona_contracts.py` / `persona_prompts.py`, not
