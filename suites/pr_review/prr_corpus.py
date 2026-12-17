@@ -24,7 +24,6 @@ gitignored `seeds.private.json` and `cases.private.json`.
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import re
 import sys
@@ -37,8 +36,10 @@ _TOOLS = str(Path(__file__).resolve().parents[2] / "tools")
 if _TOOLS not in sys.path:
     sys.path.insert(0, _TOOLS)
 
+import corpus_hash  # noqa: E402
 import gh_client  # noqa: E402
 import replay_digests  # noqa: E402
+from corpus_hash import CorpusDrift  # noqa: E402
 from gh_client import GitHubError  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
@@ -57,10 +58,6 @@ _FIX_TITLE = re.compile(r"(?i)^(?:fix|hotfix|revert|undo|restore)|regress|broke"
 _TITLE_REF = re.compile(r"#(\d+)\b")
 _REVERT_TITLE = re.compile(r'^Revert "(.+)"\s*$')
 _REVERTS_BODY = re.compile(r"(?i)\bReverts\s+[\w.-]+/[\w.-]+#(\d+)")
-
-
-class CorpusDrift(RuntimeError):
-    """cases.json no longer matches the digest recorded beside it."""
 
 
 def gh(
@@ -461,18 +458,18 @@ def build_case(
 
 
 def fingerprint(path: Path = CASES) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    return corpus_hash.hash_file(path)
 
 
-def recorded_fingerprint() -> str:
-    return SIDECAR.read_text(encoding="utf-8").split()[0]
+def recorded_fingerprint(sidecar: Path | None = None) -> str:
+    return corpus_hash.read_sidecar(SIDECAR if sidecar is None else sidecar)
 
 
 def verify(path: Path | None = None) -> None:
     """Raise CorpusDrift when the frozen public corpus drifts from corpus.sha256."""
     target = CASES if path is None else path
-    if target == CASES and fingerprint(target) != recorded_fingerprint():
-        raise CorpusDrift(f"{target} does not match {SIDECAR}")
+    if target == CASES:
+        corpus_hash.verify_sidecar(fingerprint(target), SIDECAR, target=target)
 
 
 def load(path: Path = CASES) -> list[dict]:
@@ -727,9 +724,13 @@ def main(argv: list[str] | None = None) -> int:
             cache=gh_client.DiskCache(),
             no_cache=args.no_cache,
         )
-    ok = fingerprint() == recorded_fingerprint()
-    print("corpus matches its sidecar" if ok else "corpus drifted from corpus.sha256")
-    return 0 if ok else 1
+    try:
+        verify()
+    except CorpusDrift:
+        print("corpus drifted from corpus.sha256")
+        return 1
+    print("corpus matches its sidecar")
+    return 0
 
 
 if __name__ == "__main__":

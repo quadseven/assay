@@ -31,11 +31,19 @@ Pure apart from reading the case files: no network, no subprocess, no clock.
 
 from __future__ import annotations
 
-import hashlib
 import json
 import re
+import sys
 from pathlib import Path
 from typing import Any
+
+_TOOLS = str(Path(__file__).resolve().parents[2] / "tools")
+if _TOOLS not in sys.path:
+    sys.path.insert(0, _TOOLS)
+
+import corpus_hash  # noqa: E402
+
+CorpusDrift = corpus_hash.CorpusDrift
 
 HERE = Path(__file__).resolve().parent
 CASES_DIR = HERE / "cases"
@@ -53,17 +61,19 @@ class CorpusError(ValueError):
 
 def fingerprint(cases_dir: Path = CASES_DIR) -> str:
     """sha256 over every case file's name and bytes, in name order."""
-    digest = hashlib.sha256()
-    for path in sorted(cases_dir.glob("*.json")):
-        digest.update(path.name.encode())
-        digest.update(b"\0")
-        digest.update(path.read_bytes())
-        digest.update(b"\0")
-    return digest.hexdigest()
+    return corpus_hash.hash_directory(cases_dir, "*.json")
 
 
 def recorded_fingerprint(sidecar: Path = SIDECAR) -> str:
-    return sidecar.read_text(encoding="utf-8").split()[0] if sidecar.exists() else ""
+    """Return the digest recorded in `sidecar`, or "" when the sidecar is absent."""
+    if not sidecar.exists():
+        return ""
+    return corpus_hash.read_sidecar(sidecar)
+
+
+def verify(cases_dir: Path = CASES_DIR, sidecar: Path = SIDECAR) -> str:
+    """Verify `cases_dir` against `sidecar`, raising `CorpusDrift` on drift."""
+    return corpus_hash.verify_sidecar(fingerprint(cases_dir), sidecar, target=cases_dir)
 
 
 def validate_case_id(case_id: Any) -> str:
