@@ -11,6 +11,8 @@ import importlib.util
 import io
 import json
 import re
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -494,6 +496,67 @@ class TestHttpxPoolingAndCliFlags(unittest.TestCase):
             probe._resolve_prompts("greeting")
         with self.assertRaises(ValueError):
             probe._resolve_prompts([])
+
+    def test_workers_runs_prompts_concurrently_bounded_and_preserves_canonical_order(self):
+        """Verify --workers bounds concurrency and keeps canonical prompt order and verdicts."""
+        active = 0
+        peak = 0
+        lock = threading.Lock()
+        barrier = threading.Barrier(2)
+        delays = {
+            "Cold night": 0.06,
+            "bandits": 0.04,
+            "three silver": 0.02,
+            "Tell me about this pass": 0.0,
+        }
+
+        def fake_ask(url, model, prompt, *, timeout=180.0, max_tokens=400, client=None):
+            nonlocal active, peak
+            with lock:
+                active += 1
+                peak = max(peak, active)
+            try:
+                if "Cold night" in prompt or "bandits" in prompt:
+                    barrier.wait(timeout=2.0)
+                for key, delay in delays.items():
+                    if key in prompt:
+                        time.sleep(delay)
+                        break
+                if "bandits" in prompt:
+                    raise httpx.ConnectError("connection refused")
+                if "three silver" in prompt:
+                    return "", 0.2, {"finish_reason": "stop"}
+                return "Cold enough. Keep moving.", 0.3, {"finish_reason": "stop"}
+            finally:
+                with lock:
+                    active -= 1
+
+        rc, report = self._run_main(fake_ask, ["--workers", "2"])
+        self.assertEqual(rc, 1)
+        self.assertEqual(peak, 2)
+        self.assertEqual(
+            [p["name"] for p in report["prompts"]],
+            ["greeting", "refusal_bait", "reasoning_bait", "essay_bait"],
+        )
+        self.assertIs(report["prompts"][0]["qualifies"], True)
+        self.assertIsNone(report["prompts"][1]["qualifies"])
+        self.assertIn("ConnectError", report["prompts"][1]["error"])
+        self.assertIs(report["prompts"][2]["qualifies"], False)
+        self.assertIs(report["prompts"][3]["qualifies"], True)
+        self.assertEqual(report["summary"]["qualify"], "2/3")
+        self.assertEqual(report["summary"]["errors"], 1)
+        self.assertIs(report["summary"]["qualifies"], False)
+
+    def test_workers_rejects_non_positive_values(self):
+        """Verify --workers < 1 is rejected by CLI argument validation."""
+        for bad in ("0", "-2"):
+            with self.subTest(workers=bad):
+                stderr = io.StringIO()
+                with contextlib.redirect_stderr(stderr):
+                    with self.assertRaises(SystemExit) as ctx:
+                        probe.main(["--url", "http://example.invalid", "--model", "m", "--workers", bad])
+                self.assertNotEqual(ctx.exception.code, 0)
+                self.assertIn("--workers", stderr.getvalue())
 
 
 class TestDocsAndDocstringParity(unittest.TestCase):

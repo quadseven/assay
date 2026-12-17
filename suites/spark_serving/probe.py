@@ -39,6 +39,7 @@ _TOOLS_DIR = str(Path(__file__).resolve().parents[2] / "tools")
 if _TOOLS_DIR not in sys.path:
     sys.path.insert(0, _TOOLS_DIR)
 
+import exec_pool  # noqa: E402
 from http_client import validate_http_url  # noqa: E402
 
 ALL_CONTRACTS: tuple[str, ...] = ("json_object", "tool_calling", "vision", "context")
@@ -46,6 +47,7 @@ _CONTEXT_SENTINEL = "SPARK-CTX-7F3A9C2E"
 _DEFAULT_TRIALS = 3
 _DEFAULT_CONTEXT_TOKENS = 24576
 _DEFAULT_DECODE_SAMPLES = 3
+_DEFAULT_WORKERS = 1
 _PROPAGATED_4XX_STATUS_CODES = frozenset({401, 403, 408, 429})
 _HTTP_BODY_SNIPPET_LIMIT = 160
 
@@ -475,16 +477,24 @@ def _run_contract_trials(
     call_fn: Callable[[int], Verdict],
     trials: int,
     fail_fast: bool,
+    *,
+    workers: int = _DEFAULT_WORKERS,
 ) -> tuple[list[Verdict], float]:
-    verdicts: list[Verdict] = []
-    elapsed_total = 0.0
-    for trial_idx in range(trials):
+    def _run_one(trial_idx: int) -> tuple[Verdict, float]:
         t = time.monotonic()
         verdict = _run_contract_call(name, lambda idx=trial_idx: call_fn(idx))
-        elapsed_total += time.monotonic() - t
-        verdicts.append(verdict)
-        if fail_fast and not verdict.held:
-            break
+        return verdict, time.monotonic() - t
+
+    should_stop = (lambda pair: not pair[0].held) if fail_fast else None
+    pairs = exec_pool.map_bounded(
+        range(trials),
+        _run_one,
+        max_workers=workers,
+        fail_fast=True,
+        should_stop=should_stop,
+    )
+    verdicts = [verdict for verdict, _ in pairs]
+    elapsed_total = sum(elapsed for _, elapsed in pairs)
     return verdicts, elapsed_total
 
 
@@ -559,6 +569,44 @@ def _make_contract_callable(
     return _run_context_trial
 
 
+def _run_contracts_concurrent(
+    selected: Sequence[str],
+    chat: str,
+    model: str,
+    trials: int,
+    context_tokens: int,
+    client: httpx.Client,
+    *,
+    seed: int | None,
+    workers: int,
+) -> tuple[list[Verdict], dict[str, float | int | None]]:
+    """Run all (contract, trial) pairs with bounded concurrency in canonical order."""
+    callables = {
+        name: _make_contract_callable(name, chat, model, trials, context_tokens, client, seed=seed)
+        for name in selected
+    }
+    tasks = [(name, trial_idx) for name in selected for trial_idx in range(trials)]
+
+    def _run_task(task: tuple[str, int]) -> tuple[str, Verdict, float]:
+        name, trial_idx = task
+        t = time.monotonic()
+        verdict = _run_contract_call(name, lambda fn=callables[name], idx=trial_idx: fn(idx))
+        return name, verdict, time.monotonic() - t
+
+    outcomes = exec_pool.map_bounded(tasks, _run_task, max_workers=workers, fail_fast=True)
+    grouped: dict[str, list[tuple[Verdict, float]]] = {name: [] for name in selected}
+    for name, verdict, elapsed in outcomes:
+        grouped[name].append((verdict, elapsed))
+    results: list[Verdict] = []
+    timings: dict[str, float | int | None] = {}
+    for name in selected:
+        verdicts = [v for v, _ in grouped[name]]
+        elapsed_total = sum(el for _, el in grouped[name])
+        results.append(_aggregate_trials(name, verdicts))
+        timings[f"{name}_s"] = round(elapsed_total / len(verdicts), 2)
+    return results, timings
+
+
 def probe(
     base_url: str,
     model: str,
@@ -568,11 +616,14 @@ def probe(
     fail_fast: bool = True,
     contracts: Sequence[str] | None = None,
     seed: int | None = None,
+    workers: int = _DEFAULT_WORKERS,
 ) -> dict:
     if trials < 1:
         raise ValueError(f"trials must be >= 1, got {trials}")
     if context_tokens < 1:
         raise ValueError(f"context_tokens must be >= 1, got {context_tokens}")
+    if workers < 1:
+        raise ValueError(f"workers must be >= 1, got {workers}")
     selected = _resolve_contracts(contracts)
     validate_http_url(base_url)
 
@@ -582,24 +633,39 @@ def probe(
     any_failed = False
 
     with httpx.Client() as client:
-        for name in selected:
-            call_fn = _make_contract_callable(
-                name,
+        if not fail_fast and workers > 1:
+            results, timings = _run_contracts_concurrent(
+                selected,
                 chat,
                 model,
                 trials,
                 context_tokens,
                 client,
                 seed=seed,
+                workers=workers,
             )
-            verdicts, elapsed_total = _run_contract_trials(name, call_fn, trials, fail_fast)
-            aggregated = _aggregate_trials(name, verdicts)
-            results.append(aggregated)
-            timings[f"{name}_s"] = round(elapsed_total / len(verdicts), 2)
-            if not aggregated.held:
-                any_failed = True
-                if fail_fast:
-                    break
+            any_failed = any(not verdict.held for verdict in results)
+        else:
+            for name in selected:
+                call_fn = _make_contract_callable(
+                    name,
+                    chat,
+                    model,
+                    trials,
+                    context_tokens,
+                    client,
+                    seed=seed,
+                )
+                verdicts, elapsed_total = _run_contract_trials(
+                    name, call_fn, trials, fail_fast, workers=workers
+                )
+                aggregated = _aggregate_trials(name, verdicts)
+                results.append(aggregated)
+                timings[f"{name}_s"] = round(elapsed_total / len(verdicts), 2)
+                if not aggregated.held:
+                    any_failed = True
+                    if fail_fast:
+                        break
 
         if fail_fast and any_failed:
             timings["decode_tok_s"] = None
@@ -646,31 +712,35 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help=f"Comma-separated subset of contracts to run ({', '.join(ALL_CONTRACTS)}).",
     )
+    ap.add_argument(
+        "--workers",
+        type=int,
+        default=_DEFAULT_WORKERS,
+        help="Maximum concurrent contract/trial requests (default: 1).",
+    )
     args = ap.parse_args(argv)
     if args.trials < 1:
         ap.error("--trials must be >= 1")
     if args.context_tokens < 1:
         ap.error("--context-tokens must be >= 1")
+    if args.workers < 1:
+        ap.error("--workers must be >= 1")
     selected_contracts: tuple[str, ...] | None = None
     if args.contracts is not None:
         try:
             selected_contracts = _parse_contracts_arg(args.contracts)
         except ValueError as e:
             ap.error(str(e))
-    print(
-        json.dumps(
-            probe(
-                args.url,
-                args.model,
-                trials=args.trials,
-                context_tokens=args.context_tokens,
-                fail_fast=args.fail_fast,
-                contracts=selected_contracts,
-                seed=args.seed,
-            ),
-            indent=2,
-        )
-    )
+    probe_kwargs: dict[str, object] = {
+        "trials": args.trials,
+        "context_tokens": args.context_tokens,
+        "fail_fast": args.fail_fast,
+        "contracts": selected_contracts,
+        "seed": args.seed,
+    }
+    if args.workers != _DEFAULT_WORKERS:
+        probe_kwargs["workers"] = args.workers
+    print(json.dumps(probe(args.url, args.model, **probe_kwargs), indent=2))
     return 0
 
 

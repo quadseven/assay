@@ -10,6 +10,8 @@ import re
 import shutil
 import subprocess
 import tarfile
+import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -917,6 +919,78 @@ def test_payload_packs_scanner_bytes_and_omits_when_none(monkeypatch):
 
     with tarfile.open(fileobj=io.BytesIO(replay.payload(CASES[:1], {}, None)), mode="r") as tar:
         assert "scanner/check_private_leaks.py" not in tar.getnames()
+        assert "harness/exec_pool.py" in tar.getnames()
+
+
+def test_lg_inbox_placement_runs_concurrently_bounded_and_preserves_order_and_statuses(tmp_path, monkeypatch):
+    """Verify lg_inbox.placement bounds workers, preserves case order, and maps return codes."""
+    import lg_inbox
+
+    infra = tmp_path / "infra"
+    guard_path = infra / ".github" / "scripts" / "pv_placement_guard.py"
+    guard_path.parent.mkdir(parents=True)
+    guard_path.write_text("# stub guard\n", encoding="utf-8")
+    work = tmp_path / "work"
+    work.mkdir()
+
+    def _case(cid: str, path: str | None) -> dict:
+        scenario = {"placement": {"rendered": {"id": cid}, "cluster": {}, "paths": [path]}} if path else {}
+        return {"id": cid, "scenario": scenario}
+
+    cases = [
+        _case("c0-na", None),
+        _case("c1-pass", "p1.yaml"),
+        _case("c2-block", "p2.yaml"),
+        _case("c3-err", "p3.yaml"),
+        _case("c4-pass", "p4.yaml"),
+    ]
+
+    active = 0
+    peak = 0
+    lock = threading.Lock()
+    barrier = threading.Barrier(2)
+
+    def fake_run(argv, **kwargs):
+        nonlocal active, peak
+        path_arg = argv[-1]
+        with lock:
+            active += 1
+            peak = max(peak, active)
+        try:
+            if path_arg in ("p1.yaml", "p2.yaml"):
+                barrier.wait(timeout=2.0)
+            delays = {"p1.yaml": 0.05, "p2.yaml": 0.03, "p3.yaml": 0.01, "p4.yaml": 0.0}
+            time.sleep(delays[path_arg])
+            outcomes = {
+                "p1.yaml": (0, "ok p1", ""),
+                "p2.yaml": (1, "", "blocked p2"),
+                "p3.yaml": (2, "", "crash p3"),
+                "p4.yaml": (0, "ok p4", ""),
+            }
+            rc, out, err = outcomes[path_arg]
+            return SimpleNamespace(returncode=rc, stdout=out, stderr=err)
+        finally:
+            with lock:
+                active -= 1
+
+    monkeypatch.setattr(lg_inbox.subprocess, "run", fake_run)
+    rows = lg_inbox.placement(cases, infra, work, max_workers=2)
+
+    assert peak == 2
+    assert [r["case"] for r in rows] == ["c0-na", "c1-pass", "c2-block", "c3-err", "c4-pass"]
+    assert [r["status"] for r in rows] == ["n/a", "passed", "blocked", "error", "passed"]
+    assert rows[1]["detail"] == "ok p1"
+    assert rows[2]["detail"] == "blocked p2"
+    assert rows[3]["detail"] == "crash p3"
+
+    # Absent guard maps placement cases to status="absent" without spawning subprocesses.
+    guard_path.unlink()
+    absent_rows = lg_inbox.placement(cases[:2], infra, work, max_workers=2)
+    assert [r["status"] for r in absent_rows] == ["n/a", "absent"]
+
+    # CLI rejects --workers < 1.
+    with pytest.raises(SystemExit):
+        lg_inbox.main([str(tmp_path), "--workers", "0"])
 
 
 def test_replay_main_scopes_json_scrubbing_and_records_leak_scanner_sha256(tmp_path, monkeypatch):

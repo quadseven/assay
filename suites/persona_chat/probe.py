@@ -31,7 +31,10 @@ _TOOLS = str(Path(__file__).resolve().parents[2] / "tools")
 if _TOOLS not in sys.path:
     sys.path.insert(0, _TOOLS)
 
+import exec_pool  # noqa: E402
 from http_client import validate_http_url  # noqa: E402
+
+_DEFAULT_WORKERS = 1
 
 
 class ProbeResponseError(RuntimeError):
@@ -193,6 +196,40 @@ def _build_summary(
     }
 
 
+def _run_prompt(
+    name: str,
+    *,
+    url: str,
+    model: str,
+    timeout: float,
+    max_tokens: int,
+    max_chars: int,
+    client: httpx.Client,
+) -> dict:
+    """Send one persona prompt and grade the reply or record a probe/transport error."""
+    try:
+        reply, elapsed, diagnosis = ask(
+            url,
+            model,
+            prompts.build(name),
+            timeout=timeout,
+            max_tokens=max_tokens,
+            client=client,
+        )
+    except (ProbeResponseError, httpx.HTTPError, TimeoutError, OSError) as e:
+        return {"name": name, "qualifies": None, "error": f"{type(e).__name__}: {e}"}
+    verdicts = contracts.grade(reply, max_chars=max_chars)
+    ok = contracts.qualifies(verdicts)
+    return {
+        "name": name,
+        "qualifies": ok,
+        "seconds": round(elapsed, 2),
+        "diagnosis": diagnosis,
+        "reply": reply.strip()[:400],
+        "verdicts": [{"name": v.name, "held": v.held, "detail": v.detail} for v in verdicts],
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--url", required=True)
@@ -223,9 +260,17 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help=f"Comma-separated subset of prompts to run ({', '.join(prompts.PROMPTS)}).",
     )
+    ap.add_argument(
+        "--workers",
+        type=int,
+        default=_DEFAULT_WORKERS,
+        help="Maximum concurrent prompt requests (default: 1).",
+    )
     args = ap.parse_args(argv)
     if not math.isfinite(args.timeout) or args.timeout <= 0:
         ap.error("--timeout must be a finite number > 0")
+    if args.workers < 1:
+        ap.error("--workers must be >= 1")
     selected_prompts = tuple(prompts.PROMPTS)
     if args.prompts is not None:
         try:
@@ -233,40 +278,25 @@ def main(argv: list[str] | None = None) -> int:
         except ValueError as e:
             ap.error(str(e))
 
-    report: dict = {"model": args.model, "url": args.url, "prompts": []}
+    should_stop = (lambda entry: "error" in entry or not entry["qualifies"]) if args.fail_fast else None
     with httpx.Client() as client:
-        for name in selected_prompts:
-            try:
-                reply, elapsed, diagnosis = ask(
-                    args.url,
-                    args.model,
-                    prompts.build(name),
-                    timeout=args.timeout,
-                    max_tokens=args.max_tokens,
-                    client=client,
-                )
-            except (ProbeResponseError, httpx.HTTPError, TimeoutError, OSError) as e:
-                report["prompts"].append(
-                    {"name": name, "qualifies": None, "error": f"{type(e).__name__}: {e}"}
-                )
-                if args.fail_fast:
-                    break
-                continue
-            verdicts = contracts.grade(reply, max_chars=args.max_chars)
-            ok = contracts.qualifies(verdicts)
-            report["prompts"].append(
-                {
-                    "name": name,
-                    "qualifies": ok,
-                    "seconds": round(elapsed, 2),
-                    "diagnosis": diagnosis,
-                    "reply": reply.strip()[:400],
-                    "verdicts": [{"name": v.name, "held": v.held, "detail": v.detail} for v in verdicts],
-                }
-            )
-            if args.fail_fast and not ok:
-                break
+        prompt_results = exec_pool.map_bounded(
+            selected_prompts,
+            lambda name: _run_prompt(
+                name,
+                url=args.url,
+                model=args.model,
+                timeout=args.timeout,
+                max_tokens=args.max_tokens,
+                max_chars=args.max_chars,
+                client=client,
+            ),
+            max_workers=args.workers,
+            fail_fast=args.fail_fast,
+            should_stop=should_stop,
+        )
 
+    report: dict = {"model": args.model, "url": args.url, "prompts": prompt_results}
     report["summary"] = _build_summary(report["prompts"], selected_prompts)
     print(json.dumps(report, indent=2))
     return 1 if report["summary"]["errors"] else 0

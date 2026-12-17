@@ -120,6 +120,9 @@ uv run python suites/spark_serving/probe.py --url http://192.0.2.1:8000 --model 
   `vision` is omitted and long prompt construction when `context` is omitted).
   Partial runs always set `qualifies` to `false`, even when every selected
   contract holds, because qualification requires all four contracts.
+- `--workers` (optional, default `1`, minimum `1`): maximum concurrent
+  contract/trial requests executed via `tools/exec_pool.py`. Decode-throughput
+  sampling stays sequential so concurrent requests do not skew `decode_tok_s`.
 - HTTP error handling: authentication/authorization errors (`401`, `403`),
   transient HTTP errors (`408`, `429`, `5xx`), and transport errors propagate
   so broken credentials or an unhealthy server are never recorded as model
