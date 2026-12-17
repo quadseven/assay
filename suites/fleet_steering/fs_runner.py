@@ -39,9 +39,9 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import fs_corpus
-import fs_engine
 import fs_grade
 import fs_paths
+from fs_defaults import DEFAULT_TIMEOUT
 
 _TOOLS = str(Path(__file__).resolve().parents[2] / "tools")
 if _TOOLS not in sys.path:
@@ -111,6 +111,8 @@ def _run_live_case(
     transport: Callable[..., dict],
     checkpoint: RunCheckpoint | None = None,
 ) -> tuple[str, list]:
+    import fs_engine
+
     case_id = case["id"]
     if checkpoint is not None:
         cached = checkpoint.get(case_id)
@@ -139,6 +141,8 @@ def _run_live_case(
 def run_live(
     cases: list[dict], index: list[fs_grade.File] | fs_grade.FileIndex, args: argparse.Namespace
 ) -> dict[str, list]:
+    import fs_engine
+
     key = fs_engine.key_from_env(args.engine_key_env)
     live_cases = [case for case in cases if case.get("answer")]
     if not live_cases:
@@ -280,7 +284,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     ap.add_argument("--engine-model", default="", help="model name for the live arm")
     ap.add_argument("--engine-key-env", default=None, help="environment variable holding the engine key")
-    ap.add_argument("--engine-timeout", type=int, default=fs_engine.DEFAULT_TIMEOUT)
+    ap.add_argument("--engine-timeout", type=int, default=DEFAULT_TIMEOUT)
     ap.add_argument(
         "--jobs",
         type=int,

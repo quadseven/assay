@@ -13,13 +13,13 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from fs_defaults import DEFAULT_TIMEOUT
+
 _TOOLS = str(Path(__file__).resolve().parents[2] / "tools")
 if _TOOLS not in sys.path:
     sys.path.insert(0, _TOOLS)
 
 from http_client import HttpClientPool, post_json  # noqa: E402
-
-DEFAULT_TIMEOUT = 120
 
 # The steering text sent with every prompt is capped: a whole fleet tree does
 # not fit a small context, and the case's own checks already name the files

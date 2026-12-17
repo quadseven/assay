@@ -15,6 +15,7 @@ import logging
 import os
 import re
 import subprocess
+import sys
 import threading
 import time
 import warnings
@@ -37,6 +38,38 @@ HERE = Path(__file__).resolve().parent.parent
 SUITE = HERE / "suites" / "fleet_steering"
 CASES = SUITE / "cases"
 AT_GRUG = "\x40" + "grug"
+
+
+def test_static_runner_without_site_packages(tmp_path):
+    runner = [sys.executable, "-E", "-S", str(SUITE / "fs_runner.py")]
+    fingerprint = subprocess.run([*runner, "--fingerprint"], capture_output=True, text=True)
+    assert fingerprint.returncode == 0, fingerprint.stderr
+    assert fingerprint.stdout.strip() == fs_corpus.fingerprint(CASES)
+
+    # An empty root must reach the grader and fail the selected case.
+    check = subprocess.run(
+        [
+            *runner,
+            "--root",
+            str(tmp_path),
+            "--check",
+            "--only",
+            "owner-write-hook",
+            "--min-cases",
+            "1",
+            "--no-baseline",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert check.returncode == 1
+    assert "0/1 cases pass" in check.stdout
+    assert "FAIL owner-write-hook" in check.stderr
+
+
+def test_live_timeout_matches_engine_default():
+    assert fs_runner.parse_args([]).engine_timeout == fs_engine.DEFAULT_TIMEOUT == 120
+    assert fs_runner.parse_args(["--engine-timeout", "9"]).engine_timeout == 9
 
 
 def _file(root: str, path: str, text: str) -> fs_grade.File:
