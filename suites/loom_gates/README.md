@@ -136,5 +136,7 @@ merges, closes an issue or pushes to a real remote.
 
 ## Results
 
-`results/` holds each committed run: `<name>.json` (every gate result, the
-checkouts' SHAs, the corpus fingerprint) and `<name>.md` (the tables).
+`results/` holds active committed runs whose `meta.fingerprint` matches the
+current `corpus.sha256`: `<name>.json` (every gate result, the checkouts' SHAs,
+the corpus fingerprint) and `<name>.md` (the tables). Historical runs recorded
+against earlier corpus revisions are preserved intact under `results/archive/`.

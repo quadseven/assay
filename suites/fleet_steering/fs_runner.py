@@ -50,7 +50,8 @@ _TOOLS = str(Path(__file__).resolve().parents[2] / "tools")
 if _TOOLS not in sys.path:
     sys.path.insert(0, _TOOLS)
 
-from checkpoint import RunCheckpoint  # noqa: E402 -- must follow the sys.path insert above
+import corpus_hash  # noqa: E402 -- must follow the sys.path insert above
+from checkpoint import RunCheckpoint  # noqa: E402
 from provenance import (  # noqa: E402
     DecodingConfig,
     add_decoding_args,
@@ -418,24 +419,33 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return args
 
 
-def _check_corpus_fingerprint(args: argparse.Namespace) -> tuple[str, int | None]:
-    """Verify or update the corpus fingerprint sidecar; return (fingerprint, error_code)."""
+def _check_corpus_fingerprint(args: argparse.Namespace) -> tuple[str, bool, int | None]:
+    """Verify or update the corpus fingerprint sidecar; return (fingerprint, frozen, error_code)."""
     sidecar = args.cases.parent / "corpus.sha256"
     current = fs_corpus.fingerprint(args.cases)
     if args.update_corpus:
         sidecar.write_text(current + "\n", encoding="utf-8")
-        return current, None
+        return current, True, None
     if args.allow_unfrozen:
-        return current, None
-    recorded = sidecar.read_text(encoding="utf-8").split()[0] if sidecar.exists() else ""
-    if recorded and recorded != current:
-        print(
-            "corpus.sha256 does not match the cases; update it in the same change as the case "
-            "(`--update-corpus`) or pass --allow-unfrozen",
-            file=sys.stderr,
-        )
-        return current, 2
-    return current, None
+        return current, False, None
+    try:
+        corpus_hash.verify_sidecar(current, sidecar, target=args.cases)
+    except fs_corpus.CorpusDrift as exc:
+        detail = str(exc)
+        if "does not match" in detail:
+            print(
+                f"corpus.sha256 does not match the cases ({detail}); update it in the same change as the "
+                "case (`--update-corpus`) or pass --allow-unfrozen",
+                file=sys.stderr,
+            )
+        else:
+            print(
+                f"{detail}; update it in the same change as the case (`--update-corpus`) or pass "
+                "--allow-unfrozen",
+                file=sys.stderr,
+            )
+        return current, False, 2
+    return current, True, None
 
 
 def _select_cases(args: argparse.Namespace) -> tuple[list[dict] | None, int | None]:
@@ -513,6 +523,7 @@ def _write_outputs(
     live_evidence: Mapping[str, Mapping[str, str]] | None = None,
     *,
     corpus_sha256: str | None = None,
+    frozen: bool = True,
     decoding: DecodingConfig | None = None,
 ) -> None:
     """Write optional JSON, markdown, and journal outputs."""
@@ -533,6 +544,7 @@ def _write_outputs(
                 "min_cases": args.min_cases,
                 "only": list(args.only),
                 "case_count": len(results),
+                "frozen": frozen,
             },
         )
         args.out.write_text(
@@ -541,6 +553,7 @@ def _write_outputs(
                     "cases": [_case_output_record(r, evidence_map.get(r.id)) for r in results],
                     "pass_rate": fs_grade.pass_rate(results),
                     "regressions": regressions,
+                    "frozen": frozen,
                     "provenance": provenance,
                 },
                 indent=1,
@@ -686,7 +699,7 @@ def rescore(path: Path | str, *, cases_dir: Path = fs_corpus.CASES_DIR) -> int:
 
 
 def _run_grade(args: argparse.Namespace) -> int:
-    current, fp_exit = _check_corpus_fingerprint(args)
+    current, frozen, fp_exit = _check_corpus_fingerprint(args)
     if fp_exit is not None:
         return fp_exit
     cases, select_exit = _select_cases(args)
@@ -718,6 +731,7 @@ def _run_grade(args: argparse.Namespace) -> int:
         regressions,
         live_evidence=live_evidence,
         corpus_sha256=current,
+        frozen=frozen,
         decoding=effective_decoding,
     )
 

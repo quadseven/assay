@@ -1459,5 +1459,70 @@ def test_fs_runner_main_helpers_cover_fingerprint_list_only_unfrozen_and_outputs
     assert code == 0
     payload = json.loads(out_json.read_text(encoding="utf-8"))
     assert payload["pass_rate"] == 1.0
+    assert payload["frozen"] is True
+    assert payload["provenance"]["runner_params"]["frozen"] is True
     assert payload["cases"][0]["id"] == "synthetic-case"
     assert "1/1 cases pass" in out_md.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    ("sidecar_mode", "expected_err"),
+    [
+        ("missing", "cannot read corpus sidecar"),
+        ("empty", "empty file"),
+        ("whitespace", "empty file"),
+        ("malformed", "expected 64-char lowercase hex digest"),
+        ("unreadable", "cannot read corpus sidecar"),
+        ("mismatched", "corpus.sha256 does not match"),
+    ],
+)
+def test_fs_runner_fails_closed_on_bad_sidecar_and_records_unfrozen_opt_out(
+    tmp_path, capsys, sidecar_mode, expected_err
+):
+    """Missing, empty, unreadable, malformed, or mismatched corpus.sha256 fails closed unless --allow-unfrozen."""
+    cases_dir = tmp_path / "cases"
+    cases_dir.mkdir()
+    case = _valid_static_case()
+    (cases_dir / f"{case['id']}.json").write_text(json.dumps(case), encoding="utf-8")
+    sidecar = tmp_path / "corpus.sha256"
+
+    if sidecar_mode == "empty":
+        sidecar.write_text("", encoding="utf-8")
+    elif sidecar_mode == "whitespace":
+        sidecar.write_text("   \n\t\n", encoding="utf-8")
+    elif sidecar_mode == "malformed":
+        sidecar.write_text("not-a-valid-sha256\n", encoding="utf-8")
+    elif sidecar_mode == "unreadable":
+        sidecar.mkdir()
+    elif sidecar_mode == "mismatched":
+        sidecar.write_text("0" * 64 + "\n", encoding="utf-8")
+
+    root = tmp_path / "fleet"
+    root.mkdir()
+    (root / "RULES.md").write_text("rule\n", encoding="utf-8")
+    out_json = tmp_path / "out.json"
+    base_argv = [
+        "--cases",
+        str(cases_dir),
+        "--root",
+        str(root),
+        "--no-baseline",
+        "--min-cases",
+        "1",
+        "--out",
+        str(out_json),
+    ]
+
+    assert fs_runner.main(base_argv) == 2
+    err = capsys.readouterr().err
+    assert expected_err in err
+    assert "corpus.sha256" in err
+    assert "--allow-unfrozen" in err
+    assert not out_json.exists()
+
+    assert fs_runner.main([*base_argv, "--allow-unfrozen"]) == 0
+    capsys.readouterr()
+    payload = json.loads(out_json.read_text(encoding="utf-8"))
+    assert payload["frozen"] is False
+    assert payload["provenance"]["runner_params"]["frozen"] is False
+    assert payload["provenance"]["corpus_sha256"] == fs_corpus.fingerprint(cases_dir)
