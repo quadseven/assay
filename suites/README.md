@@ -77,10 +77,12 @@ or `fixtures/` in `lane_review/` and `loom_lanes/`).
 2. **Freeze and pin the corpus.** Two corpus pinning patterns are used in this
    repository:
 
-   - **`corpus.sha256`** -- used in `suites/fleet_steering/`,
-     `suites/loom_gates/`, and `suites/pr_review/`. A committed `corpus.sha256`
-     pins the SHA-256 digest of the frozen case files or `cases.json`, and unit
-     tests recompute the digest to fail if the corpus drifts.
+   - **`corpus.sha256`** -- used in `suites/agentic_coding/`,
+     `suites/fleet_steering/`, `suites/fleet_steering/behave/`,
+     `suites/lane_review/`, `suites/loom_gates/`, and `suites/pr_review/`. A
+     committed `corpus.sha256` pins the SHA-256 digest of the frozen case
+     files, fixtures, tasks, or `cases.json`, and unit tests recompute the
+     digest to fail if the corpus drifts.
    - **`.metadata.json` sidecars** -- used in `suites/nutrition/`
      (`eval_prompts_nutribench.metadata.json`) and `suites/review_quality/`
      (`labeled_review_comments.metadata.json`). The sidecar records the sampling

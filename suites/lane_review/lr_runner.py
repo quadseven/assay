@@ -28,11 +28,50 @@ import subprocess
 import sys
 from pathlib import Path
 
-import lr_score
+_TOOLS = str(Path(__file__).resolve().parents[2] / "tools")
+if _TOOLS not in sys.path:
+    sys.path.insert(0, _TOOLS)
+
+import corpus_hash  # noqa: E402
+import lr_score  # noqa: E402
+
+CorpusDrift = corpus_hash.CorpusDrift
 
 HERE = Path(__file__).resolve().parent
-CORPUS = HERE / "fixtures" / "corpus.jsonl"
+FIXTURES_DIR = HERE / "fixtures"
+CORPUS = FIXTURES_DIR / "corpus.jsonl"
+SIDECAR = HERE / "corpus.sha256"
 _REF_RE = re.compile(r"\bISSUE-(\d+)\b")
+
+
+def fingerprint(fixtures_dir: Path = FIXTURES_DIR) -> str:
+    """sha256 over every fixture JSONL file's name and bytes, in name order."""
+    return corpus_hash.hash_directory(fixtures_dir, "*.jsonl")
+
+
+def recorded_fingerprint(sidecar: Path = SIDECAR) -> str:
+    """Return the digest recorded in `sidecar`, or "" when the sidecar is absent."""
+    if not sidecar.exists():
+        return ""
+    return corpus_hash.read_sidecar(sidecar)
+
+
+def verify(fixtures_dir: Path = FIXTURES_DIR, sidecar: Path = SIDECAR) -> str:
+    """Verify `fixtures_dir` against `sidecar`, raising `CorpusDrift` on drift."""
+    return corpus_hash.verify_sidecar(fingerprint(fixtures_dir), sidecar, target=fixtures_dir)
+
+
+def _verify_corpus(corpus_path: Path, *, allow_unfrozen: bool = False) -> None:
+    """Verify the lane_review fixtures sidecar unless `--allow-unfrozen` is set."""
+    if allow_unfrozen:
+        return
+    resolved_dir = corpus_path.resolve().parent
+    if resolved_dir == FIXTURES_DIR.resolve():
+        verify(FIXTURES_DIR, SIDECAR)
+        return
+    sidecar = resolved_dir.parent / "corpus.sha256"
+    if sidecar.exists():
+        verify(resolved_dir, sidecar)
 
 
 def load_corpus(path: Path = CORPUS) -> list[dict]:
@@ -390,6 +429,11 @@ def _parser() -> argparse.ArgumentParser:
     ap.add_argument("--seed", type=int, default=0, help="--pipeline: deterministic replay seed")
     ap.add_argument("--only", help="comma-separated fixture ids to replay")
     ap.add_argument("--sample", type=int, help="replay a fixed sample of N fixtures of each label")
+    ap.add_argument(
+        "--allow-unfrozen",
+        action="store_true",
+        help="run on fixtures that do not match corpus.sha256",
+    )
     return ap
 
 
@@ -443,6 +487,11 @@ def main(argv: list[str] | None = None) -> int:
     _check(ap, args)
     if args.rescore is not None:
         return rescore(args.rescore, show=args.show)
+    try:
+        _verify_corpus(args.corpus, allow_unfrozen=args.allow_unfrozen)
+    except CorpusDrift as exc:
+        print(f"{exc} (pass --allow-unfrozen to run anyway)", file=sys.stderr)
+        return 2
     selected = _selected(args)
     verdicts, name = _verdicts(args, selected)
     s = lr_score.score(verdicts)

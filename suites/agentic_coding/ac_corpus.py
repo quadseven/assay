@@ -2,14 +2,24 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import shutil
 import stat
+import sys
 from pathlib import Path
+
+_TOOLS = str(Path(__file__).resolve().parents[2] / "tools")
+if _TOOLS not in sys.path:
+    sys.path.insert(0, _TOOLS)
+
+import corpus_hash  # noqa: E402
+
+CorpusDrift = corpus_hash.CorpusDrift
 
 HERE = Path(__file__).resolve().parent
 TASKS = HERE / "tasks"
+SIDECAR = HERE / "corpus.sha256"
+FINGERPRINT_LEN = 16
 HOME = Path.home()
 
 # What running the agent's own tests leaves behind, in every task, on every
@@ -19,7 +29,7 @@ BYPRODUCT_DIRS = frozenset({"__pycache__", ".pytest_cache"})
 BYPRODUCT_FILES = frozenset({".DS_Store"})
 
 
-def corpus_fingerprint() -> str:
+def corpus_fingerprint(tasks_dir: Path | None = None) -> str:
     """SHA-256 over every task file, so a run can prove the corpus it graded
     against is the corpus in the repo.
 
@@ -30,16 +40,33 @@ def corpus_fingerprint() -> str:
     the fingerprint beside the results makes that detectable afterwards, and
     re-checking it around every attempt makes it fatal at the time.
     """
-    h = hashlib.sha256()
-    for path in sorted(TASKS.rglob("*")):
-        if not path.is_file():
-            continue
-        rel = path.relative_to(TASKS)
-        if any(part in BYPRODUCT_DIRS for part in rel.parts) or path.name in BYPRODUCT_FILES:
-            continue
-        h.update(str(rel).encode())
-        h.update(path.read_bytes())
-    return h.hexdigest()[:16]
+    root = TASKS if tasks_dir is None else tasks_dir
+    return corpus_hash.hash_tree(
+        root,
+        exclude_dirs=BYPRODUCT_DIRS,
+        exclude_files=BYPRODUCT_FILES,
+        truncate=FINGERPRINT_LEN,
+    )
+
+
+def recorded_fingerprint(sidecar: Path | None = None) -> str:
+    """Return the 16-hex digest recorded in `sidecar`, or "" when absent."""
+    sc = SIDECAR if sidecar is None else sidecar
+    if not sc.exists():
+        return ""
+    return corpus_hash.read_sidecar(sc, hex_length=FINGERPRINT_LEN)
+
+
+def verify(tasks_dir: Path | None = None, sidecar: Path | None = None) -> str:
+    """Verify `tasks_dir` against `sidecar`, raising `CorpusDrift` on drift."""
+    root = TASKS if tasks_dir is None else tasks_dir
+    sc = SIDECAR if sidecar is None else sidecar
+    return corpus_hash.verify_sidecar(
+        corpus_fingerprint(root),
+        sc,
+        target=root,
+        hex_length=FINGERPRINT_LEN,
+    )
 
 
 def _copy_tree(src: Path, dst: Path) -> None:

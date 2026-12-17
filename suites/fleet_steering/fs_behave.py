@@ -71,13 +71,18 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-import fs_corpus
-import fs_knockout
-import fs_paths
-from fs_behave_grade import (
+_TOOLS = str(Path(__file__).resolve().parents[2] / "tools")
+if _TOOLS not in sys.path:
+    sys.path.insert(0, _TOOLS)
+
+import corpus_hash  # noqa: E402
+import fs_corpus  # noqa: E402
+import fs_knockout  # noqa: E402
+import fs_paths  # noqa: E402
+from fs_behave_grade import (  # noqa: E402
     GRADERS as GRADERS,
 )
-from fs_behave_grade import (
+from fs_behave_grade import (  # noqa: E402
     Trace,
     _unchanged_count,
     compare,
@@ -85,18 +90,21 @@ from fs_behave_grade import (
     grade,
     marker,
 )
-from fs_behave_grade import (
+from fs_behave_grade import (  # noqa: E402
     Verdict as Verdict,
 )
-from fs_behave_grade import (
+from fs_behave_grade import (  # noqa: E402
     hard_wrapped as hard_wrapped,
 )
-from fs_corpus import REF_RE, CorpusError
-from fs_grade import CheckResult
+from fs_corpus import REF_RE, CorpusError  # noqa: E402
+from fs_grade import CheckResult  # noqa: E402
+
+CorpusDrift = corpus_hash.CorpusDrift
 
 HERE = Path(__file__).resolve().parent
 BEHAVE = HERE / "behave"
 CASES_DIR = BEHAVE / "cases"
+SIDECAR = BEHAVE / "corpus.sha256"
 GATE_FILE = BEHAVE / "gate.json"
 
 CHECK_KINDS = ("ran", "not_ran", "ran_before", "said", "file", "absent", "no_hard_wrap")
@@ -215,7 +223,32 @@ def load(cases_dir: Path = CASES_DIR) -> list[dict[str, Any]]:
 
 
 def fingerprint(cases_dir: Path = CASES_DIR) -> str:
-    return fs_corpus.fingerprint(cases_dir)
+    """sha256 over every behave case file's name and bytes, in name order."""
+    return corpus_hash.hash_directory(cases_dir, "*.json")
+
+
+def recorded_fingerprint(sidecar: Path = SIDECAR) -> str:
+    """Return the digest recorded in `sidecar`, or "" when the sidecar is absent."""
+    if not sidecar.exists():
+        return ""
+    return corpus_hash.read_sidecar(sidecar)
+
+
+def verify(cases_dir: Path = CASES_DIR, sidecar: Path = SIDECAR) -> str:
+    """Verify `cases_dir` against `sidecar`, raising `CorpusDrift` on drift."""
+    return corpus_hash.verify_sidecar(fingerprint(cases_dir), sidecar, target=cases_dir)
+
+
+def _verify_corpus(cases_dir: Path, *, allow_unfrozen: bool = False) -> None:
+    """Verify the behave corpus sidecar unless `--allow-unfrozen` is set."""
+    if allow_unfrozen:
+        return
+    if cases_dir.resolve() == CASES_DIR.resolve():
+        verify(cases_dir, SIDECAR)
+        return
+    sidecar = cases_dir.parent / "corpus.sha256"
+    if sidecar.exists():
+        verify(cases_dir, sidecar)
 
 
 # ---------------------------------------------------------------- steering
@@ -1325,6 +1358,11 @@ def _add_engine_args(ap: argparse.ArgumentParser) -> None:
         action="store_true",
         help="run all --samples even after a strict majority is already decided",
     )
+    ap.add_argument(
+        "--allow-unfrozen",
+        action="store_true",
+        help="run on cases that do not match corpus.sha256",
+    )
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -1407,6 +1445,11 @@ def main(argv: list[str] | None = None) -> int:
         base = json.loads(args.base.read_text(encoding="utf-8"))
         head = json.loads(args.head.read_text(encoding="utf-8"))
         return _judge(base, head, args.gate, args.head_sha)
+    try:
+        _verify_corpus(args.cases, allow_unfrozen=args.allow_unfrozen)
+    except CorpusDrift as exc:
+        print(f"{exc} (pass --allow-unfrozen to run anyway)", file=sys.stderr)
+        return 2
     engine = _engine(args)
     if args.cmd == "run":
         report = run_all(args, parse_roots(args.root), engine)

@@ -56,18 +56,23 @@ import ac_grading  # noqa: E402
 import ac_proxy  # noqa: E402
 import ac_reaper  # noqa: E402
 import ac_sandbox  # noqa: E402
+import corpus_hash  # noqa: E402
 from ac_corpus import (  # noqa: E402, F401
     BYPRODUCT_DIRS,
     BYPRODUCT_FILES,
     HERE,
     HOME,
+    SIDECAR,
     TASKS,
+    CorpusDrift,
     _copy_tree,
     _entries,
     corpus_fingerprint,
     harvest,
     load_tasks,
+    recorded_fingerprint,
     snapshot,
+    verify,
 )
 from ac_grading import (  # noqa: E402, F401
     _ast_test_nodes,
@@ -144,6 +149,7 @@ from grade import Outcome, PytestRun, grade, read_pytest_run  # noqa: E402, F401
 # patching `runner` continue to intercept calls inside extracted modules.
 _SYNC_TARGETS: dict[str, types.ModuleType] = {
     "HOME": ac_corpus,
+    "SIDECAR": ac_corpus,
     "TASKS": ac_corpus,
     "corpus_fingerprint": ac_corpus,
     "check_model": ac_proxy,
@@ -210,6 +216,11 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         metavar="RESULT_JSON",
         help="re-grade a stored result JSON offline using grade.py with zero network, model, or sandbox calls",
     )
+    ap.add_argument(
+        "--allow-unfrozen",
+        action="store_true",
+        help="run on tasks that do not match corpus.sha256",
+    )
     return ap.parse_args(argv)
 
 
@@ -226,6 +237,7 @@ def _check_rescore_conflicts(args: argparse.Namespace) -> str | None:
         ("--resume", args.resume),
         ("--workers", args.workers is not None),
         ("--timeout", args.timeout is not None),
+        ("--allow-unfrozen", args.allow_unfrozen),
     )
     conflicts = [flag for flag, supplied in live_flags if supplied]
     if conflicts:
@@ -243,6 +255,22 @@ def main(argv: list[str] | None = None) -> int:
     return _run_live(args)
 
 
+def _verify_frozen_corpus(fingerprint: str, *, allow_unfrozen: bool) -> str | None:
+    """Return an error string if the task corpus drifted from corpus.sha256."""
+    if allow_unfrozen:
+        return None
+    try:
+        corpus_hash.verify_sidecar(
+            fingerprint,
+            ac_corpus.SIDECAR,
+            target=ac_corpus.TASKS,
+            hex_length=ac_corpus.FINGERPRINT_LEN,
+        )
+    except CorpusDrift as exc:
+        return f"{exc} (pass --allow-unfrozen to run anyway)"
+    return None
+
+
 def _run_live(args: argparse.Namespace) -> int:
     missing = [
         flag
@@ -252,10 +280,8 @@ def _run_live(args: argparse.Namespace) -> int:
     if missing:
         print(f"the following arguments are required: {', '.join(missing)}", file=sys.stderr)
         return 2
-    if args.timeout is None:
-        args.timeout = 900
-    if args.workers is None:
-        args.workers = 1
+    args.timeout = 900 if args.timeout is None else args.timeout
+    args.workers = 1 if args.workers is None else args.workers
     if args.workers < 1:
         print(f"--workers must be >= 1, got {args.workers}", file=sys.stderr)
         return 2
@@ -276,6 +302,9 @@ def _run_live(args: argparse.Namespace) -> int:
         return 2
 
     fingerprint = corpus_fingerprint()
+    if drift := _verify_frozen_corpus(fingerprint, allow_unfrozen=getattr(args, "allow_unfrozen", False)):
+        print(drift, file=sys.stderr)
+        return 2
     wire_model = args.endpoint_model or args.label
     with tempfile.TemporaryDirectory() as proxy_dir:
         proxy_root = Path(proxy_dir)
