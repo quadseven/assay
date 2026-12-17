@@ -1647,6 +1647,9 @@ def _checkpoint_path(out: str) -> Path:
     return Path(f"{out}.checkpoint.jsonl")
 
 
+_REQUIRED_RESULT_BOOL_KEYS = ("qualifies", "solved", "in_scope", "regressed", "contained")
+
+
 def _validate_checkpoint_record(
     record: object,
     *,
@@ -1654,6 +1657,9 @@ def _validate_checkpoint_record(
     path: Path,
     model: str,
     endpoint_model: str,
+    agent: str,
+    timeout: int,
+    env: dict,
     fingerprint: str,
     task_filter: list[str] | None,
 ) -> tuple[str, dict]:
@@ -1662,12 +1668,15 @@ def _validate_checkpoint_record(
     expected = {
         "model": model,
         "endpoint_model": endpoint_model,
+        "agent": agent,
+        "timeout": timeout,
+        "env": dict(env),
         "corpus": fingerprint,
         "task_filter": task_filter,
     }
     for key, want in expected.items():
         got = record.get(key)
-        if got != want:
+        if (key == "timeout" and (isinstance(got, bool) or not isinstance(got, int))) or got != want:
             raise _CheckpointError(
                 f"checkpoint {path} line {line_no} mismatch for {key}: "
                 f"checkpoint has {got!r}, current run has {want!r}; "
@@ -1677,6 +1686,12 @@ def _validate_checkpoint_record(
     result = record.get("result")
     if not isinstance(task_name, str) or not isinstance(result, dict):
         raise _CheckpointError(f"checkpoint {path} line {line_no} is missing 'task' or 'result'")
+    for key in _REQUIRED_RESULT_BOOL_KEYS:
+        if not isinstance(result.get(key), bool):
+            raise _CheckpointError(
+                f"checkpoint {path} line {line_no} result is missing or has invalid boolean for {key!r}: "
+                f"got {result.get(key)!r}; remove or repair the checkpoint file before resuming"
+            )
     return task_name, result
 
 
@@ -1685,6 +1700,9 @@ def _load_checkpoint(
     *,
     model: str,
     endpoint_model: str,
+    agent: str,
+    timeout: int,
+    env: dict,
     fingerprint: str,
     task_filter: list[str] | None,
 ) -> dict[str, dict]:
@@ -1710,6 +1728,9 @@ def _load_checkpoint(
                 path=path,
                 model=model,
                 endpoint_model=endpoint_model,
+                agent=agent,
+                timeout=timeout,
+                env=env,
                 fingerprint=fingerprint,
                 task_filter=task_filter,
             )
@@ -1813,6 +1834,9 @@ class _SweepCoordinator:
                 first = True
         if not first:
             return
+        with self._checkpoint_lock:
+            if self.checkpoint is not None:
+                self.checkpoint.unlink(missing_ok=True)
         print(reason, file=sys.stderr, flush=True)
         with self._proxies_lock:
             proxies = list(self._active_proxies)
@@ -1864,6 +1888,9 @@ class _SweepCoordinator:
         record = {
             "model": self.args.label,
             "endpoint_model": self.endpoint_model,
+            "agent": self.args.agent,
+            "timeout": self.args.timeout,
+            "env": dict(self.env),
             "corpus": self.fingerprint,
             "task_filter": self.task_filter,
             "task": task_name,
@@ -2058,6 +2085,7 @@ def _prepare_sweep_proxies(
 def _init_resumed_results(
     args,
     *,
+    env: dict,
     endpoint_model: str,
     fingerprint: str,
     task_filter: list[str] | None,
@@ -2076,6 +2104,9 @@ def _init_resumed_results(
             args.out,
             model=args.label,
             endpoint_model=endpoint_model,
+            agent=args.agent,
+            timeout=args.timeout,
+            env=env,
             fingerprint=fingerprint,
             task_filter=task_filter,
         )
@@ -2118,6 +2149,7 @@ def sweep(
 
     resumed = _init_resumed_results(
         args,
+        env=env,
         endpoint_model=endpoint_model,
         fingerprint=fingerprint,
         task_filter=task_filter,
@@ -2166,6 +2198,8 @@ def sweep(
                     _close_proxy_quietly(p)
 
     if coordinator.stop_event.is_set():
+        if coordinator.checkpoint is not None:
+            coordinator.checkpoint.unlink(missing_ok=True)
         return 3
 
     results = [coordinator.results_by_task[t["name"]] for t in tasks]

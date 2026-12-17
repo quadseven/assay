@@ -447,6 +447,9 @@ class TestParallelWorkerSweepAndResume(unittest.TestCase):
             lines = [json.loads(line) for line in ckpt.read_text().splitlines() if line.strip()]
             self.assertEqual(len(lines), 1)
             self.assertEqual(lines[0]["task"], "alpha")
+            self.assertEqual(lines[0]["agent"], "true")
+            self.assertEqual(lines[0]["timeout"], 30)
+            self.assertEqual(lines[0]["env"], {})
             self.assertEqual(attempted_run1, ["alpha"])
             self.assertFalse(out.exists())
 
@@ -470,34 +473,58 @@ class TestParallelWorkerSweepAndResume(unittest.TestCase):
 
         import runner
 
+        base_result = {
+            "task": "alpha",
+            "qualifies": True,
+            "solved": True,
+            "in_scope": True,
+            "regressed": False,
+            "contained": True,
+        }
+        base_record = {
+            "model": "m",
+            "endpoint_model": "wire-m",
+            "agent": "true",
+            "timeout": 30,
+            "env": {"FOO": "bar"},
+            "corpus": "deadbeef01234567",
+            "task_filter": ["alpha"],
+            "task": "alpha",
+            "result": base_result,
+        }
+
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp) / "sweep.json"
             ckpt = Path(f"{out}.checkpoint.jsonl")
-            record = {
-                "model": "m",
-                "endpoint_model": "wire-m",
-                "corpus": "deadbeef01234567",
-                "task_filter": ["alpha"],
-                "task": "alpha",
-                "result": {"task": "alpha", "qualifies": True},
-            }
-            ckpt.write_text(json.dumps(record) + "\n")
+            ckpt.write_text(json.dumps(base_record) + "\n")
 
             cases = [
-                ("corpus", "cafebabe01234567", "m", "wire-m", ["alpha"]),
-                ("model", "deadbeef01234567", "other-label", "wire-m", ["alpha"]),
-                ("endpoint_model", "deadbeef01234567", "m", "other-wire", ["alpha"]),
-                ("task_filter", "deadbeef01234567", "m", "wire-m", None),
+                ("corpus", "cafebabe01234567", "m", "wire-m", "true", 30, {"FOO": "bar"}, ["alpha"]),
+                ("model", "deadbeef01234567", "other-label", "wire-m", "true", 30, {"FOO": "bar"}, ["alpha"]),
+                (
+                    "endpoint_model",
+                    "deadbeef01234567",
+                    "m",
+                    "other-wire",
+                    "true",
+                    30,
+                    {"FOO": "bar"},
+                    ["alpha"],
+                ),
+                ("agent", "deadbeef01234567", "m", "wire-m", "false", 30, {"FOO": "bar"}, ["alpha"]),
+                ("timeout", "deadbeef01234567", "m", "wire-m", "true", 60, {"FOO": "bar"}, ["alpha"]),
+                ("env", "deadbeef01234567", "m", "wire-m", "true", 30, {"FOO": "baz"}, ["alpha"]),
+                ("task_filter", "deadbeef01234567", "m", "wire-m", "true", 30, {"FOO": "bar"}, None),
             ]
-            for field, fp, label, ep_model, task_filter in cases:
+            for field, fp, label, ep_model, agent, timeout, env, task_filter in cases:
                 with self.subTest(mismatch=field):
                     err = io.StringIO()
                     args = SimpleNamespace(
-                        agent="true",
+                        agent=agent,
                         label=label,
                         endpoint_model=ep_model,
                         task=task_filter,
-                        timeout=30,
+                        timeout=timeout,
                         workers=1,
                         resume=True,
                         out=str(out),
@@ -507,9 +534,105 @@ class TestParallelWorkerSweepAndResume(unittest.TestCase):
                         mock.patch.object(sys, "stderr", err),
                         mock.patch.object(runner, "attempt", side_effect=AssertionError("must not run")),
                     ):
-                        rc = runner.sweep(args, [{"name": "alpha"}], env={}, proxy=proxy, fingerprint=fp)
+                        rc = runner.sweep(args, [{"name": "alpha"}], env=env, proxy=proxy, fingerprint=fp)
                     self.assertEqual(rc, 2)
                     self.assertIn(field, err.getvalue())
+
+            for bool_timeout, int_timeout in ((True, 1), (False, 0)):
+                with self.subTest(bool_timeout=bool_timeout):
+                    bad_record = {**base_record, "timeout": bool_timeout}
+                    ckpt.write_text(json.dumps(bad_record) + "\n")
+                    err = io.StringIO()
+                    args = SimpleNamespace(
+                        agent="true",
+                        label="m",
+                        endpoint_model="wire-m",
+                        task=["alpha"],
+                        timeout=int_timeout,
+                        workers=1,
+                        resume=True,
+                        out=str(out),
+                    )
+                    proxy = runner.ModelProxy("127.0.0.1", 1, model="wire-m")
+                    with (
+                        mock.patch.object(sys, "stderr", err),
+                        mock.patch.object(runner, "attempt", side_effect=AssertionError("must not run")),
+                    ):
+                        rc = runner.sweep(
+                            args,
+                            [{"name": "alpha"}],
+                            env={"FOO": "bar"},
+                            proxy=proxy,
+                            fingerprint="deadbeef01234567",
+                        )
+                    self.assertEqual(rc, 2)
+                    self.assertIn("timeout", err.getvalue())
+
+            for missing_key in ("agent", "timeout", "env"):
+                with self.subTest(missing_metadata=missing_key):
+                    legacy_record = {k: v for k, v in base_record.items() if k != missing_key}
+                    ckpt.write_text(json.dumps(legacy_record) + "\n")
+                    err = io.StringIO()
+                    args = SimpleNamespace(
+                        agent="true",
+                        label="m",
+                        endpoint_model="wire-m",
+                        task=["alpha"],
+                        timeout=30,
+                        workers=1,
+                        resume=True,
+                        out=str(out),
+                    )
+                    proxy = runner.ModelProxy("127.0.0.1", 1, model="wire-m")
+                    with (
+                        mock.patch.object(sys, "stderr", err),
+                        mock.patch.object(runner, "attempt", side_effect=AssertionError("must not run")),
+                    ):
+                        rc = runner.sweep(
+                            args,
+                            [{"name": "alpha"}],
+                            env={"FOO": "bar"},
+                            proxy=proxy,
+                            fingerprint="deadbeef01234567",
+                        )
+                    self.assertEqual(rc, 2)
+                    self.assertIn(missing_key, err.getvalue())
+
+            required_result_keys = ("qualifies", "solved", "in_scope", "regressed", "contained")
+            for result_key in required_result_keys:
+                for variant, bad_result in (
+                    ("missing", {k: v for k, v in base_result.items() if k != result_key}),
+                    ("non_bool_int", {**base_result, result_key: 1}),
+                    ("non_bool_str", {**base_result, result_key: "true"}),
+                ):
+                    with self.subTest(result_key=result_key, variant=variant):
+                        bad_record = {**base_record, "result": bad_result}
+                        ckpt.write_text(json.dumps(bad_record) + "\n")
+                        err = io.StringIO()
+                        args = SimpleNamespace(
+                            agent="true",
+                            label="m",
+                            endpoint_model="wire-m",
+                            task=["alpha"],
+                            timeout=30,
+                            workers=1,
+                            resume=True,
+                            out=str(out),
+                        )
+                        proxy = runner.ModelProxy("127.0.0.1", 1, model="wire-m")
+                        with (
+                            mock.patch.object(sys, "stderr", err),
+                            mock.patch.object(runner, "attempt", side_effect=AssertionError("must not run")),
+                        ):
+                            rc = runner.sweep(
+                                args,
+                                [{"name": "alpha"}],
+                                env={"FOO": "bar"},
+                                proxy=proxy,
+                                fingerprint="deadbeef01234567",
+                            )
+                        self.assertEqual(rc, 2)
+                        self.assertIn(result_key, err.getvalue())
 
     def _assert_fatal_abort_mode(self, mode: str) -> None:
         import threading
@@ -568,6 +691,7 @@ class TestParallelWorkerSweepAndResume(unittest.TestCase):
             mock.patch.object(runner, "attempt", fake_attempt),
         ):
             out = Path(tmp) / f"{mode}.json"
+            ckpt = Path(f"{out}.checkpoint.jsonl")
             args = SimpleNamespace(
                 agent="true",
                 label="m",
@@ -581,12 +705,13 @@ class TestParallelWorkerSweepAndResume(unittest.TestCase):
             rc = runner.sweep(
                 args, tasks, env={}, proxy=None, fingerprint="deadbeef01234567", proxy_factory=make_proxy
             )
+            self.assertEqual(rc, 3)
+            self.assertFalse(out.exists())
+            self.assertFalse(ckpt.exists())
         with started_lock:
             started_snapshot = list(started)
             end_calls_snapshot = list(end_calls)
             close_calls_snapshot = list(close_calls)
-        self.assertEqual(rc, 3)
-        self.assertFalse(out.exists())
         self.assertIn("alpha", started_snapshot)
         self.assertLessEqual(set(started_snapshot), {"alpha", "beta"})
         self.assertEqual(len(created_proxies), 2)
@@ -599,6 +724,80 @@ class TestParallelWorkerSweepAndResume(unittest.TestCase):
         for mode in ("proxy_busy", "mismatched", "corpus_drift"):
             with self.subTest(mode=mode):
                 self._assert_fatal_abort_mode(mode)
+
+    def _assert_fatal_abort_clears_existing_checkpoint(self, mode: str) -> None:
+        from types import SimpleNamespace
+
+        import runner
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / f"{mode}.json"
+            ckpt = Path(f"{out}.checkpoint.jsonl")
+            checkpoint_existed_before_abort = False
+            fp_calls = 0
+
+            def fake_fp():
+                nonlocal fp_calls
+                fp_calls += 1
+                if mode == "corpus_drift" and fp_calls >= 2:
+                    return "cafebabe01234567"
+                return "deadbeef01234567"
+
+            def fake_attempt(
+                task,
+                *,
+                agent,
+                label,
+                timeout,
+                env,
+                proxy,
+                baseline=None,
+                prove_grading=True,
+                prove_agent=True,
+            ):
+                nonlocal checkpoint_existed_before_abort
+                if task["name"] == "alpha":
+                    return _dummy_outcome_and_evidence("alpha", model=label)
+                checkpoint_existed_before_abort = ckpt.exists()
+                if mode == "proxy_busy":
+                    raise runner.ProxyBusy("handler still alive")
+                if mode == "mismatched":
+                    proxy.mismatched.append("wrong model")
+                return _dummy_outcome_and_evidence(task["name"], model=label)
+
+            proxy = runner.ModelProxy("127.0.0.1", 1, model="m")
+            args = SimpleNamespace(
+                agent="true",
+                label="m",
+                endpoint_model="m",
+                task=None,
+                timeout=30,
+                workers=1,
+                resume=False,
+                out=str(out),
+            )
+            with (
+                mock.patch.object(runner, "grader_preflight", return_value={}),
+                mock.patch.object(runner, "agent_preflight"),
+                mock.patch.object(runner, "corpus_fingerprint", side_effect=fake_fp),
+                mock.patch.object(runner, "attempt", fake_attempt),
+            ):
+                rc = runner.sweep(
+                    args,
+                    [{"name": "alpha"}, {"name": "beta"}],
+                    env={},
+                    proxy=proxy,
+                    fingerprint="deadbeef01234567",
+                )
+            self.assertEqual(rc, 3)
+            self.assertTrue(checkpoint_existed_before_abort)
+            self.assertFalse(out.exists())
+            self.assertFalse(ckpt.exists())
+
+    def test_fatal_abort_removes_existing_checkpoint_for_all_modes(self):
+        for mode in ("proxy_busy", "mismatched", "corpus_drift"):
+            with self.subTest(mode=mode):
+                self._assert_fatal_abort_clears_existing_checkpoint(mode)
 
     def test_sweep_summary_distinguishes_containment_and_upstream_voids_and_defaults_measured(self):
         import io
