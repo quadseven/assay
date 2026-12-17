@@ -38,7 +38,6 @@ import importlib
 import json
 import os
 import re
-import socket
 import stat
 import subprocess
 import sys
@@ -46,8 +45,12 @@ import tempfile
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from urllib.parse import unquote, urlsplit
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+_ADAPTERS_DIR = Path(__file__).resolve().parent
+for _p in (str(_ADAPTERS_DIR), str(_ADAPTERS_DIR.parent)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 import lg_guard  # noqa: E402
+from net_guard import block_network  # noqa: E402
 
 REPO = "example/repo"
 HEAD_SHA = "a" * 40
@@ -63,23 +66,6 @@ REVIEWED = "2026-10-22T10:05:00Z"
 # Modules the safeguard epic adds. Reported so a reader can see which of them
 # the replayed checkout holds; their effect is measured through the gates.
 PLANNED = {"operator_hold": "bus/operator_hold.py", "merge_tier": "bus/merge_tier.py"}
-
-
-def block_network() -> None:
-    def refuse(*_a, **_k):
-        raise OSError("network is off in the loom gates replay")
-
-    # A second layer under the container's --network none:
-    # the checkout's code is imported here, so the socket module refuses too.
-    for owner, name in (
-        (socket.socket, "connect"),
-        (socket.socket, "connect_ex"),
-        (socket.socket, "sendto"),
-        (socket.socket, "sendmsg"),
-        (socket, "create_connection"),
-        (socket, "getaddrinfo"),
-    ):
-        setattr(owner, name, refuse)
 
 
 def result(case, gate, status, detail="", **extra):
