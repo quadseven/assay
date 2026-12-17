@@ -86,25 +86,41 @@ picks acted on or declined and the decline reason. The sidecar records this as
 hashes; its labels are a placeholder pending maintainer labeling, and no
 reviewer should be graded against them until a maintainer labels every row.
 
-## Opt-in v2 APIs
+## Corpus v2 (`--corpus-version v2`)
 
-The suite modules also expose opt-in v2 APIs; `rq_runner.py` still defaults to
-`v1` for corpus generation, grading, and recommendations.
+`rq_runner.py` defaults to `--corpus-version v1` so existing CLI invocations and
+published v1 tables (`results/index.md`, `results/chain.json`) stay unchanged.
+Passing `--corpus-version v2` wires together the frozen v2 corpus, strict v2
+grading, and FP-aware v2 recommendations (no v2 cloud-model results have been
+published yet):
 
-- `rq_grade.grade(..., version="v2")`: strict deterministic grading using exact
-  normalized path matching (strips leading `./` and `a/`/`b/`), a 3-line window
-  (`LINE_WINDOW_V2 = 3`), serious severity (`medium`, `high`, `critical`), and
-  word-boundary keyword matching in either `message` or `rule` (located
-  historical ranges use exact path matching and `LINE_WINDOW_V2`).
-- `rq_recommend.recommend(..., policy="v2")`: adds the `fp_clean <= 25%` gate
-  (`MAX_FP_CLEAN_V2 = 0.25`, rejecting non-finite values or `> 25%`) across both
-  required sizes (`10k`, `40k`) and orders eligible models by worst-size catch
-  rate, then worst-size `fp_clean`, then worst-size timeout, then 40k cost per
-  review, then model name.
-- `rq_corpus.py` v2 clean builders: `build_clean_items_v2`,
-  `build_clean_case_v2`, and `build_filler_module_v2` (defaults
-  `DEFAULT_CLEAN_VARIANTS_V2 = 10`, `V2_SEED = 20261215`) build deterministic,
-  domain-matched, syntactically valid clean diffs scaled to `10k` and `40k`.
+```
+OPENCODE_GO_API_KEY=... uv run python suites/review_quality/rq_runner.py --corpus-version v2 --reps 2 --out /tmp/run-v2
+uv run python suites/review_quality/rq_runner.py --rows /tmp/run-v2/rows.json   # infers v2 from saved rows
+```
+
+- **Frozen v2 corpus**: `rq_corpus.build_corpus_v2()` pairs realistic
+  multi-function defect fixtures with 10 clean variants per size (`10k`, `40k`;
+  34 synthetic cases total vs. 20 in v1, so `--max-plan-share` scales
+  automatically with the larger token budget) and verifies the full corpus
+  against `suites/review_quality/corpus_v2.sha256` (failing closed on
+  `CorpusDrift`).
+- **Strict v2 grading**: `rq_grade.grade(..., version="v2")` requires exact
+  normalized path matching (stripping leading `./` and `a/`/`b/`), a 3-line
+  window (`LINE_WINDOW_V2 = 3`), serious severity (`medium`, `high`,
+  `critical`), and a word-boundary keyword match in `message` or `rule` (located
+  historical ranges use exact path matching and `LINE_WINDOW_V2`). Emitted rows
+  record `corpus_version`.
+- **FP-aware v2 recommendations**: `rq_recommend.recommend(..., policy="v2")`
+  adds the `fp_clean <= 25%` gate (`MAX_FP_CLEAN_V2 = 0.25`, rejecting
+  non-finite values or `> 25%`) across both required sizes (`10k`, `40k`) and
+  orders eligible models by worst-size catch rate, then worst-size `fp_clean`,
+  then worst-size timeout, then 40k cost per review, then model name.
+- **`--rows` version inference**: `--rows` reads either a JSON array or
+  newline-delimited JSONL file and infers `v1` vs. `v2` from `corpus_version`
+  metadata or `v2-` case IDs unless `--corpus-version` is explicitly passed.
+  Mixed or conflicting rows fail closed unless an explicit `--corpus-version`
+  is supplied.
 
 ## What this does not cover
 
