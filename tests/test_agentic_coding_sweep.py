@@ -445,13 +445,11 @@ class TestParallelWorkerSweepAndResume(unittest.TestCase):
             ckpt = Path(f"{out}.checkpoint.jsonl")
             self.assertTrue(ckpt.exists())
             lines = [json.loads(line) for line in ckpt.read_text().splitlines() if line.strip()]
-            self.assertEqual(len(lines), 2)
-            self.assertEqual(lines[0]["type"], "meta")
-            self.assertEqual(lines[0]["metadata"]["agent"], "true")
-            self.assertEqual(lines[0]["metadata"]["timeout"], 30)
-            self.assertEqual(lines[0]["metadata"]["env"], {})
-            self.assertEqual(lines[1]["type"], "item")
-            self.assertEqual(lines[1]["key"], "alpha")
+            self.assertEqual(len(lines), 1)
+            self.assertEqual(lines[0]["task"], "alpha")
+            self.assertEqual(lines[0]["agent"], "true")
+            self.assertEqual(lines[0]["timeout"], 30)
+            self.assertEqual(lines[0]["env"], {})
             self.assertEqual(attempted_run1, ["alpha"])
             self.assertFalse(out.exists())
 
@@ -469,71 +467,6 @@ class TestParallelWorkerSweepAndResume(unittest.TestCase):
             self.assertEqual(data["tasks_run"], ["alpha", "beta", "gamma"])
             self.assertEqual([r["task"] for r in data["results"]], ["alpha", "beta", "gamma"])
 
-    def test_resume_recovers_from_truncated_trailing_checkpoint_line(self):
-        """Verify --resume recovers valid tasks and truncates a crash-truncated trailing JSONL line."""
-        from types import SimpleNamespace
-
-        import runner
-
-        proxy = runner.ModelProxy("127.0.0.1", 1, model="wire-m")
-        attempted_resumed: list[str] = []
-
-        def fake_attempt_interrupted(
-            task, *, agent, label, timeout, env, proxy, baseline=None, prove_grading=True, prove_agent=True
-        ):
-            if task["name"] == "beta":
-                raise KeyboardInterrupt("simulated crash")
-            return _dummy_outcome_and_evidence(task["name"], model=label)
-
-        def fake_attempt_resumed(
-            task, *, agent, label, timeout, env, proxy, baseline=None, prove_grading=True, prove_agent=True
-        ):
-            attempted_resumed.append(task["name"])
-            return _dummy_outcome_and_evidence(task["name"], model=label)
-
-        with tempfile.TemporaryDirectory() as tmp:
-            out = Path(tmp) / "sweep.json"
-            ckpt = Path(f"{out}.checkpoint.jsonl")
-            tasks = [{"name": "alpha"}, {"name": "beta"}]
-            args = SimpleNamespace(
-                agent="true",
-                label="m",
-                endpoint_model="wire-m",
-                task=None,
-                timeout=30,
-                workers=1,
-                resume=False,
-                out=str(out),
-            )
-            with (
-                mock.patch.object(runner, "grader_preflight", return_value={}),
-                mock.patch.object(runner, "agent_preflight"),
-                mock.patch.object(runner, "corpus_fingerprint", return_value="deadbeef01234567"),
-                mock.patch.object(runner, "attempt", fake_attempt_interrupted),
-                self.assertRaises(KeyboardInterrupt),
-            ):
-                runner.sweep(args, tasks, env={}, proxy=proxy, fingerprint="deadbeef01234567")
-
-            with ckpt.open("ab") as fh:
-                fh.write(b'{"type":"item","key":"beta","value":{"task":')
-
-            args.resume = True
-            with (
-                mock.patch.object(runner, "grader_preflight", return_value={}),
-                mock.patch.object(runner, "agent_preflight"),
-                mock.patch.object(runner, "corpus_fingerprint", return_value="deadbeef01234567"),
-                mock.patch.object(runner, "attempt", fake_attempt_resumed),
-            ):
-                rc = runner.sweep(args, tasks, env={}, proxy=proxy, fingerprint="deadbeef01234567")
-
-            self.assertEqual(rc, 0)
-            self.assertEqual(attempted_resumed, ["beta"])
-            lines = [json.loads(line) for line in ckpt.read_text().splitlines() if line.strip()]
-            self.assertEqual([line["type"] for line in lines], ["meta", "item", "item"])
-            self.assertEqual([line["key"] for line in lines[1:]], ["alpha", "beta"])
-            data = json.loads(out.read_text())
-            self.assertEqual([r["task"] for r in data["results"]], ["alpha", "beta"])
-
     def test_resume_rejects_mismatched_metadata_with_exit_code_2(self):
         import io
         from types import SimpleNamespace
@@ -548,7 +481,7 @@ class TestParallelWorkerSweepAndResume(unittest.TestCase):
             "regressed": False,
             "contained": True,
         }
-        base_meta = {
+        base_record = {
             "model": "m",
             "endpoint_model": "wire-m",
             "agent": "true",
@@ -556,17 +489,14 @@ class TestParallelWorkerSweepAndResume(unittest.TestCase):
             "env": {"FOO": "bar"},
             "corpus": "deadbeef01234567",
             "task_filter": ["alpha"],
+            "task": "alpha",
+            "result": base_result,
         }
-
-        def write_ckpt(path: Path, meta: dict, result: object = base_result) -> None:
-            header = {"type": "meta", "version": 1, "metadata": meta}
-            item = {"type": "item", "key": "alpha", "value": result}
-            path.write_text(json.dumps(header) + "\n" + json.dumps(item) + "\n", encoding="utf-8")
 
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp) / "sweep.json"
             ckpt = Path(f"{out}.checkpoint.jsonl")
-            write_ckpt(ckpt, base_meta)
+            ckpt.write_text(json.dumps(base_record) + "\n")
 
             cases = [
                 ("corpus", "cafebabe01234567", "m", "wire-m", "true", 30, {"FOO": "bar"}, ["alpha"]),
@@ -610,7 +540,8 @@ class TestParallelWorkerSweepAndResume(unittest.TestCase):
 
             for bool_timeout, int_timeout in ((True, 1), (False, 0)):
                 with self.subTest(bool_timeout=bool_timeout):
-                    write_ckpt(ckpt, {**base_meta, "timeout": bool_timeout})
+                    bad_record = {**base_record, "timeout": bool_timeout}
+                    ckpt.write_text(json.dumps(bad_record) + "\n")
                     err = io.StringIO()
                     args = SimpleNamespace(
                         agent="true",
@@ -639,7 +570,8 @@ class TestParallelWorkerSweepAndResume(unittest.TestCase):
 
             for missing_key in ("agent", "timeout", "env"):
                 with self.subTest(missing_metadata=missing_key):
-                    write_ckpt(ckpt, {k: v for k, v in base_meta.items() if k != missing_key})
+                    legacy_record = {k: v for k, v in base_record.items() if k != missing_key}
+                    ckpt.write_text(json.dumps(legacy_record) + "\n")
                     err = io.StringIO()
                     args = SimpleNamespace(
                         agent="true",
@@ -674,7 +606,8 @@ class TestParallelWorkerSweepAndResume(unittest.TestCase):
                     ("non_bool_str", {**base_result, result_key: "true"}),
                 ):
                     with self.subTest(result_key=result_key, variant=variant):
-                        write_ckpt(ckpt, base_meta, bad_result)
+                        bad_record = {**base_record, "result": bad_result}
+                        ckpt.write_text(json.dumps(bad_record) + "\n")
                         err = io.StringIO()
                         args = SimpleNamespace(
                             agent="true",

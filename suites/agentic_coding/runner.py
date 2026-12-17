@@ -57,11 +57,7 @@ from dataclasses import asdict
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-_TOOLS = str(Path(__file__).resolve().parents[2] / "tools")
-if _TOOLS not in sys.path:
-    sys.path.insert(0, _TOOLS)
 
-from checkpoint import CheckpointError, RunCheckpoint  # noqa: E402
 from grade import Outcome, PytestRun, grade, read_pytest_run  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
@@ -1643,16 +1639,22 @@ def attempt(
         return outcome, evidence
 
 
+class _CheckpointError(ValueError):
+    """Raised when a checkpoint file cannot be safely resumed."""
+
+
 def _checkpoint_path(out: str) -> Path:
-    """Return the JSONL checkpoint path paired with sweep output ``out``."""
     return Path(f"{out}.checkpoint.jsonl")
 
 
 _REQUIRED_RESULT_BOOL_KEYS = ("qualifies", "solved", "in_scope", "regressed", "contained")
 
 
-def _checkpoint_metadata(
+def _validate_checkpoint_record(
+    record: object,
     *,
+    line_no: int,
+    path: Path,
     model: str,
     endpoint_model: str,
     agent: str,
@@ -1660,9 +1662,10 @@ def _checkpoint_metadata(
     env: dict,
     fingerprint: str,
     task_filter: list[str] | None,
-) -> dict[str, object]:
-    """Build deterministic sweep metadata for ``RunCheckpoint`` validation."""
-    return {
+) -> tuple[str, dict]:
+    if not isinstance(record, dict):
+        raise _CheckpointError(f"checkpoint {path} line {line_no} is not a JSON object")
+    expected = {
         "model": model,
         "endpoint_model": endpoint_model,
         "agent": agent,
@@ -1671,22 +1674,76 @@ def _checkpoint_metadata(
         "corpus": fingerprint,
         "task_filter": task_filter,
     }
-
-
-def _validate_resumed_result(task_name: str, result: object, *, path: Path) -> dict:
-    """Verify a resumed task row carries valid required boolean verdict fields."""
-    if not isinstance(result, dict):
-        raise CheckpointError(
-            f"checkpoint {path} task {task_name!r} result is not a JSON object; "
-            "remove or repair the checkpoint file before resuming"
-        )
+    for key, want in expected.items():
+        got = record.get(key)
+        if (key == "timeout" and (isinstance(got, bool) or not isinstance(got, int))) or got != want:
+            raise _CheckpointError(
+                f"checkpoint {path} line {line_no} mismatch for {key}: "
+                f"checkpoint has {got!r}, current run has {want!r}; "
+                "remove the checkpoint or re-run with matching flags"
+            )
+    task_name = record.get("task")
+    result = record.get("result")
+    if not isinstance(task_name, str) or not isinstance(result, dict):
+        raise _CheckpointError(f"checkpoint {path} line {line_no} is missing 'task' or 'result'")
     for key in _REQUIRED_RESULT_BOOL_KEYS:
         if not isinstance(result.get(key), bool):
-            raise CheckpointError(
-                f"checkpoint {path} task {task_name!r} result is missing or has invalid boolean for {key!r}: "
+            raise _CheckpointError(
+                f"checkpoint {path} line {line_no} result is missing or has invalid boolean for {key!r}: "
                 f"got {result.get(key)!r}; remove or repair the checkpoint file before resuming"
             )
-    return result
+    return task_name, result
+
+
+def _load_checkpoint(
+    out: str,
+    *,
+    model: str,
+    endpoint_model: str,
+    agent: str,
+    timeout: int,
+    env: dict,
+    fingerprint: str,
+    task_filter: list[str] | None,
+) -> dict[str, dict]:
+    path = _checkpoint_path(out)
+    if not path.exists():
+        return {}
+    resumed: dict[str, dict] = {}
+    with path.open("r", encoding="utf-8") as fh:
+        for line_no, raw in enumerate(fh, start=1):
+            stripped = raw.strip()
+            if not stripped:
+                continue
+            try:
+                record = json.loads(stripped)
+            except ValueError as exc:
+                raise _CheckpointError(
+                    f"checkpoint {path} line {line_no} is not valid JSON: {exc}; "
+                    "remove or repair the checkpoint file before resuming"
+                ) from exc
+            task_name, result = _validate_checkpoint_record(
+                record,
+                line_no=line_no,
+                path=path,
+                model=model,
+                endpoint_model=endpoint_model,
+                agent=agent,
+                timeout=timeout,
+                env=env,
+                fingerprint=fingerprint,
+                task_filter=task_filter,
+            )
+            resumed[task_name] = result
+    return resumed
+
+
+def _append_checkpoint(path: Path, record: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(record) + "\n")
+        fh.flush()
+        os.fsync(fh.fileno())
 
 
 def _create_worker_proxy(
@@ -1750,14 +1807,13 @@ class _SweepCoordinator:
         endpoint_model: str,
         task_filter: list[str] | None,
         resumed: dict[str, dict],
-        checkpoint: RunCheckpoint | None = None,
     ) -> None:
         self.args = args
         self.env = env
         self.fingerprint = fingerprint
         self.endpoint_model = endpoint_model
         self.task_filter = task_filter
-        self.checkpoint = checkpoint
+        self.checkpoint = _checkpoint_path(args.out) if args.out else None
         self.stop_event = threading.Event()
         self._abort_lock = threading.Lock()
         self._proxies_lock = threading.Lock()
@@ -1770,21 +1826,6 @@ class _SweepCoordinator:
         with self._proxies_lock:
             self._active_proxies = list(proxies)
 
-    def close_checkpoint(self) -> None:
-        """Close the active RunCheckpoint handle if open."""
-        with self._checkpoint_lock:
-            if self.checkpoint is not None:
-                self.checkpoint.close()
-
-    def clear_checkpoint(self) -> None:
-        """Close and delete the active checkpoint file on fatal abort."""
-        with self._checkpoint_lock:
-            if self.checkpoint is not None:
-                ckpt = self.checkpoint
-                self.checkpoint = None
-                ckpt.close()
-                ckpt.path.unlink(missing_ok=True)
-
     def trigger_abort(self, reason: str) -> None:
         first = False
         with self._abort_lock:
@@ -1793,7 +1834,9 @@ class _SweepCoordinator:
                 first = True
         if not first:
             return
-        self.clear_checkpoint()
+        with self._checkpoint_lock:
+            if self.checkpoint is not None:
+                self.checkpoint.unlink(missing_ok=True)
         print(reason, file=sys.stderr, flush=True)
         with self._proxies_lock:
             proxies = list(self._active_proxies)
@@ -1842,12 +1885,23 @@ class _SweepCoordinator:
 
     def _record_result(self, task_name: str, outcome: Outcome, evidence: dict) -> None:
         row = {**asdict(outcome), "qualifies": outcome.qualifies, **evidence}
+        record = {
+            "model": self.args.label,
+            "endpoint_model": self.endpoint_model,
+            "agent": self.args.agent,
+            "timeout": self.args.timeout,
+            "env": dict(self.env),
+            "corpus": self.fingerprint,
+            "task_filter": self.task_filter,
+            "task": task_name,
+            "result": row,
+        }
         with self._checkpoint_lock:
             if self.stop_event.is_set():
                 return
             self.results_by_task[task_name] = row
             if self.checkpoint is not None:
-                self.checkpoint.record(task_name, row)
+                _append_checkpoint(self.checkpoint, record)
         with self._print_lock:
             print(_format_task_line(outcome, evidence), flush=True)
 
@@ -2028,47 +2082,37 @@ def _prepare_sweep_proxies(
     return created, created
 
 
-def _open_sweep_checkpoint(
+def _init_resumed_results(
     args,
     *,
     env: dict,
     endpoint_model: str,
     fingerprint: str,
     task_filter: list[str] | None,
-) -> tuple[RunCheckpoint | None, dict[str, dict]] | None:
-    """Open and validate a ``RunCheckpoint`` for ``args.out``, or clear stale state
-    on a fresh run. Returns ``None`` on validation failure."""
-    resume = getattr(args, "resume", False)
-    if resume and not args.out:
+) -> dict[str, dict] | None:
+    """Load and validate checkpoint records when `--resume` is set, or clear
+    stale checkpoint state on a fresh run. Returns None on validation failure."""
+    if not getattr(args, "resume", False):
+        if args.out:
+            _checkpoint_path(args.out).unlink(missing_ok=True)
+        return {}
+    if not args.out:
         print("--resume requires --out", file=sys.stderr)
         return None
-    if not args.out:
-        return None, {}
-    path = _checkpoint_path(args.out)
-    if not resume:
-        path.unlink(missing_ok=True)
-    metadata = _checkpoint_metadata(
-        model=args.label,
-        endpoint_model=endpoint_model,
-        agent=args.agent,
-        timeout=args.timeout,
-        env=env,
-        fingerprint=fingerprint,
-        task_filter=task_filter,
-    )
-    ckpt: RunCheckpoint | None = None
     try:
-        ckpt = RunCheckpoint(path, metadata=metadata)
-        resumed = {
-            task_name: _validate_resumed_result(task_name, result, path=path)
-            for task_name, result in ckpt.items().items()
-        }
-    except CheckpointError as exc:
-        if ckpt is not None:
-            ckpt.close()
+        return _load_checkpoint(
+            args.out,
+            model=args.label,
+            endpoint_model=endpoint_model,
+            agent=args.agent,
+            timeout=args.timeout,
+            env=env,
+            fingerprint=fingerprint,
+            task_filter=task_filter,
+        )
+    except _CheckpointError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return None
-    return ckpt, resumed
 
 
 def _execute_serial_tasks(
@@ -2103,16 +2147,15 @@ def sweep(
         proxy.model if proxy is not None else args.label
     )
 
-    opened = _open_sweep_checkpoint(
+    resumed = _init_resumed_results(
         args,
         env=env,
         endpoint_model=endpoint_model,
         fingerprint=fingerprint,
         task_filter=task_filter,
     )
-    if opened is None:
+    if resumed is None:
         return 2
-    checkpoint, resumed = opened
 
     remaining_tasks = [t for t in tasks if t["name"] not in resumed]
     coordinator = _SweepCoordinator(
@@ -2122,45 +2165,42 @@ def sweep(
         endpoint_model=endpoint_model,
         task_filter=task_filter,
         resumed=resumed,
-        checkpoint=checkpoint,
     )
 
-    try:
-        if remaining_tasks:
-            worker_count = min(workers, len(remaining_tasks))
-            owned_proxies: list[ModelProxy] = []
-            with tempfile.TemporaryDirectory() as fallback_dir:
-                try:
-                    worker_proxies, owned_proxies = _prepare_sweep_proxies(
-                        worker_count,
-                        proxy=proxy,
-                        proxy_factory=proxy_factory,
-                        proxy_dir=Path(fallback_dir),
+    if remaining_tasks:
+        worker_count = min(workers, len(remaining_tasks))
+        owned_proxies: list[ModelProxy] = []
+        with tempfile.TemporaryDirectory() as fallback_dir:
+            try:
+                worker_proxies, owned_proxies = _prepare_sweep_proxies(
+                    worker_count,
+                    proxy=proxy,
+                    proxy_factory=proxy_factory,
+                    proxy_dir=Path(fallback_dir),
+                )
+                coordinator.register_proxies(worker_proxies)
+                baselines = grader_preflight(remaining_tasks)
+                agent_preflight(args.agent, proxy=worker_proxies[0])
+                baseline_map = baselines if isinstance(baselines, dict) else {}
+                if worker_count == 1:
+                    _execute_serial_tasks(
+                        coordinator, remaining_tasks, baselines=baseline_map, proxy=worker_proxies[0]
                     )
-                    coordinator.register_proxies(worker_proxies)
-                    baselines = grader_preflight(remaining_tasks)
-                    agent_preflight(args.agent, proxy=worker_proxies[0])
-                    baseline_map = baselines if isinstance(baselines, dict) else {}
-                    if worker_count == 1:
-                        _execute_serial_tasks(
-                            coordinator, remaining_tasks, baselines=baseline_map, proxy=worker_proxies[0]
-                        )
-                    else:
-                        _execute_parallel_tasks(
-                            coordinator,
-                            remaining_tasks,
-                            baselines=baseline_map,
-                            worker_proxies=worker_proxies,
-                        )
-                finally:
-                    for p in owned_proxies:
-                        _close_proxy_quietly(p)
+                else:
+                    _execute_parallel_tasks(
+                        coordinator,
+                        remaining_tasks,
+                        baselines=baseline_map,
+                        worker_proxies=worker_proxies,
+                    )
+            finally:
+                for p in owned_proxies:
+                    _close_proxy_quietly(p)
 
-        if coordinator.stop_event.is_set():
-            coordinator.clear_checkpoint()
-            return 3
-    finally:
-        coordinator.close_checkpoint()
+    if coordinator.stop_event.is_set():
+        if coordinator.checkpoint is not None:
+            coordinator.checkpoint.unlink(missing_ok=True)
+        return 3
 
     results = [coordinator.results_by_task[t["name"]] for t in tasks]
     _print_sweep_summary(args.label, results)

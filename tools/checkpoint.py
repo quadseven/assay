@@ -192,9 +192,7 @@ def _validate_metadata(
     expected_dict = dict(expected)
     all_keys = sorted(set(expected_dict) | set(actual))
     for key in all_keys:
-        actual_val = actual.get(key, _MISSING)
-        expected_val = expected_dict.get(key, _MISSING)
-        if isinstance(actual_val, bool) != isinstance(expected_val, bool) or actual_val != expected_val:
+        if actual.get(key, _MISSING) != expected_dict.get(key, _MISSING):
             raise CheckpointError(
                 f"checkpoint {path} metadata mismatch for {key!r}: "
                 f"checkpoint has {actual.get(key)!r}, current run has {expected_dict.get(key)!r}; "
