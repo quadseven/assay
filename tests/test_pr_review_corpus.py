@@ -9,6 +9,7 @@ import subprocess
 import threading
 import time
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 
 import gh_client
 import prr_corpus as corpus
@@ -522,12 +523,12 @@ def test_suggest_controls_concurrent_batches_order_early_stop_and_cache(tmp_path
     cache = gh_client.DiskCache(tmp_path / "cache")
     merged_list = [_pr(i, f"Feature {i}", merged="2026-09-01T00:00:00Z") for i in range(1, 11)]
     state = {"lock": threading.Lock(), "in_flight": 0, "max_in_flight": 0}
-    merged_calls: list[str] = []
+    merged_calls: list[tuple[str, str | None]] = []
     fetched_prs: list[int] = []
     verdict_shas: list[str] = []
 
-    def fake_merged_prs(repo: str) -> list[dict]:
-        merged_calls.append(repo)
+    def fake_merged_prs(repo: str, *, since: str | None = None, semaphore=None) -> list[dict]:
+        merged_calls.append((repo, since))
         return merged_list
 
     def fake_gh_json(*args, **_kw):
@@ -570,7 +571,7 @@ def test_suggest_controls_concurrent_batches_order_early_stop_and_cache(tmp_path
         cache=cache,
     )
     assert picked_warm == picked
-    assert len(merged_calls) == 2
+    assert merged_calls == [("quadseven/x", "2026-08-01"), ("quadseven/x", "2026-08-01")]
     assert fetched_prs == []
     assert verdict_shas == []
 
@@ -732,6 +733,24 @@ def _controls_gh_response(cmd: list[str], repo_prs: dict[str, list[dict]]) -> st
         repo = cmd[3].split("/pulls?", 1)[0].removeprefix("repos/")
         return "\n".join(json.dumps(pr) for pr in repo_prs[repo]) + "\n"
     endpoint = cmd[2]
+    if "/pulls?" in endpoint:
+        parsed = urlsplit(endpoint)
+        repo = parsed.path.split("/pulls", 1)[0].removeprefix("repos/")
+        qs = parse_qs(parsed.query)
+        per_page = int(qs.get("per_page", ["100"])[0])
+        page = int(qs.get("page", ["1"])[0])
+        rows = [
+            {
+                "number": pr["number"],
+                "title": pr["title"],
+                "body": pr.get("body", ""),
+                "merged_at": pr.get("merged_at", pr.get("mergedAt")),
+                "updated_at": pr.get("updated_at", pr.get("merged_at", pr.get("mergedAt"))),
+            }
+            for pr in repo_prs[repo]
+        ]
+        start = (page - 1) * per_page
+        return json.dumps(rows[start : start + per_page])
     if "check-runs" in endpoint:
         return json.dumps({"total_count": 1})
     number = int(endpoint.rsplit("/", 1)[1])
@@ -793,6 +812,285 @@ def test_controls_cli_caps_nested_concurrency_and_matches_sequential(tmp_path, m
         "quadseven/c",
         "quadseven/c",
     ]
+
+
+def _raw_pr(
+    number: int,
+    *,
+    title: str | None = None,
+    body: str = "",
+    merged_at: str | None = "2026-09-01T00:00:00Z",
+    updated_at: str | None = None,
+    omit_updated_at: bool = False,
+) -> dict:
+    row: dict = {
+        "number": number,
+        "title": title if title is not None else f"Feature {number}",
+        "body": body,
+        "merged_at": merged_at,
+    }
+    if not omit_updated_at:
+        row["updated_at"] = updated_at if updated_at is not None else merged_at
+    return row
+
+
+def test_merged_prs_unbounded_keeps_paginate_path(monkeypatch):
+    seen_gh: list[tuple[tuple[str, ...], threading.Semaphore | None]] = []
+    sem = threading.Semaphore(2)
+
+    def fake_gh(*args, semaphore=None, **_kw):
+        seen_gh.append((args, semaphore))
+        return json.dumps(_pr(7, "Feature 7")) + "\n"
+
+    def fail_gh_json(*_args, **_kw):
+        raise AssertionError("gh_json should not be called when since is None")
+
+    monkeypatch.setattr(corpus, "gh", fake_gh)
+    monkeypatch.setattr(corpus, "gh_json", fail_gh_json)
+
+    rows = corpus.merged_prs("quadseven/x", semaphore=sem)
+    assert rows == [_pr(7, "Feature 7")]
+    assert len(seen_gh) == 1
+    assert seen_gh[0][0][:3] == ("api", "--paginate", "repos/quadseven/x/pulls?state=closed&per_page=100")
+    assert seen_gh[0][1] is sem
+
+
+def test_merged_prs_stops_pagination_at_updated_at_cutoff_and_forwards_semaphore(monkeypatch):
+    pages = {
+        1: [
+            _raw_pr(400 - i, merged_at="2026-09-10T00:00:00Z", updated_at="2026-09-10T00:00:00Z")
+            for i in range(100)
+        ],
+        2: [
+            _raw_pr(300 - i, merged_at="2026-08-15T00:00:00Z", updated_at="2026-08-15T00:00:00Z")
+            for i in range(40)
+        ]
+        + [
+            _raw_pr(260 - i, merged_at="2026-07-15T00:00:00Z", updated_at="2026-07-15T00:00:00Z")
+            for i in range(60)
+        ],
+        3: [
+            _raw_pr(200 - i, merged_at="2026-06-15T00:00:00Z", updated_at="2026-06-15T00:00:00Z")
+            for i in range(100)
+        ],
+        4: [
+            _raw_pr(100 - i, merged_at="2026-05-15T00:00:00Z", updated_at="2026-05-15T00:00:00Z")
+            for i in range(100)
+        ],
+    }
+    requested_pages: list[int] = []
+    seen_semaphores: list[threading.Semaphore | None] = []
+    sem = threading.Semaphore(2)
+
+    def fake_gh_json(*args, semaphore=None, **_kw):
+        assert args[0] == "api"
+        endpoint = args[1]
+        assert "state=closed&sort=updated&direction=desc&per_page=100&page=" in endpoint
+        page = int(parse_qs(urlsplit(endpoint).query)["page"][0])
+        requested_pages.append(page)
+        seen_semaphores.append(semaphore)
+        if page > 2:
+            raise AssertionError(f"merged_prs fetched page {page} past updated_at < since cutoff")
+        return pages[page]
+
+    monkeypatch.setattr(corpus, "gh_json", fake_gh_json)
+
+    rows = corpus.merged_prs("quadseven/x", since="2026-08-01", semaphore=sem)
+    assert requested_pages == [1, 2]
+    assert seen_semaphores == [sem, sem]
+    assert len(rows) == 140
+    assert all(set(row.keys()) == {"number", "title", "body", "mergedAt"} for row in rows)
+    assert all(row["mergedAt"] >= "2026-08-01" for row in rows)
+    assert [row["number"] for row in rows[:2]] == [400, 399]
+    assert rows[-1]["number"] == 261
+
+
+def test_merged_prs_deduplicates_across_page_boundaries(monkeypatch):
+    pages = {
+        1: [
+            _raw_pr(200 - i, merged_at="2026-09-01T00:00:00Z", updated_at="2026-09-01T00:00:00Z")
+            for i in range(100)
+        ],
+        2: [
+            # PR 101 shifted across the page boundary due to a concurrent update.
+            _raw_pr(101, merged_at="2026-09-01T00:00:00Z", updated_at="2026-09-01T00:00:00Z"),
+            _raw_pr(100, merged_at="2026-08-20T00:00:00Z", updated_at="2026-08-20T00:00:00Z"),
+            _raw_pr(99, merged_at="2026-07-01T00:00:00Z", updated_at="2026-07-01T00:00:00Z"),
+        ],
+    }
+
+    def fake_gh_json(*args, **_kw):
+        page = int(parse_qs(urlsplit(args[1]).query)["page"][0])
+        return pages[page]
+
+    monkeypatch.setattr(corpus, "gh_json", fake_gh_json)
+
+    rows = corpus.merged_prs("quadseven/x", since="2026-08-01")
+    numbers = [row["number"] for row in rows]
+    assert len(numbers) == 101
+    assert len(set(numbers)) == 101
+    assert numbers.count(101) == 1
+    assert 100 in numbers
+    assert 99 not in numbers
+
+
+def test_merged_prs_filters_old_commented_and_unmerged_prs_without_premature_stop(monkeypatch):
+    page1 = [
+        _raw_pr(300 - i, merged_at="2026-09-05T00:00:00Z", updated_at="2026-09-05T00:00:00Z")
+        for i in range(98)
+    ] + [
+        # Old PR merged before `since`, but recently commented on (updated_at >= since).
+        _raw_pr(50, merged_at="2026-01-10T00:00:00Z", updated_at="2026-09-10T00:00:00Z"),
+        # Closed unmerged PR with recent update.
+        _raw_pr(51, merged_at=None, updated_at="2026-09-02T00:00:00Z"),
+    ]
+    page2 = [
+        _raw_pr(500, merged_at="2026-08-10T00:00:00Z", updated_at="2026-08-10T00:00:00Z"),
+        _raw_pr(501, merged_at="2026-07-10T00:00:00Z", updated_at="2026-07-10T00:00:00Z"),
+    ]
+    requested_pages: list[int] = []
+
+    def fake_gh_json(*args, **_kw):
+        page = int(parse_qs(urlsplit(args[1]).query)["page"][0])
+        requested_pages.append(page)
+        return {1: page1, 2: page2}[page]
+
+    monkeypatch.setattr(corpus, "gh_json", fake_gh_json)
+
+    rows = corpus.merged_prs("quadseven/x", since="2026-08-01")
+    numbers = {row["number"] for row in rows}
+    assert requested_pages == [1, 2]
+    assert 50 not in numbers
+    assert 51 not in numbers
+    assert 500 in numbers
+    assert 501 not in numbers
+    assert len(rows) == 99
+
+
+def test_merged_prs_handles_missing_updated_at(monkeypatch):
+    page1 = [_raw_pr(200 - i, merged_at="2026-09-01T00:00:00Z", omit_updated_at=True) for i in range(90)] + [
+        _raw_pr(110 - i, merged_at="2026-07-01T00:00:00Z", omit_updated_at=True) for i in range(10)
+    ]
+    page2 = [_raw_pr(90 - i, merged_at="2026-08-15T00:00:00Z", omit_updated_at=True) for i in range(5)]
+    requested_pages: list[int] = []
+
+    def fake_gh_json(*args, **_kw):
+        page = int(parse_qs(urlsplit(args[1]).query)["page"][0])
+        requested_pages.append(page)
+        return {1: page1, 2: page2}[page]
+
+    monkeypatch.setattr(corpus, "gh_json", fake_gh_json)
+
+    rows = corpus.merged_prs("quadseven/x", since="2026-08-01")
+    assert requested_pages == [1, 2]
+    assert len(rows) == 95
+    assert all(row["mergedAt"] >= "2026-08-01" for row in rows)
+
+
+def test_bounded_merged_prs_matches_unbounded_control_pool_and_suggest_controls(tmp_path, monkeypatch):
+    after, before = "2026-08-01", "2026-10-01"
+    all_raw: list[dict] = [
+        # Post-window fix referencing in-window PR 250.
+        _raw_pr(
+            350,
+            title="fix: patch regression",
+            body="This regressed in #" + "250 after deploy.",
+            merged_at="2026-10-15T00:00:00Z",
+            updated_at="2026-10-15T00:00:00Z",
+        ),
+        # Old PR with recent comment.
+        _raw_pr(
+            12,
+            title="Old commented change",
+            merged_at="2026-03-01T00:00:00Z",
+            updated_at="2026-09-20T00:00:00Z",
+        ),
+        # Closed unmerged PR.
+        _raw_pr(349, title="Abandoned", merged_at=None, updated_at="2026-09-18T00:00:00Z"),
+    ]
+    # In-window PRs (mix of code and docs) across page 1 and early page 2.
+    for num in range(348, 228, -1):
+        title = f"docs: notes {num}" if num % 5 == 0 else f"Feature {num}"
+        ts = "2026-09-05T00:00:00Z" if num >= 250 else "2026-08-15T00:00:00Z"
+        all_raw.append(_raw_pr(num, title=title, merged_at=ts, updated_at=ts))
+    # Pre-window historical PRs filling the rest of page 2 plus pages 3 and 4.
+    for num in range(228, 12, -1):
+        all_raw.append(
+            _raw_pr(
+                num,
+                title=f"Historical {num}",
+                merged_at="2026-05-01T00:00:00Z",
+                updated_at="2026-05-01T00:00:00Z",
+            )
+        )
+
+    bounded_pages: list[int] = []
+
+    def fake_gh(*args, **_kw):
+        assert "--paginate" in args
+        lines = [
+            json.dumps(
+                {
+                    "number": r["number"],
+                    "title": r["title"],
+                    "body": r["body"],
+                    "mergedAt": r["merged_at"],
+                }
+            )
+            for r in all_raw
+            if r.get("merged_at")
+        ]
+        return "\n".join(lines) + "\n"
+
+    def fake_gh_json(*args, **_kw):
+        endpoint = args[1]
+        if "/pulls?" in endpoint:
+            page = int(parse_qs(urlsplit(endpoint).query)["page"][0])
+            bounded_pages.append(page)
+            start = (page - 1) * 100
+            return all_raw[start : start + 100]
+        if "check-runs" in endpoint:
+            return {"total_count": 1}
+        number = int(endpoint.rsplit("/", 1)[1])
+        return _pr_payload(number, additions=60, deletions=10, files=2)
+
+    monkeypatch.setattr(corpus, "gh", fake_gh)
+    monkeypatch.setattr(corpus, "gh_json", fake_gh_json)
+
+    unbounded_prs = corpus.merged_prs("quadseven/x")
+    bounded_prs = corpus.merged_prs("quadseven/x", since=after)
+    assert bounded_pages == [1, 2]
+
+    unbounded_named = {c["pr"] for c in corpus.find_candidates(unbounded_prs)}
+    bounded_named = {c["pr"] for c in corpus.find_candidates(bounded_prs)}
+    assert 250 in unbounded_named and 250 in bounded_named
+    unbounded_pool = corpus.control_pool(unbounded_prs, after, before, unbounded_named)
+    bounded_pool = corpus.control_pool(bounded_prs, after, before, bounded_named)
+    assert bounded_pool == unbounded_pool
+    assert all(p["number"] != 250 for p in bounded_pool)
+
+    bounded_pages.clear()
+    bounded_controls = corpus.suggest_controls(
+        "quadseven/x",
+        after,
+        before,
+        5,
+        gh_workers=2,
+        cache=gh_client.DiskCache(tmp_path / "cache-bounded"),
+    )
+    assert bounded_pages == [1, 2]
+
+    monkeypatch.setattr(corpus, "merged_prs", lambda repo, **_kw: unbounded_prs)
+    unbounded_controls = corpus.suggest_controls(
+        "quadseven/x",
+        after,
+        before,
+        5,
+        gh_workers=2,
+        cache=gh_client.DiskCache(tmp_path / "cache-unbounded"),
+    )
+    assert bounded_controls == unbounded_controls
+    assert len(bounded_controls) == 5
 
 
 def test_digests_cli_generates_checks_and_excludes_private_repos(tmp_path, monkeypatch, capsys):

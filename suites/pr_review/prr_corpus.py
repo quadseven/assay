@@ -195,17 +195,53 @@ def pr_meta(
 def merged_prs(
     repo: str,
     *,
+    since: str | None = None,
     semaphore: threading.Semaphore | None = None,
 ) -> list[dict]:
-    lines = gh(
-        "api",
-        "--paginate",
-        f"repos/{repo}/pulls?state=closed&per_page=100",
-        "--jq",
-        ".[] | select(.merged_at) | {number, title, body, mergedAt: .merged_at}",
-        **_sem_kwargs(semaphore),
-    )
-    return [json.loads(ln) for ln in lines.splitlines() if ln.strip()]
+    skw = _sem_kwargs(semaphore)
+    if since is None:
+        lines = gh(
+            "api",
+            "--paginate",
+            f"repos/{repo}/pulls?state=closed&per_page=100",
+            "--jq",
+            ".[] | select(.merged_at) | {number, title, body, mergedAt: .merged_at}",
+            **skw,
+        )
+        return [json.loads(ln) for ln in lines.splitlines() if ln.strip()]
+
+    out: list[dict] = []
+    seen: set[int] = set()
+    page = 1
+    while True:
+        items = gh_json(
+            "api",
+            f"repos/{repo}/pulls?state=closed&sort=updated&direction=desc&per_page=100&page={page}",
+            **skw,
+        )
+        if not items:
+            break
+        reached_cutoff = False
+        for item in items:
+            updated_at = item.get("updated_at")
+            if updated_at and updated_at < since:
+                reached_cutoff = True
+            merged_at = item.get("merged_at")
+            number = item["number"]
+            if merged_at and merged_at >= since and number not in seen:
+                seen.add(number)
+                out.append(
+                    {
+                        "number": number,
+                        "title": item.get("title"),
+                        "body": item.get("body"),
+                        "mergedAt": merged_at,
+                    }
+                )
+        if len(items) < 100 or reached_cutoff:
+            break
+        page += 1
+    return out
 
 
 def find_candidates(prs: list[dict]) -> list[dict]:
@@ -324,7 +360,7 @@ def suggest_controls(
         raise ValueError("gh_workers must be >= 1")
     if n <= 0:
         return []
-    prs = merged_prs(repo, **_sem_kwargs(semaphore))
+    prs = merged_prs(repo, since=after, **_sem_kwargs(semaphore))
     named = {c["pr"] for c in find_candidates(prs)}
     pool = control_pool(prs, after, before, named)
     stride = max(1, len(pool) // (n * 3))
