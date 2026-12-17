@@ -9,9 +9,16 @@ from __future__ import annotations
 
 import os
 import stat
+import sys
 from collections.abc import Callable, Iterator
 from collections.abc import Set as AbstractSet
 from pathlib import Path
+
+_TOOLS = str(Path(__file__).resolve().parents[2] / "tools")
+if _TOOLS not in sys.path:
+    sys.path.insert(0, _TOOLS)
+
+import fs_containment  # noqa: E402
 
 
 def is_plain_relative(rel: str) -> bool:
@@ -25,22 +32,9 @@ def is_plain_relative(rel: str) -> bool:
     return bool(parts) and ".." not in parts
 
 
-def _relative_parts(root: Path, root_resolved: Path, candidate: Path) -> tuple[str, ...] | None:
-    rel: Path | None = None
-    for base in (root, root_resolved):
-        try:
-            rel = candidate.relative_to(base)
-            break
-        except ValueError:
-            continue
-    if rel is None or not rel.parts or ".." in rel.parts:
-        return None
-    return rel.parts
-
-
 def _resolve_contained_parts(root: Path, candidate: Path) -> tuple[Path, tuple[str, ...], Path] | None:
     root_resolved = root.resolve()
-    parts = _relative_parts(root, root_resolved, candidate)
+    parts = fs_containment.relative_parts(root, root_resolved, candidate)
     if parts is None:
         return None
     current = root_resolved
@@ -66,22 +60,6 @@ def resolve_contained(root: Path, candidate: Path) -> Path | None:
     """
     resolved_info = _resolve_contained_parts(root, candidate)
     return None if resolved_info is None else resolved_info[2]
-
-
-def _open_contained_fd(root_resolved: Path, parts: tuple[str, ...]) -> int:
-    nofollow = getattr(os, "O_NOFOLLOW", 0)
-    if os.open in os.supports_dir_fd:
-        dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
-        dir_fd = os.open(root_resolved, dir_flags)
-        try:
-            for part in parts[:-1]:
-                next_fd = os.open(part, dir_flags | nofollow, dir_fd=dir_fd)
-                os.close(dir_fd)
-                dir_fd = next_fd
-            return os.open(parts[-1], os.O_RDONLY | nofollow, dir_fd=dir_fd)
-        finally:
-            os.close(dir_fd)
-    return os.open(root_resolved.joinpath(*parts), os.O_RDONLY | nofollow)
 
 
 def _read_fd_text(fd: int, *, max_bytes: int | None = None) -> str | None:
@@ -114,7 +92,7 @@ def read_contained_text(root: Path, candidate: Path, *, max_bytes: int | None = 
         return None
     root_resolved, parts, _ = resolved_info
     try:
-        fd = _open_contained_fd(root_resolved, parts)
+        fd = fs_containment.open_contained_fd(root_resolved, parts)
     except OSError:
         return None
     return _read_fd_text(fd, max_bytes=max_bytes)
