@@ -87,8 +87,9 @@ named.
 
 ```bash
 cd suites/loom_lanes
-uv run python lanes_collect.py --repo <owner>/<repo-a> --repo <owner>/<repo-b> --days 7 \
-  --trusted-author <station-login>
+uv run python lanes_collect.py --repo <owner>/<repo-a> --repo <owner>/<repo-b> \
+  --allow-cross-repo <owner>/<repo-c> --days 7 \
+  --trusted-author <station-login> --out results/scoreboard.json
 uv run python ../../tools/scoreboard.py --write     # regenerate the README table
 
 # re-score a saved collection without asking GitHub again (reuses saved trusted_authors)
@@ -98,6 +99,15 @@ uv run python lanes_collect.py --rescore results/collected-<date>.json
 uv run python lanes_collect.py --rescore results/collected-<date>.json --trusted-author <station-login>
 uv run python lanes_collect.py --rescore results/collected-<date>.json --all-authors
 ```
+
+`--allow-cross-repo` (repeatable, `OWNER/NAME`) allowlists additional
+repositories for cross-repo ticket lookups. Missing referenced tickets are read
+only from repositories listed in `--repo` or `--allow-cross-repo`; references
+to unallowlisted repositories are skipped. When an allowlisted cross-repo or a
+referenced cross-repo ticket cannot be loaded, the collector prints a warning
+to `stderr` and continues. Every `--repo` and `--allow-cross-repo` value must
+be a valid `owner/name` repository slug; invalid slugs are rejected. `--out`
+sets the scoreboard output path (default `results/scoreboard.json`).
 
 `--trusted-author` is the login the station posts as (repeatable). On a public
 repo anyone can write a comment that reads like a claim; on fresh runs,

@@ -1168,7 +1168,15 @@ class TestRepoSlugValidationAndAllowlist(unittest.TestCase):
 class TestDocumentationAlignment(unittest.TestCase):
     def test_readme_documents_cli_flags(self):
         readme = (ROOT / "suites" / "loom_lanes" / "README.md").read_text()
-        for flag in ("--trusted-author", "--all-authors", "--gh-workers", "--rescore", "--bot"):
+        for flag in (
+            "--allow-cross-repo",
+            "--out",
+            "--trusted-author",
+            "--all-authors",
+            "--gh-workers",
+            "--rescore",
+            "--bot",
+        ):
             with self.subTest(flag=flag):
                 self.assertIn(flag, readme)
 
@@ -1183,6 +1191,7 @@ class TestDocumentationAlignment(unittest.TestCase):
         self.assertEqual(ctx.exception.code, 0)
         help_text = " ".join(stdout_buf.getvalue().split())
         for needle in (
+            "--allow-cross-repo",
             "--trusted-author",
             "--all-authors",
             "--gh-workers",

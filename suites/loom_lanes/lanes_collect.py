@@ -7,9 +7,10 @@
 
 Reads with the GitHub CLI (`gh`, already authenticated): the repo's
 visibility, its pull requests on `loom/...` branches, its `loom:ticket`
-issues with their comments, any ticket a lane pull request refers to that the
-label search missed, and the review bot's inline comments on each lane pull
-request. Scoring is `lanes_score.py`, which does no IO.
+issues with their comments, any missing referenced ticket from a repository
+in `--repo` or `--allow-cross-repo` that the label search missed, and the
+review bot's inline comments on each lane pull request. Scoring is
+`lanes_score.py`, which does no IO.
 
 The raw collection is written next to the scoreboard as
 `results/collected-<date>.json` so a run can be re-scored without asking
