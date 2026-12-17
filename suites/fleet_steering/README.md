@@ -284,7 +284,8 @@ CLI subcommands and flags:
 
 Engine flags shared by `run` and `gate`: `--cases`, `--only`, `--engine`,
 `--binary`, `--model`, `--codex-auth`, `--samples` (default 3), `--jobs`
-(default 4), `--timeout`, and `--no-early-stop`.
+(default 4), `--timeout`, `--no-early-stop`, and `--allow-unfrozen` (run on
+cases that do not match `behave/corpus.sha256`).
 
 First run (2026-12-12, codex/gpt-6-luna, one sample): main's steering passed
 14 of 21 (`results/2026-12-12-behave-base.md`). A head with the merge-gate,

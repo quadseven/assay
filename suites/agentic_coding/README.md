@@ -127,7 +127,8 @@ uv run python runner.py --rescore results/qwen3.6.json
   from `--label`), `--task` (repeatable task-name filter), `--timeout`
   (per-task cap in seconds, default `900`), `--workers` (parallel worker
   threads with isolated proxies, default `1`, must be `>= 1`), `--out`
-  (result JSON path), and `--resume` (requires `--out`).
+  (result JSON path), `--resume` (requires `--out`), and `--allow-unfrozen`
+  (run on tasks that do not match `corpus.sha256`).
 - Checkpoints: when `--out` is set, completed tasks are appended to
   `<out>.checkpoint.jsonl`. A fresh run without `--resume` deletes any
   existing `<out>.checkpoint.jsonl` before starting. With `--resume`, every

@@ -82,6 +82,7 @@ the shipped code. A checkout from before that module replays its
 | `--seed N` | Deterministic replay seed for `--pipeline` mode (default `0`). |
 | `--only IDS` | Comma-separated fixture IDs to replay. |
 | `--sample N` | Replay a fixed hash-ordered sample of `N` fixtures of each label. |
+| `--allow-unfrozen` | Run on fixtures that do not match `corpus.sha256`. |
 | `LR_GATEWAY_URL` | Inference gateway base URL (required by `--pipeline`). |
 | `LR_DEBUG` | When set to a non-empty value, prints per-call model trace lines (`LRDBG ...`) to stderr. |
 
