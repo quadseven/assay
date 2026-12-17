@@ -15,14 +15,18 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextvars
+import email.utils
 import json
+import math
 import os
 import statistics
 import sys
 import time
 import traceback
 import uuid
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
+from datetime import UTC
 from pathlib import Path
 
 import httpx
@@ -40,6 +44,14 @@ import gh_client  # noqa: E402
 URL = "https://opencode.ai/zen/go/v1/chat/completions"
 TIMEOUT_S = 45.0
 CORPUS_VERSIONS = ("v1", "v2")
+QUALITY_STATUSES = ("ok", "empty", "bad_json")
+TRANSIENT_HTTP_STATUS_CODES: frozenset[int] = frozenset({429, 500, 502, 503, 504})
+RETRY_MAX_ATTEMPTS = 4
+RETRY_BASE_DELAY_S = 0.5
+RETRY_MAX_DELAY_S = 8.0
+_WARMUP_MAX_ATTEMPTS: contextvars.ContextVar[int | None] = contextvars.ContextVar(
+    "_WARMUP_MAX_ATTEMPTS", default=None
+)
 SYSTEM = (
     'You review code diffs. Reply ONLY with JSON {"findings":[{"path":str,"line":int,"rule":str,'
     '"severity":"low|medium|high|critical","message":str}]}. Report real bugs; empty list only if there are none.'
@@ -67,9 +79,53 @@ MODELS: dict[str, tuple[str, dict, float | None, float | None, float | None]] = 
 }
 
 
-async def call(
-    client: httpx.AsyncClient, key: str, model: str, extra: dict, diff: str, system: str = SYSTEM
-) -> dict:
+async def _async_sleep(delay: float) -> None:
+    """Default async sleep helper for retry backoff (injectable in tests)."""
+    await asyncio.sleep(delay)
+
+
+def _parse_retry_after(value: str | None, *, now: float | None = None) -> float | None:
+    """Parse an HTTP Retry-After header (seconds or HTTP-date) into delay seconds."""
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    try:
+        numeric = float(text)
+    except ValueError:
+        pass
+    else:
+        return max(0.0, numeric) if math.isfinite(numeric) else None
+    try:
+        dt = email.utils.parsedate_to_datetime(text)
+    except (TypeError, ValueError, IndexError, OverflowError):
+        return None
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=UTC)
+    current = time.time() if now is None else now
+    delta = dt.timestamp() - current
+    return max(0.0, delta) if math.isfinite(delta) else None
+
+
+def _retry_delay(
+    attempt: int,
+    retry_after: str | None,
+    *,
+    base_delay_s: float,
+    max_delay_s: float,
+) -> float:
+    """Compute bounded backoff delay in seconds after a 1-indexed failed attempt."""
+    parsed = _parse_retry_after(retry_after)
+    if parsed is not None:
+        return min(parsed, max_delay_s)
+    return min(base_delay_s * (2 ** max(0, attempt - 1)), max_delay_s)
+
+
+def _build_request(key: str, model: str, extra: dict, diff: str, system: str) -> tuple[dict, dict]:
+    """Build the chat-completions JSON body and HTTP headers for one call."""
     body = {
         "model": model,
         "max_tokens": 8192,
@@ -84,20 +140,11 @@ async def call(
     headers = {"x-opencode-session": str(uuid.uuid4()), "user-agent": "assay-review-quality/1"}
     if key:  # a self-hosted endpoint may need none; an empty bearer is an illegal header
         headers["authorization"] = f"Bearer {key}"
-    start = time.monotonic()
-    try:
-        resp = await asyncio.wait_for(client.post(URL, json=body, headers=headers), TIMEOUT_S)
-    except (TimeoutError, httpx.TimeoutException):
-        return {"failure": "timeout", "seconds": round(time.monotonic() - start, 1)}
-    except httpx.HTTPError as exc:
-        return {
-            "failure": "error",
-            "detail": type(exc).__name__,
-            "seconds": round(time.monotonic() - start, 1),
-        }
-    seconds = round(time.monotonic() - start, 1)
-    if resp.status_code != 200:
-        return {"failure": "error", "detail": f"HTTP {resp.status_code}", "seconds": seconds}
+    return body, headers
+
+
+def _parse_response(resp: httpx.Response, seconds: float) -> dict:
+    """Parse an HTTP 200 chat-completions response into text, latency, and token usage."""
     try:
         data = resp.json()
     except ValueError as exc:
@@ -127,6 +174,66 @@ async def call(
         "in_tok": usage.get("prompt_tokens"),
         "out_tok": usage.get("completion_tokens"),
     }
+
+
+async def call(
+    client: httpx.AsyncClient,
+    key: str,
+    model: str,
+    extra: dict,
+    diff: str,
+    system: str = SYSTEM,
+    *,
+    max_attempts: int | None = None,
+    base_delay_s: float = RETRY_BASE_DELAY_S,
+    max_delay_s: float = RETRY_MAX_DELAY_S,
+    sleep_fn: Callable[[float], Awaitable[None]] | None = None,
+) -> dict:
+    """Send one chat-completions request with bounded retry on transient HTTP/network errors.
+
+    Retries transient HTTP statuses (429, 500, 502, 503, 504) and `httpx.TransportError`
+    with capped exponential backoff and `Retry-After` handling. Never retries timeouts
+    (`TimeoutError` / `httpx.TimeoutException`) or non-429 4xx client errors.
+    """
+    body, headers = _build_request(key, model, extra, diff, system)
+    configured = max_attempts if max_attempts is not None else _WARMUP_MAX_ATTEMPTS.get()
+    attempts = max(1, RETRY_MAX_ATTEMPTS if configured is None else configured)
+    sleep = _async_sleep if sleep_fn is None else sleep_fn
+    for attempt in range(1, attempts + 1):
+        start = time.monotonic()
+        try:
+            resp = await asyncio.wait_for(client.post(URL, json=body, headers=headers), TIMEOUT_S)
+        except (TimeoutError, httpx.TimeoutException):
+            return {"failure": "timeout", "seconds": round(time.monotonic() - start, 1)}
+        except httpx.TransportError as exc:
+            seconds = round(time.monotonic() - start, 1)
+            if attempt >= attempts:
+                return {"failure": "error", "detail": type(exc).__name__, "seconds": seconds}
+            delay = _retry_delay(attempt, None, base_delay_s=base_delay_s, max_delay_s=max_delay_s)
+            if delay > 0:
+                await sleep(delay)
+            continue
+        except httpx.HTTPError as exc:
+            return {
+                "failure": "error",
+                "detail": type(exc).__name__,
+                "seconds": round(time.monotonic() - start, 1),
+            }
+        seconds = round(time.monotonic() - start, 1)
+        if resp.status_code in TRANSIENT_HTTP_STATUS_CODES and attempt < attempts:
+            delay = _retry_delay(
+                attempt,
+                resp.headers.get("Retry-After"),
+                base_delay_s=base_delay_s,
+                max_delay_s=max_delay_s,
+            )
+            if delay > 0:
+                await sleep(delay)
+            continue
+        if resp.status_code != 200:
+            return {"failure": "error", "detail": f"HTTP {resp.status_code}", "seconds": seconds}
+        return _parse_response(resp, seconds)
+    raise AssertionError("unreachable")  # pragma: no cover
 
 
 async def run(
@@ -199,8 +306,10 @@ def _rate(rows: list[dict], test) -> float:
 
 
 def _summarize_one(name: str, size: str, sub: list[dict]) -> dict:
-    bug = [r for r in sub if r["kind"] != "clean"]
-    clean = [r for r in sub if r["kind"] == "clean"]
+    """Aggregate one (model, size) bucket, excluding transport errors and timeouts from quality denominators."""
+    evaluable = [r for r in sub if r["status"] in QUALITY_STATUSES]
+    bug = [r for r in evaluable if r["kind"] != "clean"]
+    clean = [r for r in evaluable if r["kind"] == "clean"]
     answered = [r for r in sub if r["status"] in ("ok", "empty")]
     cost = statistics.mean(r["cost"] for r in answered) if answered else float("nan")
     limit = MODELS.get(name, (name, {}, None, None, None))[4]
@@ -213,7 +322,8 @@ def _summarize_one(name: str, size: str, sub: list[dict]) -> dict:
         "empty_on_bug": _rate(bug, lambda r: r["status"] == "empty"),
         "fp_clean": _rate(clean, lambda r: r["fp"] > 0),
         "timeout": _rate(sub, lambda r: r["status"] == "timeout"),
-        "error": _rate(sub, lambda r: r["status"] in ("error", "bad_json")),
+        "bad_json": _rate(sub, lambda r: r["status"] == "bad_json"),
+        "transport_error": _rate(sub, lambda r: r["status"] == "error"),
         "p50": _pct(seconds, 0.5),
         "p95": _pct(seconds, 0.95),
         "cost": cost,
@@ -232,13 +342,13 @@ def summarize(rows: list[dict]) -> list[dict]:
 
 
 def render(summary: list[dict]) -> str:
-    head = "| model | size | n | catch | empty on bug | FP on clean | timeout | error | p50 s | p95 s | $/review | reviews/mo (Go) |\n|---|---|---|---|---|---|---|---|---|---|---|---|\n"
+    head = "| model | size | n | catch | empty on bug | FP on clean | timeout | bad_json | transport_error | p50 s | p95 s | $/review | reviews/mo (Go) |\n|---|---|---|---|---|---|---|---|---|---|---|---|---|\n"
 
     def f(x: float) -> str:
         return "-" if x != x else f"{x:.0%}"
 
     lines = [
-        f"| {s['model']} | {s['size']} | {s['n']} | {f(s['catch'])} | {f(s['empty_on_bug'])} | {f(s['fp_clean'])} | {f(s['timeout'])} | {f(s['error'])} | {s['p50']:.1f} | {s['p95']:.1f} | "
+        f"| {s['model']} | {s['size']} | {s['n']} | {f(s['catch'])} | {f(s['empty_on_bug'])} | {f(s['fp_clean'])} | {f(s['timeout'])} | {f(s.get('bad_json', float('nan')))} | {f(s.get('transport_error', float('nan')))} | {s['p50']:.1f} | {s['p95']:.1f} | "
         f"{'-' if s['cost'] != s['cost'] else format(s['cost'], '.4f')} | {'unlimited' if s['reviews_per_month'] is None and free_models([s['model']]) else ('-' if s['reviews_per_month'] is None else format(s['reviews_per_month'], ',.0f'))} |"
         for s in summary
     ]
@@ -299,7 +409,11 @@ async def _warm(
         async def one(name: str) -> dict:
             model, extra, *_ = MODELS[name]
             async with limit:
-                return await call(active_client, key, model, extra, probe, system)
+                token = _WARMUP_MAX_ATTEMPTS.set(1)
+                try:
+                    return await call(active_client, key, model, extra, probe, system)
+                finally:
+                    _WARMUP_MAX_ATTEMPTS.reset(token)
 
         results = await asyncio.gather(*(one(name) for name in names), return_exceptions=True)
         for name, res in zip(names, results, strict=True):
@@ -411,18 +525,30 @@ def resolve_rows_version(rows: Sequence[dict], explicit_version: str | None = No
     return infer_corpus_version(rows)
 
 
+def _transport_error_count(rows: Sequence[dict]) -> int:
+    """Count rows that failed with a transport or HTTP error (`status == 'error'`)."""
+    return sum(1 for r in rows if r.get("status") == "error")
+
+
 def report(rows: list[dict], chain_out: str = "", policy: str = "v1") -> str:
     """The per-model table, then the recommended chain derived from it.
 
     With `chain_out`, the chain is also written there as JSON for a reviewer's
-    configuration; no file is written when no chain qualifies.
+    configuration; no file is written when no chain qualifies or when any row
+    ended with `status == "error"`.
     """
     summary = summarize(rows)
+    transport_errors = _transport_error_count(rows)
+    if chain_out and transport_errors > 0:
+        print(
+            f"ERROR: refusing to write --chain-out {chain_out}: {transport_errors} transport error(s) occurred",
+            file=sys.stderr,
+        )
     try:
         rec = rq_recommend.recommend(summary, free_models([s["model"] for s in summary]), policy=policy)
     except rq_recommend.NoChain as exc:
         return render(summary) + "\n" + f"no recommendation: {exc}\n"
-    if chain_out:
+    if chain_out and transport_errors == 0:
         Path(chain_out).write_text(json.dumps({"chain": chain_spec(rec)}, indent=1) + "\n")
     return render(summary) + "\n" + rq_recommend.render(rec, summary)
 
@@ -513,7 +639,7 @@ def _check_plan(names: list[str], reps: int, cases: list[rq_corpus.Case], max_sh
         )
 
 
-def main() -> None:
+def main() -> int:
     global URL, TIMEOUT_S
     args = _args()
     if args.rows:
@@ -523,7 +649,7 @@ def main() -> None:
         except ValueError as exc:
             raise SystemExit(f"--rows: {exc}") from exc
         print(report(rows, args.chain_out, policy=policy))
-        return
+        return 1 if _transport_error_count(rows) > 0 else 0
     corpus_version = args.corpus_version or "v1"
     TIMEOUT_S = args.timeout
     names = [m.strip() for m in args.models.split(",") if m.strip()]
@@ -557,7 +683,8 @@ def main() -> None:
         Path(args.out).mkdir(parents=True, exist_ok=True)
         (Path(args.out) / "rows.json").write_text(json.dumps(rows, indent=1))
         (Path(args.out) / "summary.md").write_text(text)
+    return 1 if _transport_error_count(rows) > 0 else 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

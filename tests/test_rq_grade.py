@@ -881,3 +881,291 @@ def test_main_warmup_uses_single_event_loop_single_client_and_deterministic_orde
     got = [(r["model"], r["case"], r["rep"]) for r in rows]
     expected = [(m, c.case_id, rep) for m in models for c in cases_10k for rep in range(2)]
     assert got == expected
+
+
+def test_summarize_excludes_transport_errors_and_timeouts_from_bug_denominators():
+    """Exclude error/timeout rows from bug quality denominators while keeping bad_json and split columns."""
+    import pytest
+    import rq_runner
+
+    rows = [
+        _row("hy3", "off_by_one", "10k", status="ok", caught=True, seconds=2.0, cost=0.002),
+        _row("hy3", "sql_injection", "10k", status="ok", caught=True, seconds=4.0, cost=0.004),
+        _row("hy3", "lock_leak", "10k", status="bad_json", caught=False, seconds=3.0, cost=0.003),
+        _row("hy3", "off_by_one", "10k", status="error", caught=False, seconds=0.5, cost=0.0),
+        _row("hy3", "sql_injection", "10k", status="timeout", caught=False, seconds=45.0, cost=0.0),
+    ]
+    summary = rq_runner.summarize(rows)
+    assert len(summary) == 1
+    s = summary[0]
+    assert s["n"] == 5
+    assert s["catch"] == pytest.approx(2 / 3)
+    assert s["empty_on_bug"] == pytest.approx(0.0)
+    assert s["bad_json"] == pytest.approx(1 / 5)
+    assert s["transport_error"] == pytest.approx(1 / 5)
+    assert s["timeout"] == pytest.approx(1 / 5)
+    assert s["cost"] == pytest.approx(0.003)
+    assert "error" not in s
+
+    table = rq_runner.render(summary)
+    assert "| bad_json | transport_error |" in table
+    assert "| 67% | 0% | - | 20% | 20% | 20% |" in table
+
+
+def test_summarize_excludes_clean_timeouts_and_v2_rejects_all_timeout_clean():
+    """Exclude timeout rows from fp_clean denominator and reject all-timeout clean rows under v2."""
+    import math
+
+    import pytest
+    import rq_recommend
+    import rq_runner
+
+    partial = [
+        _row("glm-5.2", "clean", "10k", status="ok", caught=False, fp=1),
+        _row("glm-5.2", "clean", "10k", status="timeout", caught=False, fp=0, seconds=45.0, cost=0.0),
+    ]
+    assert rq_runner.summarize(partial)[0]["fp_clean"] == pytest.approx(1.0)
+
+    all_timeout_clean = []
+    for size in ("10k", "40k"):
+        all_timeout_clean.append(_row("glm-5.2", "off_by_one", size, status="ok", caught=True))
+        all_timeout_clean.append(_row("glm-5.2", "clean", size, status="ok", caught=False, fp=0))
+        all_timeout_clean.append(_row("hy3", "off_by_one", size, status="ok", caught=True))
+        all_timeout_clean.append(
+            _row("hy3", "clean", size, status="timeout", caught=False, fp=0, seconds=45.0, cost=0.0)
+        )
+    summary = rq_runner.summarize(all_timeout_clean)
+    hy3_rows = [s for s in summary if s["model"] == "hy3"]
+    assert all(math.isnan(s["fp_clean"]) for s in hy3_rows)
+
+    rec = rq_recommend.recommend(summary, set(), policy="v2")
+    assert rec.chain == ("glm-5.2",)
+    assert "non-finite FP on clean" in rec.rejected["hy3"]
+
+
+def test_call_retries_transient_429_502_and_transport_error_with_retry_after():
+    """Retry transient 429/502 and ConnectError with Retry-After capping and fast injectable sleep."""
+    import asyncio
+
+    import httpx
+    import rq_runner
+
+    ok_payload = {
+        "choices": [{"message": {"content": '{"findings":[]}'}}],
+        "usage": {"prompt_tokens": 10, "completion_tokens": 5},
+    }
+    responses = [
+        httpx.Response(429, headers={"Retry-After": "1.5"}),
+        httpx.Response(502, text="bad gateway"),
+        httpx.Response(200, json=ok_payload),
+    ]
+    attempts = 0
+    sleeps: list[float] = []
+
+    def handler(_req: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        resp = responses[attempts]
+        attempts += 1
+        return resp
+
+    async def record_sleep(delay: float) -> None:
+        sleeps.append(delay)
+
+    async def run_case() -> dict:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            return await rq_runner.call(client, "k", "m", {}, "diff", sleep_fn=record_sleep)
+
+    result = asyncio.run(run_case())
+    assert result["text"] == '{"findings":[]}'
+    assert attempts == 3
+    assert sleeps == [1.5, 1.0]
+
+
+def test_call_retries_connect_error_and_caps_retry_after_and_exhausts_bounded():
+    """Recover from ConnectError, cap oversized Retry-After, and return error after max_attempts."""
+    import asyncio
+
+    import httpx
+    import rq_runner
+
+    ok_payload = {
+        "choices": [{"message": {"content": '{"findings":[]}'}}],
+        "usage": {"prompt_tokens": 5, "completion_tokens": 2},
+    }
+    calls_a = 0
+    sleeps_a: list[float] = []
+
+    def connect_then_ok(req: httpx.Request) -> httpx.Response:
+        nonlocal calls_a
+        calls_a += 1
+        if calls_a == 1:
+            raise httpx.ConnectError("reset", request=req)
+        return httpx.Response(200, json=ok_payload)
+
+    async def sleep_a(delay: float) -> None:
+        sleeps_a.append(delay)
+
+    async def run_connect() -> dict:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(connect_then_ok)) as client:
+            return await rq_runner.call(client, "k", "m", {}, "diff", sleep_fn=sleep_a)
+
+    assert asyncio.run(run_connect())["text"] == '{"findings":[]}'
+    assert calls_a == 2
+    assert sleeps_a == [0.5]
+
+    calls_b = 0
+    sleeps_b: list[float] = []
+
+    def always_502(_req: httpx.Request) -> httpx.Response:
+        nonlocal calls_b
+        calls_b += 1
+        headers = {"Retry-After": "999"} if calls_b == 1 else {}
+        return httpx.Response(502, headers=headers)
+
+    async def sleep_b(delay: float) -> None:
+        sleeps_b.append(delay)
+
+    async def run_exhaust() -> dict:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(always_502)) as client:
+            return await rq_runner.call(client, "k", "m", {}, "diff", sleep_fn=sleep_b)
+
+    exhausted = asyncio.run(run_exhaust())
+    assert exhausted["failure"] == "error"
+    assert exhausted["detail"] == "HTTP 502"
+    assert calls_b == rq_runner.RETRY_MAX_ATTEMPTS
+    assert sleeps_b == [rq_runner.RETRY_MAX_DELAY_S, 1.0, 2.0]
+
+
+def test_call_does_not_retry_client_4xx_or_timeout():
+    """Never retry non-429 4xx client errors or httpx.TimeoutException."""
+    import asyncio
+
+    import httpx
+    import rq_runner
+
+    for code in (400, 401, 403, 404):
+        attempts = 0
+        sleeps: list[float] = []
+
+        def handler(_req: httpx.Request, status_code: int = code) -> httpx.Response:
+            nonlocal attempts
+            attempts += 1
+            return httpx.Response(status_code)
+
+        async def record_sleep(delay: float, bucket: list[float] = sleeps) -> None:
+            bucket.append(delay)
+
+        async def run_4xx(fn=handler, sfn=record_sleep) -> dict:
+            async with httpx.AsyncClient(transport=httpx.MockTransport(fn)) as client:
+                return await rq_runner.call(client, "k", "m", {}, "diff", sleep_fn=sfn)
+
+        out = asyncio.run(run_4xx())
+        assert out["failure"] == "error"
+        assert out["detail"] == f"HTTP {code}"
+        assert attempts == 1
+        assert sleeps == []
+
+    timeout_attempts = 0
+    timeout_sleeps: list[float] = []
+
+    def timeout_handler(req: httpx.Request) -> httpx.Response:
+        nonlocal timeout_attempts
+        timeout_attempts += 1
+        raise httpx.ReadTimeout("timed out", request=req)
+
+    async def record_timeout_sleep(delay: float) -> None:
+        timeout_sleeps.append(delay)
+
+    async def run_timeout() -> dict:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(timeout_handler)) as client:
+            return await rq_runner.call(client, "k", "m", {}, "diff", sleep_fn=record_timeout_sleep)
+
+    timed = asyncio.run(run_timeout())
+    assert timed["failure"] == "timeout"
+    assert timeout_attempts == 1
+    assert timeout_sleeps == []
+
+
+def test_rows_mode_refuses_chain_out_and_exits_one_on_transport_error(tmp_path, monkeypatch, capsys):
+    """Fail closed in --rows mode when any row has status=='error' without overwriting --chain-out."""
+    import json
+    import sys
+
+    import rq_runner
+
+    clean_rows = [
+        _row("glm-5.2", "off_by_one", "10k"),
+        _row("glm-5.2", "clean", "10k", caught=False),
+        _row("glm-5.2", "off_by_one", "40k"),
+        _row("glm-5.2", "clean", "40k", caught=False),
+    ]
+    errored_rows = [*clean_rows, _row("hy3", "off_by_one", "10k", status="error", caught=False, cost=0.0)]
+
+    rows_file = tmp_path / "rows.json"
+    rows_file.write_text(json.dumps(errored_rows), encoding="utf-8")
+    existing_chain = tmp_path / "chain.json"
+    sentinel = '{"chain": ["keep"]}\n'
+    existing_chain.write_text(sentinel, encoding="utf-8")
+
+    monkeypatch.setattr(
+        sys, "argv", ["rq_runner.py", "--rows", str(rows_file), "--chain-out", str(existing_chain)]
+    )
+    assert rq_runner.main() == 1
+    assert "refusing to write --chain-out" in capsys.readouterr().err
+    assert existing_chain.read_text(encoding="utf-8") == sentinel
+
+    fresh_chain = tmp_path / "fresh_chain.json"
+    rows_file.write_text(json.dumps(clean_rows), encoding="utf-8")
+    monkeypatch.setattr(
+        sys, "argv", ["rq_runner.py", "--rows", str(rows_file), "--chain-out", str(fresh_chain)]
+    )
+    assert rq_runner.main() == 0
+    assert json.loads(fresh_chain.read_text(encoding="utf-8"))["chain"][0]["name"] == "glm-5.2"
+
+
+def test_live_mode_refuses_chain_out_writes_out_diagnostics_and_exits_one(tmp_path, monkeypatch, capsys):
+    """Fail closed in live mode on transport errors while still writing --out diagnostic files."""
+    import json
+    import sys
+
+    import rq_runner
+
+    mini_cases = [
+        rq_corpus.build_case("off_by_one", "10k"),
+        rq_corpus.build_case("off_by_one", "40k"),
+    ]
+    monkeypatch.setattr(rq_runner, "load_corpus", lambda _ver, _sizes: mini_cases)
+    monkeypatch.setattr(rq_runner, "_check_plan", lambda *_args: None)
+    monkeypatch.setenv("OPENCODE_GO_API_KEY", "test-key")
+
+    async def fake_call(_client, _key, model, _extra, _diff, _system=rq_runner.SYSTEM):
+        if model == "hy3":
+            return {"failure": "error", "detail": "HTTP 502", "seconds": 0.5}
+        payload = {
+            "findings": [{"path": "pkg/paging.py", "line": 4, "severity": "high", "message": "off by one"}]
+        }
+        return {"text": json.dumps(payload), "seconds": 1.0, "in_tok": 100, "out_tok": 20}
+
+    monkeypatch.setattr(rq_runner, "call", fake_call)
+    out_dir = tmp_path / "diag_out"
+    chain_out = tmp_path / "chain.json"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "rq_runner.py",
+            "--models",
+            "glm-5.2,hy3",
+            "--reps",
+            "1",
+            "--out",
+            str(out_dir),
+            "--chain-out",
+            str(chain_out),
+        ],
+    )
+    assert rq_runner.main() == 1
+    assert "refusing to write --chain-out" in capsys.readouterr().err
+    assert not chain_out.exists()
+    assert (out_dir / "rows.json").exists()
+    assert (out_dir / "summary.md").exists()

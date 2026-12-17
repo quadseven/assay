@@ -12,7 +12,18 @@ or, for clean cases, only the corrected form. `rq_grade.py` is the pure grader.
 `rq_runner.py` sends each diff to OpenCode Go chat-completions models with a
 JSON-only system prompt (overridable with `--system-file PATH` for an external
 prompt file kept out of this repo), `max_tokens` 8192 and a hard per-call
-deadline (`--timeout`, default `45.0` s).
+deadline (`--timeout`, default `45.0` s). Transient HTTP failures (`429`, `500`,
+`502`, `503`, `504`) and `httpx.TransportError` network errors are retried up to
+4 total attempts with bounded exponential backoff (capped at `8.0` s) and
+`Retry-After` handling; timeouts and non-429 4xx client errors are never retried
+so `timeout` still measures real model latency.
+
+Summary aggregation (`_summarize_one()`) excludes `timeout` and `error` rows
+from the `catch`, `empty_on_bug`, and `fp_clean` denominators while keeping
+`ok`, `empty`, and `bad_json` rows in those quality denominators. Latency
+(`p50`, `p95`) and `cost` are computed over answered (`ok`, `empty`) rows.
+Rendered tables report `bad_json` (unparseable model output) and
+`transport_error` (HTTP/network failure) as separate columns.
 
 `--historical` adds real pull requests: every case of the frozen
 `suites/pr_review/cases.json` (30 merged pull requests later reverted or
@@ -56,8 +67,10 @@ plan-share numbers would be wrong.
 `rq_recommend.py` is pure: it takes the per-model rows and returns the
 primary and the ordered fallbacks. Every run prints the chain after the table.
 A model qualifies only when it was measured at both 10k and 40k tokens and, at
-each size, catches at least 70%, times out at most 10%, errors at most 10%,
-and answers "no findings" on at most 25% of defect diffs. Qualifying models are
+each size, catches at least 70%, times out at most 10%, has at most 10%
+`bad_json` and at most 10% `transport_error` (falling back to the legacy
+combined `error` field on older summary tables), and answers "no findings" on at
+most 25% of defect diffs. Qualifying models are
 ordered by their worse-size catch, then fewer timeouts, then lower cost per
 review at 40k tokens. A free or promotional tier may lead the chain but never
 end it: it is dropped when no paid model follows it. If no paid model
@@ -68,7 +81,12 @@ model id and request-body extras (a null extra removes that field), primary
 first. It works with `--rows` too. A reviewer's configuration reads that file,
 so no one copies model ids from a table by hand. The published chain is
 [results/chain.json](results/chain.json). No file is written when no chain
-qualifies.
+qualifies. If any row has `status == "error"` (in either live mode or `--rows`
+mode), `rq_runner.py` fails closed: it refuses to create or overwrite
+`--chain-out`, prints an error to `stderr`, still writes diagnostic
+`<out>/rows.json` and `<out>/summary.md` when `--out` is set, and exits with
+status `1`. It exits `0` and writes `--chain-out` when zero rows have
+`status == "error"`.
 
 Results and the recommendation: [results/index.md](results/index.md).
 

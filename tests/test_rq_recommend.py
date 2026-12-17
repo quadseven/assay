@@ -232,3 +232,42 @@ def test_v2_breaks_catch_ties_by_lower_worst_size_fp_clean():
     ]
     rec = rq_recommend.recommend(rows, set(), policy="v2")
     assert rec.chain == ("quieter", "noisier")
+
+
+def _split_row(model, size, *, bad_json=0.0, transport_error=0.0):
+    """Build a summary row using the split bad_json and transport_error fields."""
+    base = row(model, size)
+    base.pop("error")
+    base["bad_json"] = bad_json
+    base["transport_error"] = transport_error
+    return base
+
+
+def test_split_bad_json_and_transport_error_enforced_against_max_error():
+    """Enforce MAX_ERROR independently on split bad_json and transport_error fields."""
+    rows = [
+        _split_row(
+            "ok-boundary", "10k", bad_json=rq_recommend.MAX_ERROR, transport_error=rq_recommend.MAX_ERROR
+        ),
+        _split_row("ok-boundary", "40k", bad_json=0.0, transport_error=0.0),
+        _split_row("bad-json-model", "10k", bad_json=0.0, transport_error=0.0),
+        _split_row("bad-json-model", "40k", bad_json=0.15, transport_error=0.0),
+        _split_row("transport-fail-model", "10k", bad_json=0.0, transport_error=0.15),
+        _split_row("transport-fail-model", "40k", bad_json=0.0, transport_error=0.0),
+    ]
+    rec = rq_recommend.recommend(rows, set())
+    assert rec.chain == ("ok-boundary",)
+    assert "bad_json" in rec.rejected["bad-json-model"]
+    assert "transport_error" in rec.rejected["transport-fail-model"]
+
+
+@pytest.mark.parametrize("field", ["bad_json", "transport_error"])
+@pytest.mark.parametrize("bad_value", [float("nan"), float("inf")])
+def test_split_non_finite_error_fields_are_rejected(field, bad_value):
+    """Reject models with non-finite bad_json or transport_error values."""
+    bad_rows = [_split_row("broken", "10k"), _split_row("broken", "40k")]
+    bad_rows[1][field] = bad_value
+    good_rows = [_split_row("good", "10k"), _split_row("good", "40k")]
+    rec = rq_recommend.recommend(good_rows + bad_rows, set())
+    assert rec.chain == ("good",)
+    assert f"non-finite {field}" in rec.rejected["broken"]
