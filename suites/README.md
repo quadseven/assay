@@ -79,8 +79,9 @@ or `fixtures/` in `lane_review/` and `loom_lanes/`).
 
    - **`corpus.sha256`** -- used in `suites/agentic_coding/`,
      `suites/fleet_steering/`, `suites/fleet_steering/behave/`,
-     `suites/lane_review/`, `suites/loom_gates/`, `suites/nutrition/`, and
-     `suites/pr_review/`. A
+     `suites/lane_review/`, `suites/loom_gates/`, `suites/loom_lanes/`,
+     `suites/nutrition/`, `suites/persona_chat/`, `suites/pr_review/`, and
+     `suites/spark_serving/`. A
      committed `corpus.sha256` pins the SHA-256 digest of the frozen case
      files, fixtures, tasks, or `cases.json`, and unit tests recompute the
      digest to fail if the corpus drifts.

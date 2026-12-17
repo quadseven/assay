@@ -43,6 +43,7 @@ _TOOLS_DIR = str(Path(__file__).resolve().parents[2] / "tools")
 if _TOOLS_DIR not in sys.path:
     sys.path.insert(0, _TOOLS_DIR)
 
+import corpus_freeze  # noqa: E402
 import exec_pool  # noqa: E402
 from checkpoint import RunCheckpoint  # noqa: E402
 from http_client import validate_http_url  # noqa: E402
@@ -1009,6 +1010,21 @@ def _run_contracts_concurrent(
     return results, timings, all_evidence
 
 
+def _verify_corpus(
+    *,
+    allow_unfrozen: bool = False,
+    manifest_path: Path | None = None,
+    repo_root: Path | None = None,
+) -> corpus_freeze.VerificationResult:
+    """Verify the frozen spark_serving corpus sidecar unless `--allow-unfrozen` is set."""
+    return corpus_freeze.verify_corpus(
+        "spark_serving",
+        manifest_path=manifest_path,
+        repo_root=repo_root,
+        allow_unfrozen=allow_unfrozen,
+    )
+
+
 def _write_probe_evidence(
     out: Path | str,
     *,
@@ -1021,6 +1037,7 @@ def _write_probe_evidence(
     seed: int | None,
     trial_evidence: Sequence[Mapping[str, Any]],
     decode_samples: Sequence[Mapping[str, Any]],
+    frozen: bool = True,
 ) -> None:
     """Persist complete raw OpenAI API evidence, summary, and provenance to JSON."""
     out_path = Path(out)
@@ -1028,6 +1045,7 @@ def _write_probe_evidence(
     payload = {
         "schema_version": _EVIDENCE_SCHEMA_VERSION,
         "suite": "spark_serving",
+        "frozen": frozen,
         "provenance": dict(provenance),
         "summary": dict(summary),
         "run_config": {
@@ -1057,6 +1075,8 @@ def probe(
     workers: int = _DEFAULT_WORKERS,
     checkpoint: Path | str | None = None,
     out: Path | str | None = None,
+    allow_unfrozen: bool = False,
+    corpus_verification: corpus_freeze.VerificationResult | None = None,
 ) -> dict:
     if trials < 1:
         raise ValueError(f"trials must be >= 1, got {trials}")
@@ -1066,6 +1086,11 @@ def probe(
         raise ValueError(f"workers must be >= 1, got {workers}")
     selected = _resolve_contracts(contracts)
     validate_http_url(base_url)
+    verification = (
+        corpus_verification
+        if corpus_verification is not None
+        else _verify_corpus(allow_unfrozen=allow_unfrozen)
+    )
     decoding_config = make_decoding_config(
         temperature=temperature,
         seed=seed,
@@ -1165,8 +1190,11 @@ def probe(
             "fail_fast": fail_fast,
             "contracts": list(selected),
             "workers": workers,
+            "allow_unfrozen": bool(allow_unfrozen),
         },
     )
+    provenance["frozen"] = verification.frozen
+    provenance["corpus_freeze"] = verification.to_dict()
     summary = {
         "contract_version": CONTRACT_VERSION,
         "model": model,
@@ -1174,6 +1202,7 @@ def probe(
         "trials": trials,
         "context_tokens": context_tokens,
         "seed": seed,
+        "frozen": verification.frozen,
         "qualifies": full_suite_ran and qualifies(results),
         "contracts": [{"name": v.name, "held": v.held, "detail": v.detail} for v in results],
         "timings": timings,
@@ -1191,6 +1220,7 @@ def probe(
             seed=seed,
             trial_evidence=trial_evidence,
             decode_samples=decode_samples,
+            frozen=verification.frozen,
         )
     return summary
 
@@ -1319,6 +1349,12 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="Re-grade a stored raw evidence JSON file offline and exit non-zero on summary mismatch.",
     )
+    ap.add_argument(
+        "--allow-unfrozen",
+        action="store_true",
+        default=False,
+        help="Allow running when suites/spark_serving/corpus.sha256 is missing or drifted (records frozen=false).",
+    )
     return ap
 
 
@@ -1340,6 +1376,7 @@ def _build_probe_kwargs(
         (args.workers != _DEFAULT_WORKERS, "workers", args.workers),
         (args.checkpoint is not None, "checkpoint", args.checkpoint),
         (args.out is not None, "out", args.out),
+        (bool(args.allow_unfrozen), "allow_unfrozen", True),
     ]
     for include, key, value in optional_flags:
         if include:
@@ -1378,8 +1415,15 @@ def main(argv: list[str] | None = None) -> int:
             ap.error("--out cannot be used with --rescore")
         if args.url is not None or args.model is not None:
             ap.error("--url and --model cannot be used with --rescore")
+        if args.allow_unfrozen:
+            ap.error("--allow-unfrozen cannot be used with --rescore")
         return rescore(args.rescore)
     probe_kwargs = _validate_live_args(ap, args)
+    try:
+        _verify_corpus(allow_unfrozen=args.allow_unfrozen)
+    except (corpus_freeze.CorpusFreezeError, corpus_freeze.ManifestError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
     print(json.dumps(probe(args.url, args.model, **probe_kwargs), indent=2))
     return 0
 

@@ -300,7 +300,8 @@ def _build_sweep_provenance(
     decoding: provenance.DecodingConfig,
     proxy: ModelProxy | None,
 ) -> dict[str, object]:
-    return provenance.build_provenance(
+    allow_unfrozen = bool(getattr(args, "allow_unfrozen", False))
+    prov = provenance.build_provenance(
         suite="agentic_coding",
         model=args.label,
         decoding=decoding,
@@ -313,8 +314,11 @@ def _build_sweep_provenance(
             "tasks_run": [t["name"] for t in tasks],
             "timeout": getattr(args, "timeout", None),
             "workers": workers,
+            "allow_unfrozen": allow_unfrozen,
         },
     )
+    prov["frozen"] = not allow_unfrozen
+    return prov
 
 
 def _run_live(args: argparse.Namespace) -> int:

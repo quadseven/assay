@@ -23,14 +23,12 @@ COMMITTED_FROZEN_CORPORA = (
     "lane_review",
     "agentic_coding",
     "nutrition",
-)
-
-PENDING_CORPORA = (
     "loom_lanes",
     "persona_chat",
     "spark_serving",
-    "review_quality",
 )
+
+PENDING_CORPORA = ("review_quality",)
 
 
 def _write_manifest(repo_root: Path, corpora: list[dict[str, object]]) -> Path:

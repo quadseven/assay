@@ -553,7 +553,7 @@ def _build_run_provenance(args: argparse.Namespace, meta: dict) -> dict[str, obj
     }
     if models is not None:
         runner_params["models"] = models
-    return provenance.build_provenance(
+    prov = provenance.build_provenance(
         suite="lane_review",
         model=_primary_model(args, models),
         decoding=decoding,
@@ -561,6 +561,8 @@ def _build_run_provenance(args: argparse.Namespace, meta: dict) -> dict[str, obj
         corpus_sha256=corpus_digest,
         runner_params=runner_params,
     )
+    prov["frozen"] = not bool(args.allow_unfrozen)
+    return prov
 
 
 def main(argv: list[str] | None = None) -> int:

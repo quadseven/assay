@@ -52,6 +52,7 @@ _TOOLS = str(Path(__file__).resolve().parents[2] / "tools")
 if _TOOLS not in sys.path:
     sys.path.insert(0, _TOOLS)
 
+import corpus_freeze  # noqa: E402
 import elder_verdict  # noqa: E402
 import gh_client  # noqa: E402
 import provenance  # noqa: E402
@@ -216,8 +217,38 @@ def summary_block(results: list[score.CaseResult]) -> dict:
     }
 
 
-def rescore(path: Path) -> int:
+def _verify_pr_review_corpus(
+    *,
+    allow_unfrozen: bool = False,
+    manifest_path: Path | None = None,
+    repo_root: Path | None = None,
+) -> corpus_freeze.VerificationResult:
+    """Verify the frozen pr_review corpus sidecar unless `--allow-unfrozen` is set."""
+    return corpus_freeze.verify_corpus(
+        "pr_review",
+        manifest_path=manifest_path,
+        repo_root=repo_root,
+        allow_unfrozen=allow_unfrozen,
+    )
+
+
+def rescore(path: Path, *, allow_unfrozen: bool = False) -> int:
+    try:
+        verification = _verify_pr_review_corpus(allow_unfrozen=allow_unfrozen)
+    except (corpus_freeze.CorpusFreezeError, corpus_freeze.ManifestError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
     stored = json.loads(path.read_text(encoding="utf-8"))
+    if not allow_unfrozen:
+        recorded_sha = stored.get("corpus_sha256")
+        active_sha = verification.expected_digest
+        if not isinstance(recorded_sha, str) or recorded_sha != active_sha:
+            print(
+                f"stored corpus_sha256 ({recorded_sha!r}) does not match active "
+                f"suites/pr_review/corpus.sha256 ({active_sha!r}); pass --allow-unfrozen to override",
+                file=sys.stderr,
+            )
+            return 1
     by_id = {c["id"]: c for c in corpus.load()}
     results = []
     stale_degraded: list[str] = []
@@ -291,6 +322,12 @@ def _parser() -> argparse.ArgumentParser:
         action="store_true",
         help="allow missing cases in --findings mode without failing the run",
     )
+    ap.add_argument(
+        "--allow-unfrozen",
+        action="store_true",
+        default=False,
+        help="allow running when suites/pr_review/corpus.sha256 is missing or drifted (records frozen=false)",
+    )
     provenance.add_decoding_args(ap)
     return ap
 
@@ -316,6 +353,7 @@ def _build_run_provenance(
     params: dict[str, object],
     decoding: provenance.DecodingConfig,
     findings_doc: dict | None,
+    corpus_verification: corpus_freeze.VerificationResult | None = None,
 ) -> dict[str, object]:
     src_prov = findings_doc.get("provenance") if isinstance(findings_doc, dict) else None
     src_models = findings_doc.get("models") if isinstance(findings_doc, dict) else None
@@ -339,11 +377,12 @@ def _build_run_provenance(
         "params": params,
         "private": bool(args.private),
         "allow_partial": bool(args.allow_partial),
+        "allow_unfrozen": bool(getattr(args, "allow_unfrozen", False)),
         "gh_workers": args.gh_workers,
     }
     if isinstance(src_models, dict):
         runner_params["models"] = src_models
-    return provenance.build_provenance(
+    prov = provenance.build_provenance(
         suite="pr_review",
         model=model_name,
         decoding=effective_decoding,
@@ -351,13 +390,25 @@ def _build_run_provenance(
         corpus_sha256=corpus_digest,
         runner_params=runner_params,
     )
+    if corpus_verification is not None:
+        prov["frozen"] = corpus_verification.frozen
+        prov["corpus_freeze"] = corpus_verification.to_dict()
+    return prov
 
 
-def main(argv: list[str] | None = None) -> int:
-    ap = _parser()
-    args = ap.parse_args(argv)
-    if args.rescore:
-        return rescore(args.rescore)
+def _verify_corpus_for_run(*, allow_unfrozen: bool) -> corpus_freeze.VerificationResult | None:
+    """Verify the pr_review corpus before a run; print error and return None on freeze failure."""
+    if not allow_unfrozen and corpus.CASES != (HERE / "cases.json"):
+        corpus.verify()
+    try:
+        return _verify_pr_review_corpus(allow_unfrozen=allow_unfrozen)
+    except (corpus_freeze.CorpusFreezeError, corpus_freeze.ManifestError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return None
+
+
+def _validate_run_args(ap: argparse.ArgumentParser, args: argparse.Namespace) -> provenance.DecodingConfig:
+    """Validate CLI arguments for `--historical` / `--findings` runs."""
     try:
         decoding = provenance.decoding_config_from_args(args)
     except ValueError as exc:
@@ -366,11 +417,22 @@ def main(argv: list[str] | None = None) -> int:
         ap.error("--gh-workers must be >= 1")
     if not args.out or not args.grug_sha:
         ap.error("--out and --grug-sha are required to record a run")
+    return decoding
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = _parser()
+    args = ap.parse_args(argv)
+    if args.rescore:
+        return rescore(args.rescore, allow_unfrozen=args.allow_unfrozen)
+    decoding = _validate_run_args(ap, args)
+    corpus_verification = _verify_corpus_for_run(allow_unfrozen=args.allow_unfrozen)
+    if corpus_verification is None:
+        return 2
     params = {"threshold": args.threshold, "pr_threshold": args.pr_threshold, "slack": args.slack}
 
     findings_doc: dict | None = None
     if args.historical:
-        corpus.verify()
         observe = _make_historical_observer(no_cache=args.no_cache, gh_workers=args.gh_workers)
         workers = args.gh_workers
     else:
@@ -386,13 +448,14 @@ def main(argv: list[str] | None = None) -> int:
         allow_partial=args.allow_partial,
     )
     mode_name = "historical" if args.historical else "replay"
-    corpus_digest = corpus.fingerprint()
+    corpus_digest = corpus_verification.actual_digest
     out: dict[str, object] = {
         "suite": "pr_review",
         "mode": mode_name,
         "date": datetime.now(UTC).strftime("%Y-%m-%d"),
         "grug_sha": args.grug_sha,
         "corpus_sha256": corpus_digest,
+        "frozen": corpus_verification.frozen,
         "params": params,
         "provenance": _build_run_provenance(
             args,
@@ -401,6 +464,7 @@ def main(argv: list[str] | None = None) -> int:
             params=params,
             decoding=decoding,
             findings_doc=findings_doc,
+            corpus_verification=corpus_verification,
         ),
         "summary": {"public": summary_block(results)},
         "cases": records,

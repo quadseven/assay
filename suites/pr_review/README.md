@@ -86,9 +86,9 @@ as a second, noisier sample.
 
 ```
 cd suites/pr_review
-uv run python prr_runner.py --historical --grug-sha <sha> --out results/<date>-<sha7>.json [--private] [--gh-workers 6] [--no-cache]
-uv run python prr_runner.py --findings replay.json --grug-sha <sha> --out results/<date>-<sha7>.json [--allow-partial]
-uv run python prr_runner.py --rescore results/<date>-<sha7>.json
+uv run python prr_runner.py --historical --grug-sha <sha> --out results/<date>-<sha7>.json [--private] [--gh-workers 6] [--no-cache] [--allow-unfrozen]
+uv run python prr_runner.py --findings replay.json --grug-sha <sha> --out results/<date>-<sha7>.json [--allow-partial] [--allow-unfrozen]
+uv run python prr_runner.py --rescore results/<date>-<sha7>.json [--allow-unfrozen]
 ```
 
 `--historical` reads the bot's inline findings posted before merge and its
@@ -102,10 +102,13 @@ denominator.
 `--findings` scores a replay's output. Any corpus case absent from the
 findings file is marked `not-replayed` and causes the runner to exit 1 unless
 `--allow-partial` is set (for example when scoring a subset replay).
-`--rescore` re-grades a stored run from its own findings;
+`--rescore` re-grades a stored run from its own findings and verifies its
+recorded `corpus_sha256` against the active `suites/pr_review/corpus.sha256`;
 `tests/test_pr_review_corpus.py` does that for every tracked run. The runner
 exits 1 when any case could not be read (or was `not-replayed` without
-`--allow-partial`) and leaves that case out of every denominator.
+`--allow-partial`) and leaves that case out of every denominator. Pass
+`--allow-unfrozen` only for local experiments against an unfrozen or drifted
+corpus (records `frozen: false`).
 
 ### Replay of today's reviewer
 
@@ -117,8 +120,8 @@ review logic lives here and no diff is committed.
 
 ```
 cd suites/pr_review
-LR_GATEWAY_URL=<gateway base url> uv run python prr_replay.py --grug ../../../grug --live --out replay.json [--only <id1,id2>] [--workers 2] [--seed 0] [--cache <dir>] [--gh-workers 6] [--no-cache] [--allow-unverified]
-uv run python prr_runner.py --findings replay.json --grug-sha <grug sha> --out results/<date>-<sha7>.json [--allow-partial]
+LR_GATEWAY_URL=<gateway base url> uv run python prr_replay.py --grug ../../../grug --live --out replay.json [--only <id1,id2>] [--workers 2] [--seed 0] [--cache <dir>] [--gh-workers 6] [--no-cache] [--allow-unverified] [--allow-unfrozen]
+uv run python prr_runner.py --findings replay.json --grug-sha <grug sha> --out results/<date>-<sha7>.json [--allow-partial] [--allow-unfrozen]
 ```
 
 - Off unless asked: without `--live` the command exits 2 and does nothing. A

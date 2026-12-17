@@ -125,6 +125,29 @@ CORPUS_SPECS: tuple[CorpusSpec, ...] = (
         sidecar_rel="suites/nutrition/corpus.sha256",
         readme_entry="suites/nutrition/",
     ),
+    CorpusSpec(
+        name="loom_lanes",
+        kind="file",
+        target_rel="suites/loom_lanes/fixtures/collected.json",
+        sidecar_rel="suites/loom_lanes/corpus.sha256",
+        readme_entry="suites/loom_lanes/",
+    ),
+    CorpusSpec(
+        name="persona_chat",
+        kind="files",
+        target_rel="suites/persona_chat/persona_prompts.py",
+        target_rels=("suites/persona_chat/persona_prompts.py",),
+        sidecar_rel="suites/persona_chat/corpus.sha256",
+        readme_entry="suites/persona_chat/",
+    ),
+    CorpusSpec(
+        name="spark_serving",
+        kind="files",
+        target_rel="suites/spark_serving/contracts.py",
+        target_rels=("suites/spark_serving/contracts.py",),
+        sidecar_rel="suites/spark_serving/corpus.sha256",
+        readme_entry="suites/spark_serving/",
+    ),
 )
 
 

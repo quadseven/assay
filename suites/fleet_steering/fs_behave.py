@@ -870,7 +870,14 @@ def run_case(
     return _aggregate_case(case, missing, len(sample_results), sample_results)
 
 
-def summarize(runs: list[CaseRun], engine_label: str, roots: dict[str, Path], corpus: str) -> dict[str, Any]:
+def summarize(
+    runs: list[CaseRun],
+    engine_label: str,
+    roots: dict[str, Path],
+    corpus: str,
+    *,
+    frozen: bool = True,
+) -> dict[str, Any]:
     unchanged = sum(1 for r in runs if r.unchanged)
     degraded = sum(1 for r in runs if r.degraded)
     graded = [r for r in runs if not r.degraded and not r.unchanged]
@@ -881,6 +888,7 @@ def summarize(runs: list[CaseRun], engine_label: str, roots: dict[str, Path], co
         "engine": engine_label,
         "roots": sorted(roots),
         "corpus": corpus,
+        "frozen": frozen,
         "cases": len(runs),
         "graded": len(graded),
         "passed": passed,
@@ -1072,7 +1080,8 @@ def run_all(
         _aggregate_case(case, missing, len(sample_results), sample_results)
         for (case, _, missing), sample_results in zip(prepared, slot_samples, strict=True)
     ]
-    return summarize(runs, engine.label, roots, fingerprint(args.cases))
+    frozen = not bool(getattr(args, "allow_unfrozen", False))
+    return summarize(runs, engine.label, roots, fingerprint(args.cases), frozen=frozen)
 
 
 def _collect_gate_runs(
@@ -1128,9 +1137,10 @@ def run_gate(
         base_runs = [_unchanged_case(case, base_steering[i][1]) for i, case in enumerate(cases)]
         head_runs = [_unchanged_case(case, head_steering[i][1]) for i, case in enumerate(cases)]
     corpus = fingerprint(args.cases)
+    frozen = not bool(getattr(args, "allow_unfrozen", False))
     return (
-        summarize(base_runs, engine.label, base_roots, corpus),
-        summarize(head_runs, engine.label, head_roots, corpus),
+        summarize(base_runs, engine.label, base_roots, corpus, frozen=frozen),
+        summarize(head_runs, engine.label, head_roots, corpus, frozen=frozen),
     )
 
 

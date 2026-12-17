@@ -73,6 +73,7 @@ _TOOLS = str(Path(__file__).resolve().parents[2] / "tools")
 if _TOOLS not in sys.path:
     sys.path.insert(0, _TOOLS)
 
+import corpus_freeze  # noqa: E402
 import gh_client  # noqa: E402
 import provenance  # noqa: E402
 import replay_digests  # noqa: E402
@@ -504,6 +505,21 @@ def _primary_replay_model(models: dict[str, int]) -> str:
     return "replay"
 
 
+def _verify_pr_review_corpus(
+    *,
+    allow_unfrozen: bool = False,
+    manifest_path: Path | None = None,
+    repo_root: Path | None = None,
+) -> corpus_freeze.VerificationResult:
+    """Verify the frozen pr_review corpus sidecar unless `--allow-unfrozen` is set."""
+    return corpus_freeze.verify_corpus(
+        "pr_review",
+        manifest_path=manifest_path,
+        repo_root=repo_root,
+        allow_unfrozen=allow_unfrozen,
+    )
+
+
 def _build_replay_provenance(
     args: argparse.Namespace,
     *,
@@ -511,13 +527,16 @@ def _build_replay_provenance(
     decoding: provenance.DecodingConfig,
     models: dict[str, int],
     only: list[str] | None,
+    corpus_verification: corpus_freeze.VerificationResult | None = None,
 ) -> dict[str, object]:
-    return provenance.build_provenance(
+    prov = provenance.build_provenance(
         suite="pr_review",
         model=_primary_replay_model(models),
         decoding=decoding,
         endpoint_url=os.environ.get("LR_GATEWAY_URL"),
-        corpus_sha256=corpus.fingerprint(),
+        corpus_sha256=(
+            corpus_verification.actual_digest if corpus_verification is not None else corpus.fingerprint()
+        ),
         runner_params={
             "mode": "replay",
             "grug_sha": resolved_grug_sha or None,
@@ -525,9 +544,14 @@ def _build_replay_provenance(
             "gh_workers": args.gh_workers,
             "only": only,
             "allow_unverified": bool(args.allow_unverified),
+            "allow_unfrozen": bool(getattr(args, "allow_unfrozen", False)),
             "models": models,
         },
     )
+    if corpus_verification is not None:
+        prov["frozen"] = corpus_verification.frozen
+        prov["corpus_freeze"] = corpus_verification.to_dict()
+    return prov
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -554,6 +578,12 @@ def _parser() -> argparse.ArgumentParser:
         "--allow-unverified",
         action="store_true",
         help="skip SHA-256 replay digest verification (for unpinned local experiments only)",
+    )
+    ap.add_argument(
+        "--allow-unfrozen",
+        action="store_true",
+        default=False,
+        help="allow running when suites/pr_review/corpus.sha256 is missing or drifted (records frozen=false)",
     )
     return ap
 
@@ -582,7 +612,11 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 2
     decoding = _validate_live_args(ap, args)
-    corpus.verify()
+    try:
+        corpus_verification = _verify_pr_review_corpus(allow_unfrozen=args.allow_unfrozen)
+    except (corpus_freeze.CorpusFreezeError, corpus_freeze.ManifestError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
     cases = corpus.load()
     only_ids: list[str] | None = None
     if args.only:
@@ -609,12 +643,14 @@ def main(argv: list[str] | None = None) -> int:
     out = {
         "grug_sha": resolved_grug_sha,
         "models": answered_models,
+        "frozen": corpus_verification.frozen,
         "provenance": _build_replay_provenance(
             args,
             resolved_grug_sha=resolved_grug_sha,
             decoding=effective_decoding,
             models=answered_models,
             only=only_ids,
+            corpus_verification=corpus_verification,
         ),
         "cases": rows,
     }
