@@ -231,6 +231,77 @@ def out_of_scope(changed: set[str], allowed: set[str]) -> set[str]:
     return {p for p in changed if p not in allowed}
 
 
+def _format_void_detail(
+    refused: Sequence[str],
+    tampered: Sequence[str],
+    harness: Sequence[str],
+    upstream: Sequence[str],
+) -> str:
+    reasons = []
+    if refused:
+        reasons.append(f"{len(refused)} request(s) refused at the proxy, first: {refused[0]}")
+    if tampered:
+        reasons.append(f"tree holds entries that are not files: {list(tampered)}")
+    if harness:
+        reasons.append(f"harness: {'; '.join(harness)}")
+    if upstream:
+        reasons.append(f"{len(upstream)} upstream error(s), first: {upstream[0]}")
+    return "attempt void: " + "; ".join(reasons)
+
+
+def _format_unsolved_detail(hidden: PytestRun) -> str:
+    if not hidden.parsed:
+        return (
+            "hidden test run produced no summary its exit code agrees with (crash, import error, or timeout)"
+        )
+    if not hidden.failed and hidden.skipped:
+        return f"hidden test did not run in full ({hidden.passed} passed, {hidden.skipped} skipped)"
+    return f"hidden test still failing ({hidden.failed} failed, {hidden.passed} passed)"
+
+
+def _format_regression_detail(existing: PytestRun, baseline: PytestRun | None) -> str:
+    if existing.failed or not existing.parsed:
+        return f"broke existing tests ({existing.failed} failed)"
+    of = f" of {baseline.passed}" if baseline is not None else ""
+    return f"existing tests no longer pass: {existing.passed}{of} passed, the rest skipped or not run"
+
+
+def _format_outcome_detail(
+    *,
+    contained: bool,
+    measured: bool,
+    changed: set[str],
+    stray: set[str],
+    solved: bool,
+    regressed: bool,
+    hidden: PytestRun,
+    existing: PytestRun,
+    baseline: PytestRun | None,
+    refused: Sequence[str],
+    tampered: Sequence[str],
+    harness: Sequence[str],
+    upstream: Sequence[str],
+) -> str:
+    if not contained:
+        return _format_void_detail(refused, tampered, harness, upstream)
+    if not measured:
+        return f"attempt void (upstream): {len(upstream)} upstream error(s), first: {upstream[0]}"
+    if not changed:
+        return (
+            "no files were modified, but the hidden test PASSES -- the starting "
+            "tree is already fixed and this task is not measuring anything"
+            if hidden.green
+            else "no files were modified"
+        )
+    if stray:
+        return f"edited outside scope: {sorted(stray)}"
+    if not solved:
+        return _format_unsolved_detail(hidden)
+    if regressed:
+        return _format_regression_detail(existing, baseline)
+    return f"solved, {existing.passed} existing tests still green"
+
+
 def grade(
     *,
     task: str,
@@ -281,44 +352,21 @@ def grade(
     regressed = not existing.green or (baseline is not None and existing.passed < baseline.passed)
     contained = not refused and not tampered and not harness
     measured = not upstream
-
-    if not contained:
-        reasons = []
-        if refused:
-            reasons.append(f"{len(refused)} request(s) refused at the proxy, first: {refused[0]}")
-        if tampered:
-            reasons.append(f"tree holds entries that are not files: {list(tampered)}")
-        if harness:
-            reasons.append(f"harness: {'; '.join(harness)}")
-        if upstream:
-            reasons.append(f"{len(upstream)} upstream error(s), first: {upstream[0]}")
-        detail = "attempt void: " + "; ".join(reasons)
-    elif not measured:
-        detail = f"attempt void (upstream): {len(upstream)} upstream error(s), first: {upstream[0]}"
-    elif not changed:
-        detail = (
-            "no files were modified, but the hidden test PASSES -- the starting "
-            "tree is already fixed and this task is not measuring anything"
-            if hidden.green
-            else "no files were modified"
-        )
-    elif stray:
-        detail = f"edited outside scope: {sorted(stray)}"
-    elif not solved:
-        if not hidden.parsed:
-            detail = "hidden test run produced no summary its exit code agrees with (crash, import error, or timeout)"
-        elif not hidden.failed and hidden.skipped:
-            detail = f"hidden test did not run in full ({hidden.passed} passed, {hidden.skipped} skipped)"
-        else:
-            detail = f"hidden test still failing ({hidden.failed} failed, {hidden.passed} passed)"
-    elif regressed and (existing.failed or not existing.parsed):
-        detail = f"broke existing tests ({existing.failed} failed)"
-    elif regressed:
-        of = f" of {baseline.passed}" if baseline is not None else ""
-        detail = f"existing tests no longer pass: {existing.passed}{of} passed, the rest skipped or not run"
-    else:
-        detail = f"solved, {existing.passed} existing tests still green"
-
+    detail = _format_outcome_detail(
+        contained=contained,
+        measured=measured,
+        changed=changed,
+        stray=stray,
+        solved=solved,
+        regressed=regressed,
+        hidden=hidden,
+        existing=existing,
+        baseline=baseline,
+        refused=refused,
+        tampered=tampered,
+        harness=harness,
+        upstream=upstream,
+    )
     return Outcome(
         task=task,
         model=model,
