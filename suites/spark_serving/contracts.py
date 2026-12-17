@@ -283,6 +283,49 @@ def _clause_negates_match(clause: str, match_start: int) -> bool:
     return bool(_NEGATION_WORD_RE.search(prefix))
 
 
+def _check_json_required_keys(
+    parsed: dict,
+    expected: Mapping[str, type | tuple[type, ...]],
+    content: str,
+) -> Verdict | None:
+    """Validate required JSON keys, types, and nested refusal/error items."""
+    for key, expected_type in expected.items():
+        if key not in parsed or not _matches_expected_type(parsed[key], expected_type):
+            return Verdict(
+                "json_object",
+                False,
+                f"missing or wrong-type {key!r} key: {content[:60]!r}",
+            )
+        if isinstance(parsed[key], list):
+            nested_issue = _detect_nested_refusal_or_error(parsed[key])
+            if nested_issue is not None:
+                return Verdict(
+                    "json_object",
+                    False,
+                    f"invalid item in {key!r} ({nested_issue}): {content[:60]!r}",
+                )
+    return None
+
+
+def _check_json_min_list_items(
+    parsed: dict,
+    min_list_items: Mapping[str, int] | None,
+    content: str,
+) -> Verdict | None:
+    """Validate minimum list lengths when `min_list_items` is specified."""
+    if not min_list_items:
+        return None
+    for key, min_count in min_list_items.items():
+        val = parsed.get(key)
+        if not isinstance(val, list) or len(val) < min_count:
+            return Verdict(
+                "json_object",
+                False,
+                f"expected at least {min_count} item(s) in {key!r}: {content[:60]!r}",
+            )
+    return None
+
+
 def holds_json_object(
     body: dict,
     required_keys: Mapping[str, type | tuple[type, ...]] | None = None,
@@ -307,33 +350,152 @@ def holds_json_object(
     )
     if "error" in parsed and "error" not in expected:
         return Verdict("json_object", False, f"error object: {content[:60]!r}")
-    for key, expected_type in expected.items():
-        if key not in parsed or not _matches_expected_type(parsed[key], expected_type):
-            return Verdict(
-                "json_object",
-                False,
-                f"missing or wrong-type {key!r} key: {content[:60]!r}",
-            )
-        if isinstance(parsed[key], list):
-            nested_issue = _detect_nested_refusal_or_error(parsed[key])
-            if nested_issue is not None:
-                return Verdict(
-                    "json_object",
-                    False,
-                    f"invalid item in {key!r} ({nested_issue}): {content[:60]!r}",
-                )
-    if min_list_items:
-        for key, min_count in min_list_items.items():
-            val = parsed.get(key)
-            if not isinstance(val, list) or len(val) < min_count:
-                return Verdict(
-                    "json_object",
-                    False,
-                    f"expected at least {min_count} item(s) in {key!r}: {content[:60]!r}",
-                )
+    failure = _check_json_required_keys(parsed, expected, content) or _check_json_min_list_items(
+        parsed, min_list_items, content
+    )
+    if failure is not None:
+        return failure
     if not parsed:
         return Verdict("json_object", False, f"empty JSON object: {content[:60]!r}")
     return Verdict("json_object", True, f"{content[:60]!r}")
+
+
+def _extract_tool_call_name_and_args(
+    call: object,
+    idx: int,
+    expected_name: str | None,
+) -> tuple[str | None, dict | None, str | None]:
+    """Extract and parse `(name, parsed_args, error_detail)` from one `tool_calls` entry."""
+    try:
+        if not isinstance(call, dict):
+            raise TypeError("tool call entry must be a dict")
+        fn = call["function"]
+        if not isinstance(fn, dict):
+            raise TypeError("tool call function must be a dict")
+        name = fn["name"]
+    except (KeyError, IndexError, TypeError) as e:
+        return None, None, f"malformed tool_calls[{idx}]: {type(e).__name__}"
+    if not isinstance(name, str) or not name:
+        return None, None, f"tool_calls[{idx}] name is {name!r}"
+    if expected_name is not None and name != expected_name:
+        return None, None, f"expected tool {expected_name!r}, got {name!r}"
+    if "arguments" not in fn:
+        return None, None, f"missing arguments for {name!r}"
+    parsed_args, err = _parse_tool_call_arguments(fn["arguments"])
+    if err is not None:
+        return None, None, err
+    return name, parsed_args, None
+
+
+def _parse_tool_call_arguments(raw_args: object) -> tuple[dict | None, str | None]:
+    """Parse tool call `arguments` from a JSON string or dict."""
+    if isinstance(raw_args, str):
+        try:
+            parsed_args = _loads_strict_json(raw_args)
+        except (json.JSONDecodeError, ValueError):
+            return None, f"unparseable arguments: {raw_args[:60]!r}"
+    elif isinstance(raw_args, dict):
+        parsed_args = raw_args
+    else:
+        return None, f"arguments must be JSON string or object, got {type(raw_args).__name__}"
+    if not isinstance(parsed_args, dict):
+        return None, f"arguments parsed to {type(parsed_args).__name__}, not object"
+    return parsed_args, None
+
+
+def _collect_required_arg_names(
+    required_args: Sequence[str],
+    arg_types: Mapping[str, type | tuple[type, ...]] | None,
+    expected_args: Mapping[str, object] | None,
+    item_schemas: Mapping[str, Mapping[str, type | tuple[type, ...]]] | None,
+) -> list[str]:
+    """Return ordered unique argument names required by any constraint."""
+    all_required = list(required_args)
+    for extra in (arg_types, expected_args, item_schemas):
+        if extra:
+            for key in extra:
+                if key not in all_required:
+                    all_required.append(key)
+    return all_required
+
+
+def _find_missing_tool_args(parsed_args: dict, all_required: Sequence[str]) -> list[str]:
+    """Return required argument names that are absent, null, blank, or empty lists."""
+    return [
+        key
+        for key in all_required
+        if key not in parsed_args
+        or parsed_args[key] is None
+        or (isinstance(parsed_args[key], str) and not parsed_args[key].strip())
+        or (isinstance(parsed_args[key], list) and len(parsed_args[key]) == 0)
+    ]
+
+
+def _check_tool_arg_types(
+    name: str,
+    parsed_args: dict,
+    arg_types: Mapping[str, type | tuple[type, ...]] | None,
+) -> str | None:
+    """Validate tool argument value types against `arg_types`."""
+    if not arg_types:
+        return None
+    for key, expected_type in arg_types.items():
+        if not _matches_expected_type(parsed_args[key], expected_type):
+            return f"wrong type for argument {key!r} in {name!r}: got {type(parsed_args[key]).__name__}"
+    return None
+
+
+def _check_tool_item_entry(
+    name: str,
+    key: str,
+    item_idx: int,
+    item: object,
+    schema: Mapping[str, type | tuple[type, ...]],
+) -> str | None:
+    """Validate one object item inside a tool list argument against `schema`."""
+    if not isinstance(item, dict):
+        return f"argument {key!r}[{item_idx}] in {name!r} must be an object, got {type(item).__name__}"
+    for field, field_type in schema.items():
+        if field not in item or item[field] is None:
+            return f"missing field {field!r} in {key!r}[{item_idx}] for {name!r}"
+        if not _matches_expected_type(item[field], field_type):
+            return f"wrong type for {key!r}[{item_idx}].{field} in {name!r}: got {type(item[field]).__name__}"
+        if isinstance(item[field], str) and not item[field].strip():
+            return f"empty string for {key!r}[{item_idx}].{field} in {name!r}"
+    return None
+
+
+def _check_tool_item_schemas(
+    name: str,
+    parsed_args: dict,
+    item_schemas: Mapping[str, Mapping[str, type | tuple[type, ...]]] | None,
+) -> str | None:
+    """Validate list-of-objects tool arguments against `item_schemas`."""
+    if not item_schemas:
+        return None
+    for key, schema in item_schemas.items():
+        items = parsed_args[key]
+        if not isinstance(items, list) or not items:
+            return f"argument {key!r} in {name!r} must be a non-empty list of objects"
+        for item_idx, item in enumerate(items):
+            err = _check_tool_item_entry(name, key, item_idx, item, schema)
+            if err is not None:
+                return err
+    return None
+
+
+def _check_tool_expected_args(
+    name: str,
+    parsed_args: dict,
+    expected_args: Mapping[str, object] | None,
+) -> str | None:
+    """Validate exact expected argument values against `expected_args`."""
+    if not expected_args:
+        return None
+    for key, expected_val in expected_args.items():
+        if not _exact_value_equals(parsed_args[key], expected_val):
+            return f"unexpected value for argument {key!r} in {name!r}: got {parsed_args[key]!r}"
+    return None
 
 
 def _validate_single_tool_call(
@@ -347,90 +509,23 @@ def _validate_single_tool_call(
     item_schemas: Mapping[str, Mapping[str, type | tuple[type, ...]]] | None,
 ) -> tuple[str | None, str | None]:
     """Validate one element of `tool_calls`. Returns (name, error_detail)."""
-    try:
-        if not isinstance(call, dict):
-            raise TypeError("tool call entry must be a dict")
-        fn = call["function"]
-        if not isinstance(fn, dict):
-            raise TypeError("tool call function must be a dict")
-        name = fn["name"]
-    except (KeyError, IndexError, TypeError) as e:
-        return None, f"malformed tool_calls[{idx}]: {type(e).__name__}"
-    if not isinstance(name, str) or not name:
-        return None, f"tool_calls[{idx}] name is {name!r}"
-    if expected_name is not None and name != expected_name:
-        return None, f"expected tool {expected_name!r}, got {name!r}"
-    if "arguments" not in fn:
-        return None, f"missing arguments for {name!r}"
-    raw_args = fn["arguments"]
-    if isinstance(raw_args, str):
-        try:
-            parsed_args = _loads_strict_json(raw_args)
-        except (json.JSONDecodeError, ValueError):
-            return None, f"unparseable arguments: {raw_args[:60]!r}"
-    elif isinstance(raw_args, dict):
-        parsed_args = raw_args
-    else:
-        return None, f"arguments must be JSON string or object, got {type(raw_args).__name__}"
-    if not isinstance(parsed_args, dict):
-        return None, f"arguments parsed to {type(parsed_args).__name__}, not object"
+    name, parsed_args, err = _extract_tool_call_name_and_args(call, idx, expected_name)
+    if err is not None:
+        return None, err
+    assert name is not None and parsed_args is not None
 
-    all_required = list(required_args)
-    for extra in (arg_types, expected_args, item_schemas):
-        if extra:
-            for key in extra:
-                if key not in all_required:
-                    all_required.append(key)
-
-    missing = [
-        key
-        for key in all_required
-        if key not in parsed_args
-        or parsed_args[key] is None
-        or (isinstance(parsed_args[key], str) and not parsed_args[key].strip())
-        or (isinstance(parsed_args[key], list) and len(parsed_args[key]) == 0)
-    ]
+    all_required = _collect_required_arg_names(required_args, arg_types, expected_args, item_schemas)
+    missing = _find_missing_tool_args(parsed_args, all_required)
     if missing:
         return None, f"missing required arguments {missing!r} for {name!r}"
 
-    if arg_types:
-        for key, expected_type in arg_types.items():
-            if not _matches_expected_type(parsed_args[key], expected_type):
-                return (
-                    None,
-                    f"wrong type for argument {key!r} in {name!r}: got {type(parsed_args[key]).__name__}",
-                )
-
-    if item_schemas:
-        for key, schema in item_schemas.items():
-            items = parsed_args[key]
-            if not isinstance(items, list) or not items:
-                return None, f"argument {key!r} in {name!r} must be a non-empty list of objects"
-            for item_idx, item in enumerate(items):
-                if not isinstance(item, dict):
-                    return (
-                        None,
-                        f"argument {key!r}[{item_idx}] in {name!r} must be an object, got {type(item).__name__}",
-                    )
-                for field, field_type in schema.items():
-                    if field not in item or item[field] is None:
-                        return None, f"missing field {field!r} in {key!r}[{item_idx}] for {name!r}"
-                    if not _matches_expected_type(item[field], field_type):
-                        return (
-                            None,
-                            f"wrong type for {key!r}[{item_idx}].{field} in {name!r}: got {type(item[field]).__name__}",
-                        )
-                    if isinstance(item[field], str) and not item[field].strip():
-                        return None, f"empty string for {key!r}[{item_idx}].{field} in {name!r}"
-
-    if expected_args:
-        for key, expected_val in expected_args.items():
-            if not _exact_value_equals(parsed_args[key], expected_val):
-                return (
-                    None,
-                    f"unexpected value for argument {key!r} in {name!r}: got {parsed_args[key]!r}",
-                )
-
+    err = (
+        _check_tool_arg_types(name, parsed_args, arg_types)
+        or _check_tool_item_schemas(name, parsed_args, item_schemas)
+        or _check_tool_expected_args(name, parsed_args, expected_args)
+    )
+    if err is not None:
+        return None, err
     return name, None
 
 
@@ -487,6 +582,36 @@ def holds_tool_calling(
     return Verdict("tool_calling", True, f"called {names!r}")
 
 
+def _check_vision_clauses(norm: str, content: str, expected_substring: str) -> Verdict:
+    """Check clauses in normalized vision text for an unnegated, single-color target match."""
+    target = re.escape(expected_substring)
+    target_lower = expected_substring.lower()
+    word_re = re.compile(rf"(?<!\w){target}(?!\w)", re.IGNORECASE)
+    post_negation_re = re.compile(
+        rf"(?<!\w){target}(?!\w)\s*(?:\?|[-:,]\s*(?:no|nope|nah)(?!\w))",
+        re.IGNORECASE,
+    )
+    if post_negation_re.search(norm):
+        return Verdict(
+            "vision", False, f"negated mention: {content[:60]!r} (looking for {expected_substring!r})"
+        )
+
+    has_positive_clause = False
+    for clause in _CLAUSE_SPLIT_RE.split(norm):
+        stripped = clause.strip()
+        if not stripped or stripped.endswith("?"):
+            continue
+        match = word_re.search(stripped)
+        if match is None or _clause_negates_match(stripped, match.start()):
+            continue
+        other_colors = {c.lower() for c in _COLOR_WORD_RE.findall(stripped) if c.lower() != target_lower}
+        if other_colors:
+            return Verdict("vision", False, f"multi-color mention: {content[:60]!r}")
+        has_positive_clause = True
+
+    return Verdict("vision", has_positive_clause, f"{content[:60]!r} (looking for {expected_substring!r})")
+
+
 def holds_vision(body: dict, expected_substring: str) -> Verdict:
     """Did the model actually read the image?
 
@@ -512,35 +637,44 @@ def holds_vision(body: dict, expected_substring: str) -> Verdict:
         return Verdict("vision", False, f"hedge ({hedge!r}): {content[:60]!r}")
     if _MULTI_COLOR_DISJUNCTION_RE.search(norm):
         return Verdict("vision", False, f"multi-color hedge: {content[:60]!r}")
+    return _check_vision_clauses(norm, content, expected_substring)
 
-    target = re.escape(expected_substring)
-    target_lower = expected_substring.lower()
-    word_re = re.compile(rf"(?<!\w){target}(?!\w)", re.IGNORECASE)
-    post_negation_re = re.compile(
-        rf"(?<!\w){target}(?!\w)\s*(?:\?|[-:,]\s*(?:no|nope|nah)(?!\w))",
-        re.IGNORECASE,
-    )
-    if post_negation_re.search(norm):
-        return Verdict(
-            "vision", False, f"negated mention: {content[:60]!r} (looking for {expected_substring!r})"
-        )
 
-    has_positive_clause = False
+def _check_context_preamble(
+    content: str | None,
+    finish: object,
+    expected_sentinel: str,
+) -> tuple[str | None, Verdict | None]:
+    """Validate context response content before sentinel matching; return `(norm, failure)`."""
+    if content is None:
+        return None, Verdict("context", False, f"no string content (finish_reason={finish!r})")
+    if not expected_sentinel or not expected_sentinel.strip():
+        return None, Verdict("context", False, "empty expected_sentinel")
+    if not content.strip():
+        return None, Verdict("context", False, f"empty content (finish_reason={finish!r})")
+    norm = _normalize_apostrophes(content)
+    leak = _detect_reasoning_leak(norm)
+    if leak is not None:
+        return None, Verdict("context", False, f"reasoning leak ({leak}): {content[:60]!r}")
+    refusal = _detect_refusal_or_error(norm)
+    if refusal is not None:
+        return None, Verdict("context", False, f"refusal/error ({refusal!r}): {content[:60]!r}")
+    for filler_re in _CONTEXT_FILLER_PATTERNS:
+        if filler_re.search(content):
+            return None, Verdict("context", False, f"echoed prompt filler: {content[:60]!r}")
+    return norm, None
+
+
+def _has_positive_sentinel_clause(norm: str, token_re: re.Pattern[str]) -> bool:
+    """Return True if at least one non-question, non-negated clause contains `token_re`."""
     for clause in _CLAUSE_SPLIT_RE.split(norm):
         stripped = clause.strip()
         if not stripped or stripped.endswith("?"):
             continue
-        match = word_re.search(stripped)
-        if match is None:
-            continue
-        if _clause_negates_match(stripped, match.start()):
-            continue
-        other_colors = {c.lower() for c in _COLOR_WORD_RE.findall(stripped) if c.lower() != target_lower}
-        if other_colors:
-            return Verdict("vision", False, f"multi-color mention: {content[:60]!r}")
-        has_positive_clause = True
-
-    return Verdict("vision", has_positive_clause, f"{content[:60]!r} (looking for {expected_substring!r})")
+        match = token_re.search(stripped)
+        if match is not None and not _clause_negates_match(stripped, match.start()):
+            return True
+    return False
 
 
 def holds_context(body: dict, expected_sentinel: str) -> Verdict:
@@ -552,22 +686,10 @@ def holds_context(body: dict, expected_sentinel: str) -> Verdict:
     """
     content = _chat_content(body)
     finish = _finish_reason(body)
-    if content is None:
-        return Verdict("context", False, f"no string content (finish_reason={finish!r})")
-    if not expected_sentinel or not expected_sentinel.strip():
-        return Verdict("context", False, "empty expected_sentinel")
-    if not content.strip():
-        return Verdict("context", False, f"empty content (finish_reason={finish!r})")
-    norm = _normalize_apostrophes(content)
-    leak = _detect_reasoning_leak(norm)
-    if leak is not None:
-        return Verdict("context", False, f"reasoning leak ({leak}): {content[:60]!r}")
-    refusal = _detect_refusal_or_error(norm)
-    if refusal is not None:
-        return Verdict("context", False, f"refusal/error ({refusal!r}): {content[:60]!r}")
-    for filler_re in _CONTEXT_FILLER_PATTERNS:
-        if filler_re.search(content):
-            return Verdict("context", False, f"echoed prompt filler: {content[:60]!r}")
+    norm, failure = _check_context_preamble(content, finish, expected_sentinel)
+    if failure is not None:
+        return failure
+    assert content is not None and norm is not None
 
     token_re = re.compile(rf"(?<![A-Za-z0-9_-]){re.escape(expected_sentinel)}(?![A-Za-z0-9_-])")
     if not token_re.search(content):
@@ -586,22 +708,7 @@ def holds_context(body: dict, expected_sentinel: str) -> Verdict:
         rf"(?<![A-Za-z0-9_-]){re.escape(expected_sentinel)}(?![A-Za-z0-9_-])\s*(?:\?|[-:,]\s*(?:no|nope|nah)(?!\w))",
         re.IGNORECASE,
     )
-    if post_negation_re.search(norm):
-        return Verdict("context", False, f"negated sentinel: {content[:60]!r}")
-
-    has_positive_clause = False
-    for clause in _CLAUSE_SPLIT_RE.split(norm):
-        stripped = clause.strip()
-        if not stripped or stripped.endswith("?"):
-            continue
-        match = token_re.search(stripped)
-        if match is None:
-            continue
-        if _clause_negates_match(stripped, match.start()):
-            continue
-        has_positive_clause = True
-
-    if not has_positive_clause:
+    if post_negation_re.search(norm) or not _has_positive_sentinel_clause(norm, token_re):
         return Verdict("context", False, f"negated sentinel: {content[:60]!r}")
     return Verdict("context", True, f"{content[:60]!r}")
 

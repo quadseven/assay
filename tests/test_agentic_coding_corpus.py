@@ -102,8 +102,8 @@ class TestCorpusInvariant(unittest.TestCase):
                 self.assertFalse((spec.parent / "before" / "hidden_test.py").exists())
 
     @staticmethod
-    def _parse_readme_why_these_tasks(readme_text: str) -> list[str]:
-        """Extract backticked task names from the `## Why these tasks` table."""
+    def _extract_why_these_tasks_section(readme_text: str) -> list[str]:
+        """Return lines inside the `## Why these tasks` section of the README."""
         section_lines: list[str] = []
         in_section = False
         for line in readme_text.splitlines():
@@ -116,7 +116,12 @@ class TestCorpusInvariant(unittest.TestCase):
                 section_lines.append(line)
         if not in_section:
             raise AssertionError("missing '## Why these tasks' section in suites/agentic_coding/README.md")
+        return section_lines
 
+    @classmethod
+    def _parse_readme_why_these_tasks(cls, readme_text: str) -> list[str]:
+        """Extract backticked task names from the `## Why these tasks` table."""
+        section_lines = cls._extract_why_these_tasks_section(readme_text)
         tasks: list[str] = []
         in_table = False
         seen_separator = False

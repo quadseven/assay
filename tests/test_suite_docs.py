@@ -261,6 +261,23 @@ def _check_relative_links(
     return errors
 
 
+def _check_suite_relative_backtick_refs(root: Path, readme: Path, rel: str, prose: str) -> list[str]:
+    """Validate suite-relative backticked filenames inside an individual suite README."""
+    errors: list[str] = []
+    for match in _BACKTICK_SUITE_FILE_RE.finditer(prose):
+        ref = match.group(1).rstrip(".,;:)")
+        if ref.startswith(("suites/", "tools/", "tests/", ".")):
+            continue
+        if any(ch in _PLACEHOLDER_CHARS for ch in ref):
+            continue
+        if ref.endswith(".private.json") or (rel, ref) in _NONLOCAL_BACKTICK_REFS:
+            continue
+        if (readme.parent / ref).exists() or (root / ref).exists():
+            continue
+        errors.append(f"{rel}: broken suite-relative file reference `{ref}`")
+    return errors
+
+
 def _check_backtick_refs(root: Path, readme: Path, prose: str) -> list[str]:
     errors: list[str] = []
     rel = readme.relative_to(root).as_posix()
@@ -281,17 +298,7 @@ def _check_backtick_refs(root: Path, readme: Path, prose: str) -> list[str]:
             errors.append(f"{rel}: broken local file reference `{ref}`")
 
     if is_individual_suite_readme:
-        for match in _BACKTICK_SUITE_FILE_RE.finditer(prose):
-            ref = match.group(1).rstrip(".,;:)")
-            if ref.startswith(("suites/", "tools/", "tests/", ".")):
-                continue
-            if any(ch in _PLACEHOLDER_CHARS for ch in ref):
-                continue
-            if ref.endswith(".private.json") or (rel, ref) in _NONLOCAL_BACKTICK_REFS:
-                continue
-            if (readme.parent / ref).exists() or (root / ref).exists():
-                continue
-            errors.append(f"{rel}: broken suite-relative file reference `{ref}`")
+        errors.extend(_check_suite_relative_backtick_refs(root, readme, rel, prose))
     return errors
 
 
