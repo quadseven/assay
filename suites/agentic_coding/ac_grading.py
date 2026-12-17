@@ -10,6 +10,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
 import xml.etree.ElementTree as ET
@@ -26,6 +27,9 @@ if TYPE_CHECKING:
     from ac_proxy import ModelProxy
 
 _JUNIT_MAX_BYTES = 1024 * 1024
+_RAW_TLS = threading.local()
+_BASELINE_RAW_LOCK = threading.Lock()
+_BASELINE_RAW: dict[tuple[str, PytestRun], dict[str, object]] = {}
 
 
 def _is_test_filename(name: str) -> bool:
@@ -173,6 +177,34 @@ def _read_junit_node_result(
     return _tally_junit_testcases(testcases, expected_name, returncode)
 
 
+def _decode_stream(value: str | bytes | None) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+    return value
+
+
+def _synthesize_pytest_raw(run: PytestRun) -> dict[str, object]:
+    """Build a structured raw pytest record when a caller supplies a synthetic
+    `PytestRun` without running pytest (for example in unit tests)."""
+    if not run.parsed:
+        return {"stdout": "", "exit_code": 1, "verdict": None}
+    exit_code = 0 if (run.green and run.skipped == 0) else 1
+    collected = run.passed + run.failed + run.skipped
+    return {
+        "stdout": "",
+        "exit_code": exit_code,
+        "verdict": {
+            "collected": collected,
+            "passed": run.passed,
+            "failed": run.failed,
+            "skipped": run.skipped,
+            "exit_code": exit_code,
+        },
+    }
+
+
 def _run_single_node(
     cwd: Path,
     node_id: str,
@@ -180,12 +212,15 @@ def _run_single_node(
     box: Path,
     prefix: list[str],
     deadline: float,
-) -> tuple[int, int, int, int] | None:
+) -> tuple[tuple[int, int, int, int] | None, str, int]:
     """Execute one pytest node ID in an isolated child process with `close_fds=True`
-    (no inherited verdict pipe FD or in-process verdict plugin)."""
+    (no inherited verdict pipe FD or in-process verdict plugin).
+
+    Returns `(junit_counts_or_none, raw_stdout, exit_code)`.
+    """
     remaining = deadline - time.monotonic()
     if remaining <= 0:
-        return None
+        return None, "", 124
     tmp_dir = box.resolve() / "tmp"
     tmp_dir.mkdir(exist_ok=True)
     report_path = tmp_dir / f".assay-junit-{uuid.uuid4().hex}.xml"
@@ -201,12 +236,14 @@ def _run_single_node(
     )
     try:
         try:
-            proc.communicate(timeout=remaining)
-        except subprocess.TimeoutExpired:
-            return None
+            stdout, _stderr = proc.communicate(timeout=remaining)
+        except subprocess.TimeoutExpired as exc:
+            return None, _decode_stream(exc.stdout), 124
         finally:
             ac_sandbox._kill_group(proc)
-        return _read_junit_node_result(report_path, node_id, proc.returncode)
+        raw_stdout = _decode_stream(stdout)
+        returncode = proc.returncode if proc.returncode is not None else 1
+        return _read_junit_node_result(report_path, node_id, returncode), raw_stdout, returncode
     finally:
         report_path.unlink(missing_ok=True)
 
@@ -228,13 +265,24 @@ def run_pytest(cwd: Path, target: str = "", *, box: Path, prefix: list[str], tim
         (box / d).mkdir(exist_ok=True)
     nodes = enumerate_test_nodes(cwd, target)
     if not nodes:
+        _RAW_TLS.last_raw = {"stdout": "", "exit_code": 5, "verdict": None}
         return PytestRun(passed=0, failed=0, parsed=False)
 
     deadline = time.monotonic() + timeout
     total_collected = total_passed = total_failed = total_skipped = 0
+    stdout_parts: list[str] = []
     for node_id in nodes:
-        node_result = _run_single_node(cwd, node_id, box=box, prefix=prefix, deadline=deadline)
+        node_result, node_stdout, node_exit = _run_single_node(
+            cwd, node_id, box=box, prefix=prefix, deadline=deadline
+        )
+        if node_stdout:
+            stdout_parts.append(node_stdout)
         if node_result is None:
+            _RAW_TLS.last_raw = {
+                "stdout": "".join(stdout_parts),
+                "exit_code": node_exit if node_exit != 0 else 1,
+                "verdict": None,
+            }
             return PytestRun(passed=0, failed=0, parsed=False)
         node_collected, node_passed, node_failed, node_skipped = node_result
         total_collected += node_collected
@@ -242,6 +290,7 @@ def run_pytest(cwd: Path, target: str = "", *, box: Path, prefix: list[str], tim
         total_failed += node_failed
         total_skipped += node_skipped
 
+    raw_stdout = "".join(stdout_parts)
     verdict_exit_code = 0 if (total_failed == 0 and total_skipped == 0) else 1
     verdict: dict[str, object] = {
         "expected": len(nodes),
@@ -251,15 +300,34 @@ def run_pytest(cwd: Path, target: str = "", *, box: Path, prefix: list[str], tim
         "skipped": total_skipped,
         "exit_code": verdict_exit_code,
     }
-    return read_pytest_run("", verdict_exit_code, verdict=verdict)
+    _RAW_TLS.last_raw = {
+        "stdout": raw_stdout,
+        "exit_code": verdict_exit_code,
+        "verdict": verdict,
+    }
+    return read_pytest_run(raw_stdout, verdict_exit_code, verdict=verdict)
+
+
+def _call_run_pytest(
+    cwd: Path, target: str = "", *, box: Path, prefix: list[str], timeout: int = 300
+) -> tuple[PytestRun, dict[str, object]]:
+    """Invoke `run_pytest` and return both the `PytestRun` and its raw evidence."""
+    _RAW_TLS.last_raw = None
+    run = run_pytest(cwd, target, box=box, prefix=prefix, timeout=timeout)
+    raw = getattr(_RAW_TLS, "last_raw", None)
+    _RAW_TLS.last_raw = None
+    if not isinstance(raw, dict):
+        raw = _synthesize_pytest_raw(run)
+    return run, raw
 
 
 def _measure_task_baseline(
     idx: int, task: dict, *, box: Path, prefix: list[str], timeout: int = 300
-) -> tuple[str, PytestRun]:
+) -> tuple[str, PytestRun, dict[str, object]]:
     base = box / f"baseline-{idx}"
     ac_corpus._copy_tree(task["dir"] / "before", base)
-    return task["name"], run_pytest(base, box=box, prefix=prefix, timeout=timeout)
+    run, raw = _call_run_pytest(base, box=box, prefix=prefix, timeout=timeout)
+    return task["name"], run, raw
 
 
 def measure_baselines(
@@ -291,13 +359,15 @@ def measure_baselines(
         ]
         results = [f.result(timeout=future_timeout) for f in futures]
     baselines: dict[str, PytestRun] = {}
-    for name, run in results:
+    for name, run, raw in results:
         if not run.green:
             raise SystemExit(
                 f"preflight baseline for task {name!r} is not green ({run}); "
                 "refusing to run agents against a broken corpus tree"
             )
         baselines[name] = run
+        with _BASELINE_RAW_LOCK:
+            _BASELINE_RAW[(name, run)] = raw
     return baselines
 
 
@@ -339,6 +409,37 @@ def grader_preflight(tasks: list[dict] | None = None) -> dict[str, PytestRun]:
         return {}
 
 
+def _run_grading_pair_with_raw(
+    existing_dir: Path,
+    hidden_dir: Path,
+    *,
+    existing_box: Path,
+    existing_prefix: list[str],
+    hidden_box: Path,
+    hidden_prefix: list[str],
+    timeout: int = 300,
+) -> tuple[tuple[PytestRun, dict[str, object]], tuple[PytestRun, dict[str, object]]]:
+    """Run shipped (`existing`) and `hidden_test.py` pytest suites concurrently,
+    each in its own isolated grading box (`HOME`, `TMPDIR`, and sandbox root),
+    returning both parsed `PytestRun` verdicts and raw pytest evidence."""
+    for box in (existing_box, hidden_box):
+        for d in ("home", "tmp"):
+            (box / d).mkdir(exist_ok=True)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        existing_fut = pool.submit(
+            _call_run_pytest, existing_dir, box=existing_box, prefix=existing_prefix, timeout=timeout
+        )
+        hidden_fut = pool.submit(
+            _call_run_pytest,
+            hidden_dir,
+            "hidden_test.py",
+            box=hidden_box,
+            prefix=hidden_prefix,
+            timeout=timeout,
+        )
+        return existing_fut.result(), hidden_fut.result()
+
+
 def _run_grading_pair(
     existing_dir: Path,
     hidden_dir: Path,
@@ -351,22 +452,16 @@ def _run_grading_pair(
 ) -> tuple[PytestRun, PytestRun]:
     """Run shipped (`existing`) and `hidden_test.py` pytest suites concurrently,
     each in its own isolated grading box (`HOME`, `TMPDIR`, and sandbox root)."""
-    for box in (existing_box, hidden_box):
-        for d in ("home", "tmp"):
-            (box / d).mkdir(exist_ok=True)
-    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-        existing_fut = pool.submit(
-            run_pytest, existing_dir, box=existing_box, prefix=existing_prefix, timeout=timeout
-        )
-        hidden_fut = pool.submit(
-            run_pytest,
-            hidden_dir,
-            "hidden_test.py",
-            box=hidden_box,
-            prefix=hidden_prefix,
-            timeout=timeout,
-        )
-        return existing_fut.result(), hidden_fut.result()
+    (existing, _), (hidden, _) = _run_grading_pair_with_raw(
+        existing_dir,
+        hidden_dir,
+        existing_box=existing_box,
+        existing_prefix=existing_prefix,
+        hidden_box=hidden_box,
+        hidden_prefix=hidden_prefix,
+        timeout=timeout,
+    )
+    return existing, hidden
 
 
 def attempt(
@@ -439,8 +534,12 @@ def attempt(
             if baseline is None:
                 base = existing_box / "base"
                 ac_corpus._copy_tree(task["dir"] / "before", base)
-                baseline = run_pytest(base, box=existing_box, prefix=existing_prefix)
-            existing, hidden = _run_grading_pair(
+                baseline, baseline_raw = _call_run_pytest(base, box=existing_box, prefix=existing_prefix)
+            else:
+                with _BASELINE_RAW_LOCK:
+                    cached = _BASELINE_RAW.get((task["name"], baseline))
+                baseline_raw = dict(cached) if cached is not None else _synthesize_pytest_raw(baseline)
+            (existing, existing_raw), (hidden, hidden_raw) = _run_grading_pair_with_raw(
                 existing_dir,
                 hidden_dir,
                 existing_box=existing_box,
@@ -475,9 +574,17 @@ def attempt(
             "elapsed_s": round(elapsed, 1),
             "agent_completed": agent_exit == 0,
             "agent_exit": agent_exit,
+            "allowed": sorted(task["allowed"]),
+            "before": before,
+            "after": after,
             "existing": asdict(existing),
             "baseline": asdict(baseline),
             "hidden": asdict(hidden),
+            "pytest_raw": {
+                "existing": existing_raw,
+                "baseline": baseline_raw,
+                "hidden": hidden_raw,
+            },
             "agent_tail": tail,
             "proxy_refused": refused,
             "upstream_errors": upstream_errors,

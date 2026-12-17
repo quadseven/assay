@@ -108,29 +108,40 @@ uv run python runner.py --agent 'claude-or <target> spark:warm-any' \
     --workers 3 --resume \
     --endpoint 127.0.0.1:8899 \
     --env '<HOST_VAR>={endpoint_host}' --env '<PORT_VAR>={endpoint_port}'
+
+# Re-grade a stored result JSON completely offline (zero network, model, or sandbox calls):
+uv run python runner.py --rescore results/qwen3.6.json
 ```
 
 ### CLI flags, checkpoints, and exit codes
 
-- Required: `--agent`, `--label`, `--endpoint` (`HOST:PORT`), plus `--env`
-  entries containing `{endpoint_host}` and `{endpoint_port}` (repeatable).
-- Optional: `--endpoint-model` (wire model name when it differs from
-  `--label`), `--task` (repeatable task-name filter), `--timeout` (per-task
-  cap in seconds, default `900`), `--workers` (parallel worker threads with
-  isolated proxies, default `1`, must be `>= 1`), `--out` (result JSON path),
-  and `--resume` (requires `--out`).
+- Required (live sweep): `--agent`, `--label`, `--endpoint` (`HOST:PORT`),
+  plus `--env` entries containing `{endpoint_host}` and `{endpoint_port}`
+  (repeatable).
+- Offline re-grading: `--rescore RESULT_JSON` re-grades a stored result file
+  using `grade.py` from its persisted raw evidence (`before`/`after` file
+  maps, `allowed` paths, and `pytest_raw` stdout, exit codes, and structured
+  verdicts) with zero network, model, or sandbox calls; cannot be combined
+  with live sweep flags.
+- Optional (live sweep): `--endpoint-model` (wire model name when it differs
+  from `--label`), `--task` (repeatable task-name filter), `--timeout`
+  (per-task cap in seconds, default `900`), `--workers` (parallel worker
+  threads with isolated proxies, default `1`, must be `>= 1`), `--out`
+  (result JSON path), and `--resume` (requires `--out`).
 - Checkpoints: when `--out` is set, completed tasks are appended to
   `<out>.checkpoint.jsonl`. A fresh run without `--resume` deletes any
   existing `<out>.checkpoint.jsonl` before starting. With `--resume`, every
   checkpoint record is validated for matching `model`, `endpoint_model`,
   `corpus`, and `task_filter`; any mismatch or corrupt JSON aborts with exit
   code `2`.
-- Exit codes: `0` when the sweep finishes, `2` for invalid flags or
-  checkpoint/configuration errors (`--workers < 1`, `--resume` without
-  `--out`, malformed `--endpoint`, missing proxy placeholders in `--env`, no
-  matched tasks, or checkpoint validation failure), and `3` when an active
-  sweep aborts mid-run (proxy still busy from a prior attempt, wire model
-  mismatch, or corpus mutation).
+- Exit codes: `0` when the sweep finishes or `--rescore` matches the stored
+  summary and verdicts, `1` when `--rescore` detects a mismatch between
+  stored and recomputed verdicts or summary, `2` for invalid flags,
+  unreadable/malformed `--rescore` files, or checkpoint/configuration errors
+  (`--workers < 1`, `--resume` without `--out`, malformed `--endpoint`,
+  missing proxy placeholders in `--env`, no matched tasks, or checkpoint
+  validation failure), and `3` when an active sweep aborts mid-run (proxy
+  still busy from a prior attempt, wire model mismatch, or corpus mutation).
 
 `grade.py` is pure -- dicts in, verdict out -- so a stored result can be
 re-graded later without re-running any model. Its verdict adds two void
