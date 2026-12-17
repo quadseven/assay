@@ -40,6 +40,7 @@ if _TOOLS not in sys.path:
     sys.path.insert(0, _TOOLS)
 
 import gh_client  # noqa: E402
+from http_client import validate_http_url  # noqa: E402
 
 URL = "https://opencode.ai/zen/go/v1/chat/completions"
 TIMEOUT_S = 45.0
@@ -195,6 +196,7 @@ async def call(
     with capped exponential backoff and `Retry-After` handling. Never retries timeouts
     (`TimeoutError` / `httpx.TimeoutException`) or non-429 4xx client errors.
     """
+    validate_http_url(URL)
     body, headers = _build_request(key, model, extra, diff, system)
     configured = max_attempts if max_attempts is not None else _WARMUP_MAX_ATTEMPTS.get()
     attempts = max(1, RETRY_MAX_ATTEMPTS if configured is None else configured)
@@ -654,6 +656,7 @@ def main() -> int:
     TIMEOUT_S = args.timeout
     names = [m.strip() for m in args.models.split(",") if m.strip()]
     if args.base_url:
+        validate_http_url(args.base_url)
         URL = args.base_url
         for served in names:
             MODELS.setdefault(served, (served, {}, 0.0, 0.0, None))

@@ -11,10 +11,18 @@ import http.client
 import json
 import logging
 import os
+import sys
 import threading
 import urllib.parse
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
+
+_TOOLS = str(Path(__file__).resolve().parents[2] / "tools")
+if _TOOLS not in sys.path:
+    sys.path.insert(0, _TOOLS)
+
+from http_client import validate_http_url  # noqa: E402
 
 DEFAULT_TIMEOUT = 120
 _LOG = logging.getLogger(__name__)
@@ -32,17 +40,6 @@ _STALE_CONNECTION_ERRORS = (
     ConnectionResetError,
     OSError,
 )
-
-
-def _validate_http_url(url: str) -> urllib.parse.ParseResult:
-    """Ensure url uses http or https with a hostname before opening a connection."""
-    parsed = urllib.parse.urlparse(url)
-    if parsed.scheme not in ("http", "https"):
-        raise ValueError(f"endpoint must be an http(s) URL, got scheme {parsed.scheme!r}: {url!r}")
-    if not parsed.hostname:
-        raise ValueError(f"endpoint must include a hostname: {url!r}")
-    _ = parsed.port
-    return parsed
 
 
 def _request_target(parsed: urllib.parse.ParseResult) -> str:
@@ -155,7 +152,7 @@ class HttpConnectionPool:
         headers: dict[str, str],
         timeout: int,
     ) -> dict[str, Any]:
-        parsed = _validate_http_url(url)
+        parsed = validate_http_url(url)
         assert parsed.hostname is not None
         target = _request_target(parsed)
         body = json.dumps(payload).encode("utf-8")
@@ -207,7 +204,7 @@ class HttpConnectionPool:
 
 
 def _post(url: str, payload: dict[str, Any], headers: dict[str, str], timeout: int) -> dict[str, Any]:
-    parsed = _validate_http_url(url)
+    parsed = validate_http_url(url)
     target = _request_target(parsed)
     body = json.dumps(payload).encode("utf-8")
     conn_cls = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection

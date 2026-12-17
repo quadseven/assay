@@ -18,13 +18,20 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import sys
 import time
-import urllib.parse
 from collections.abc import Sequence
+from pathlib import Path
 
 import httpx
 import persona_contracts as contracts
 import persona_prompts as prompts
+
+_TOOLS = str(Path(__file__).resolve().parents[2] / "tools")
+if _TOOLS not in sys.path:
+    sys.path.insert(0, _TOOLS)
+
+from http_client import validate_http_url  # noqa: E402
 
 
 class ProbeResponseError(RuntimeError):
@@ -56,12 +63,10 @@ def _parse_prompts_arg(raw: str) -> tuple[str, ...]:
 
 
 def _http_endpoint(url: str) -> str:
-    """The endpoint, if it is http(s). The URL comes from the operator's command
-    line; refusing file: and custom schemes keeps requests from reading local
-    files or speaking something other than HTTP."""
-    scheme = urllib.parse.urlparse(url).scheme
-    if scheme not in ("http", "https"):
-        raise ValueError(f"endpoint must be an http(s) URL, got scheme {scheme!r}: {url!r}")
+    """The endpoint, if it is a valid http(s) URL. The URL comes from the
+    operator's command line; refusing file: and custom schemes keeps requests
+    from reading local files or speaking something other than HTTP."""
+    validate_http_url(url)
     return url.rstrip("/")
 
 

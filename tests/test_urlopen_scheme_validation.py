@@ -8,8 +8,12 @@ local files or open unexpected transports.
 
 from __future__ import annotations
 
+import asyncio
 import http.client
+import importlib.util
 import json
+import sys
+from pathlib import Path
 
 import fs_engine
 import httpx
@@ -19,6 +23,23 @@ import nutribench_runner
 import nutribench_runner_cot
 import nutribench_runner_rag
 import pytest
+import rq_runner
+
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _load_suite_module(name: str, rel_path: str):
+    """Load a suite module by path when two suites share a filename."""
+    spec = importlib.util.spec_from_file_location(name, _REPO_ROOT / rel_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+persona_chat_probe = _load_suite_module("persona_chat_probe_validation", "suites/persona_chat/probe.py")
+spark_serving_probe = _load_suite_module("spark_serving_probe_validation", "suites/spark_serving/probe.py")
 
 BAD_SCHEME_CASES = [
     ("file:///tmp/canary.json", "file"),
@@ -39,6 +60,12 @@ MISSING_HOST_CASES = [
     "https://",
     "http:///api/generate",
     "https:///v1/chat/completions",
+]
+
+INVALID_PORT_CASES = [
+    "http://example.com:0",
+    "http://example.com:65536",
+    "https://example.com:abc",
 ]
 
 VALID_ENDPOINTS = [
@@ -156,6 +183,14 @@ def test_fs_engine_post_rejects_non_http_schemes(monkeypatch, bad_url, expected_
 def test_fs_engine_post_rejects_missing_hostname(monkeypatch, bad_url):
     _forbid_connections(monkeypatch)
     with pytest.raises(ValueError, match="must include a hostname"):
+        fs_engine._post(bad_url, {"model": "test"}, {}, timeout=5)
+
+
+@pytest.mark.parametrize("bad_url", INVALID_PORT_CASES)
+def test_fs_engine_post_rejects_invalid_port(monkeypatch, bad_url):
+    """fs_engine._post rejects invalid ports before opening a connection."""
+    _forbid_connections(monkeypatch)
+    with pytest.raises(ValueError, match="port"):
         fs_engine._post(bad_url, {"model": "test"}, {}, timeout=5)
 
 
@@ -328,6 +363,16 @@ def test_nutribench_runners_reject_missing_hostname(monkeypatch, mod, bad_url):
 
 
 @pytest.mark.parametrize("mod", RUNNER_MODULES)
+@pytest.mark.parametrize("bad_url", INVALID_PORT_CASES)
+def test_nutribench_runners_reject_invalid_port(monkeypatch, mod, bad_url):
+    """NutriBench runners reject invalid ports before touching httpx."""
+    monkeypatch.setattr(mod, "OLLAMA_BASE_URL", bad_url)
+    _forbid_httpx_client(monkeypatch)
+    with pytest.raises(ValueError, match="port"):
+        _invoke_runner(mod)
+
+
+@pytest.mark.parametrize("mod", RUNNER_MODULES)
 def test_nutribench_runners_block_local_file_canary(monkeypatch, tmp_path, mod):
     canary = tmp_path / "canary_ollama.json"
     canary.write_text(
@@ -379,3 +424,125 @@ def test_nutribench_runners_return_http_error_on_non_2xx(monkeypatch, mod):
     assert elapsed >= 0
     assert raw.startswith("http_error: HTTP 503 Service Unavailable: overloaded")
     assert len(records) == nutribench_core.DEFAULT_RETRY_POLICY.max_attempts
+
+
+# --- suites/persona_chat/probe.py ---
+
+
+def _forbid_httpx_transport() -> httpx.MockTransport:
+    """Return a MockTransport that fails if any HTTP request is dispatched."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError(f"httpx request must not be sent for rejected URL: {request.url}")
+
+    return httpx.MockTransport(handler)
+
+
+@pytest.mark.parametrize(("bad_url", "expected_scheme"), BAD_SCHEME_CASES)
+def test_persona_chat_probe_rejects_non_http_schemes(bad_url, expected_scheme):
+    """persona_chat/probe.ask rejects non-HTTP(S) schemes before sending a request."""
+    with httpx.Client(transport=_forbid_httpx_transport()) as client:
+        with pytest.raises(ValueError, match=f"got scheme {expected_scheme!r}"):
+            persona_chat_probe.ask(bad_url, "test-model", "hi", client=client)
+
+
+@pytest.mark.parametrize("bad_url", MISSING_HOST_CASES)
+def test_persona_chat_probe_rejects_missing_hostname(bad_url):
+    """persona_chat/probe.ask rejects URLs without a hostname before sending a request."""
+    with httpx.Client(transport=_forbid_httpx_transport()) as client:
+        with pytest.raises(ValueError, match="must include a hostname"):
+            persona_chat_probe.ask(bad_url, "test-model", "hi", client=client)
+
+
+@pytest.mark.parametrize("bad_url", INVALID_PORT_CASES)
+def test_persona_chat_probe_rejects_invalid_port(bad_url):
+    """persona_chat/probe.ask rejects invalid ports before sending a request."""
+    with httpx.Client(transport=_forbid_httpx_transport()) as client:
+        with pytest.raises(ValueError, match="port"):
+            persona_chat_probe.ask(bad_url, "test-model", "hi", client=client)
+
+
+# --- suites/spark_serving/probe.py ---
+
+
+@pytest.mark.parametrize(("bad_url", "expected_scheme"), BAD_SCHEME_CASES)
+def test_spark_serving_post_rejects_non_http_schemes(bad_url, expected_scheme):
+    """spark_serving/probe._post rejects non-HTTP(S) schemes before sending a request."""
+    with httpx.Client(transport=_forbid_httpx_transport()) as client:
+        with pytest.raises(ValueError, match=f"got scheme {expected_scheme!r}"):
+            spark_serving_probe._post(bad_url, {"model": "m"}, client=client)
+
+
+@pytest.mark.parametrize("bad_url", MISSING_HOST_CASES)
+def test_spark_serving_post_rejects_missing_hostname(bad_url):
+    """spark_serving/probe._post rejects URLs without a hostname."""
+    with httpx.Client(transport=_forbid_httpx_transport()) as client:
+        with pytest.raises(ValueError, match="must include a hostname"):
+            spark_serving_probe._post(bad_url, {"model": "m"}, client=client)
+
+
+@pytest.mark.parametrize("bad_url", INVALID_PORT_CASES)
+def test_spark_serving_post_rejects_invalid_port(bad_url):
+    """spark_serving/probe._post rejects invalid ports before sending a request."""
+    with httpx.Client(transport=_forbid_httpx_transport()) as client:
+        with pytest.raises(ValueError, match="port"):
+            spark_serving_probe._post(bad_url, {"model": "m"}, client=client)
+
+
+@pytest.mark.parametrize("bad_url", ["file:///tmp/canary.json", "http://", "http://example.com:99999"])
+def test_spark_serving_probe_rejects_invalid_base_url(bad_url):
+    """spark_serving/probe.probe validates base_url before opening a client."""
+    with pytest.raises(ValueError):
+        spark_serving_probe.probe(bad_url, "test-model", trials=1, contracts=("json_object",))
+
+
+# --- suites/review_quality/rq_runner.py ---
+
+
+@pytest.mark.parametrize(("bad_url", "expected_scheme"), BAD_SCHEME_CASES)
+def test_rq_runner_call_rejects_non_http_schemes(monkeypatch, bad_url, expected_scheme):
+    """rq_runner.call rejects non-HTTP(S) URLs before dispatching an async request."""
+    monkeypatch.setattr(rq_runner, "URL", bad_url)
+
+    async def _run():
+        async with httpx.AsyncClient(transport=_forbid_httpx_transport()) as client:
+            await rq_runner.call(client, "k", "m", {}, "diff")
+
+    with pytest.raises(ValueError, match=f"got scheme {expected_scheme!r}"):
+        asyncio.run(_run())
+
+
+@pytest.mark.parametrize("bad_url", MISSING_HOST_CASES)
+def test_rq_runner_call_rejects_missing_hostname(monkeypatch, bad_url):
+    """rq_runner.call rejects URLs without a hostname before dispatching an async request."""
+    monkeypatch.setattr(rq_runner, "URL", bad_url)
+
+    async def _run():
+        async with httpx.AsyncClient(transport=_forbid_httpx_transport()) as client:
+            await rq_runner.call(client, "k", "m", {}, "diff")
+
+    with pytest.raises(ValueError, match="must include a hostname"):
+        asyncio.run(_run())
+
+
+@pytest.mark.parametrize("bad_url", INVALID_PORT_CASES)
+def test_rq_runner_call_rejects_invalid_port(monkeypatch, bad_url):
+    """rq_runner.call rejects invalid ports before dispatching an async request."""
+    monkeypatch.setattr(rq_runner, "URL", bad_url)
+
+    async def _run():
+        async with httpx.AsyncClient(transport=_forbid_httpx_transport()) as client:
+            await rq_runner.call(client, "k", "m", {}, "diff")
+
+    with pytest.raises(ValueError, match="port"):
+        asyncio.run(_run())
+
+
+@pytest.mark.parametrize("bad_url", ["file:///tmp/canary.json", "http://", "http://example.com:99999"])
+def test_rq_runner_main_rejects_invalid_base_url(monkeypatch, bad_url):
+    """rq_runner.main validates --base-url before mutating global URL or loading corpus."""
+    original_url = rq_runner.URL
+    monkeypatch.setattr("sys.argv", ["rq_runner.py", "--base-url", bad_url, "--models", "m"])
+    with pytest.raises(ValueError):
+        rq_runner.main()
+    assert rq_runner.URL == original_url
