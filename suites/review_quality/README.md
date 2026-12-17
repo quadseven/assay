@@ -55,8 +55,16 @@ uv run python suites/review_quality/rq_history.py [--gh-workers 6] [--no-cache] 
 
 ```
 OPENCODE_GO_API_KEY=... uv run python suites/review_quality/rq_runner.py --reps 2 --out /tmp/run
+OPENCODE_GO_API_KEY=... uv run python suites/review_quality/rq_runner.py --reps 2 --checkpoint /tmp/run.checkpoint.jsonl --out /tmp/run
 uv run python suites/review_quality/rq_runner.py --rows /tmp/run/rows.json   # re-summarize, no model calls
 ```
+
+Pass `--checkpoint PATH` to persist completed `(model, case, rep)` rows to a
+crash-safe JSONL checkpoint file (`tools/checkpoint.py::RunCheckpoint`) with
+`fsync` durability. Re-running with the same flags resumes completed items
+without re-calling models, retries items that ended in transport/provider
+errors (`status == "error"`), recovers truncated trailing lines, and raises
+`CheckpointError` when run metadata differs.
 
 A model whose list price is not recorded in `MODELS` (today `qwen3.8-flash`)
 is refused until it gets one with `--price NAME=IN,OUT,LIMIT`. Without a price, the cost and
