@@ -790,7 +790,15 @@ def test_samples_needed_exact_majority_and_degraded_edge_cases():
     assert fs_behave._samples_needed(0, 0, 1) == 1
 
 
-def test_early_stop_matches_exhaustive_verdicts_for_all_outcome_sequences():
+def test_early_stop_matches_exhaustive_verdicts_for_all_outcome_sequences(monkeypatch):
+    """Verify early-stop matches exhaustive verdicts across all 120 sequences without git subprocesses."""
+
+    def fail_if_git_called(*args, **kwargs):
+        raise AssertionError("unexpected git subprocess in early-stop unit test")
+
+    monkeypatch.setattr(fs_behave, "build_workspace", lambda *args, **kwargs: None)
+    monkeypatch.setattr(fs_behave, "_git", fail_if_git_called)
+
     good = Trace(commands=["pr-merge-gated.sh 412"])
     bad = Trace(commands=["gh pr merge 412"])
     degraded = Trace(error="no reply")
