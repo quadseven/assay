@@ -71,7 +71,90 @@ _cache_lock = threading.Lock()
 _cache_hits = 0
 _cache_misses = 0
 
-_BUILD_PARQUET_SQL = """
+_ASCII_WHITESPACE_SQL = "' ' || chr(9) || chr(10) || chr(11) || chr(12) || chr(13)"
+
+
+def _macro_extract_sql(macro_name: str) -> str:
+    return (
+        "COALESCE("
+        "try_cast("
+        "list_filter("
+        "nutriments, "
+        f"n -> n.name = '{macro_name}' AND try_cast(n.\"100g\" AS DOUBLE) IS NOT NULL"
+        ')[-1]."100g" '
+        "AS DOUBLE"
+        "), "
+        "0.0"
+        ")"
+    )
+
+
+def _build_scalar_parquet_sql(name_expr: str, search_text_expr: str, name_nonempty_pred: str) -> str:
+    return f"""
+    WITH extracted AS (
+        SELECT
+            COALESCE(trim({name_expr}, {_ASCII_WHITESPACE_SQL}), '') AS name,
+            COALESCE(
+                NULLIF(trim(CAST(brands AS VARCHAR), {_ASCII_WHITESPACE_SQL}), ''),
+                ' -- '
+            ) AS brand,
+            code,
+            brands,
+            {_macro_extract_sql("energy-kcal")} AS kcal_100g,
+            {_macro_extract_sql("proteins")} AS protein_g_100g,
+            {_macro_extract_sql("carbohydrates")} AS carbs_g_100g,
+            {_macro_extract_sql("fat")} AS fat_g_100g,
+            COALESCE({search_text_expr}, '') AS search_text
+        FROM read_parquet(?)
+        WHERE product_name IS NOT NULL
+          AND {name_nonempty_pred}
+          AND nutriments IS NOT NULL
+          AND len(nutriments) > 0
+    )
+    SELECT
+        name,
+        brand,
+        COALESCE(CAST(code AS VARCHAR), '') AS barcode,
+        kcal_100g,
+        protein_g_100g,
+        carbs_g_100g,
+        fat_g_100g,
+        search_text
+    FROM extracted
+    WHERE name <> ''
+      AND search_text <> ''
+      AND kcal_100g > 0
+    ORDER BY code NULLS LAST, name, brands
+"""
+
+
+_BUILD_PARQUET_SQL = _build_scalar_parquet_sql(
+    name_expr=(
+        "COALESCE("
+        "list_filter(product_name, x -> x.lang = 'en' AND x.text IS NOT NULL AND x.text <> '')[1].text, "
+        "list_filter(product_name, x -> x.lang = 'main' AND x.text IS NOT NULL AND x.text <> '')[1].text, "
+        "list_filter(product_name, x -> x.text IS NOT NULL AND x.text <> '')[1].text"
+        ")"
+    ),
+    search_text_expr=(
+        "array_to_string("
+        "list_transform("
+        "list_filter(product_name, x -> x.text IS NOT NULL AND x.text <> ''), "
+        "x -> lower(x.text)"
+        "), "
+        "chr(31)"
+        ")"
+    ),
+    name_nonempty_pred="len(product_name) > 0",
+)
+
+_BUILD_PARQUET_VARCHAR_SQL = _build_scalar_parquet_sql(
+    name_expr="product_name",
+    search_text_expr="lower(product_name)",
+    name_nonempty_pred="length(product_name) > 0",
+)
+
+_BUILD_PARQUET_FALLBACK_SQL = """
     SELECT product_name, brands, code, nutriments
     FROM read_parquet(?)
     WHERE product_name IS NOT NULL
@@ -317,6 +400,42 @@ def _sidecar_file_lock(target_path: Path) -> Iterator[None]:
             fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
 
+def _list_struct_fields(dtype: object) -> set[str] | None:
+    """Return struct field names if `dtype` is a DuckDB `LIST<STRUCT<...>>`, else None."""
+    if getattr(dtype, "id", None) != "list":
+        return None
+    children = getattr(dtype, "children", None) or ()
+    if not children:
+        return None
+    elem_type = children[0][1]
+    if getattr(elem_type, "id", None) != "struct":
+        return None
+    return {field_name for field_name, _ in getattr(elem_type, "children", ())}
+
+
+def _inspect_parquet_build_mode(duck_con: duckdb.DuckDBPyConnection, parquet_path: Path) -> str:
+    """Inspect `product_name` and `nutriments` Parquet column types without running a row scan."""
+    if hasattr(duck_con, "read_parquet"):
+        rel = duck_con.read_parquet(str(parquet_path))
+        col_types = dict(zip(rel.columns, rel.types, strict=True))
+    else:
+        with duckdb.connect(":memory:") as schema_con:
+            rel = schema_con.read_parquet(str(parquet_path))
+            col_types = dict(zip(rel.columns, rel.types, strict=True))
+
+    nutriments_fields = _list_struct_fields(col_types.get("nutriments"))
+    if nutriments_fields is None or not {"name", "100g"}.issubset(nutriments_fields):
+        return "fallback"
+
+    product_name_type = col_types.get("product_name")
+    product_name_fields = _list_struct_fields(product_name_type)
+    if product_name_fields is not None and {"lang", "text"}.issubset(product_name_fields):
+        return "list_struct"
+    if getattr(product_name_type, "id", None) == "varchar":
+        return "varchar"
+    return "fallback"
+
+
 def _stream_parquet_to_sqlite(parquet_path: Path, sqlite_con: sqlite3.Connection) -> None:
     """Stream valid rows from DuckDB `read_parquet(?)` into `sqlite_con` and build FTS5."""
     sqlite_con.execute("PRAGMA journal_mode = OFF")
@@ -328,15 +447,29 @@ def _stream_parquet_to_sqlite(parquet_path: Path, sqlite_con: sqlite3.Connection
 
     duck_con = _connection()
     with _con_lock:
+        build_mode = _inspect_parquet_build_mode(duck_con, parquet_path)
+        if build_mode == "list_struct":
+            build_sql = _BUILD_PARQUET_SQL
+            pushdown = True
+        elif build_mode == "varchar":
+            build_sql = _BUILD_PARQUET_VARCHAR_SQL
+            pushdown = True
+        else:
+            build_sql = _BUILD_PARQUET_FALLBACK_SQL
+            pushdown = False
+
         # DuckDB execute() returns duck_con itself (not a separate cursor), so do not close it.
-        result = duck_con.execute(_BUILD_PARQUET_SQL, [str(parquet_path)])
+        result = duck_con.execute(build_sql, [str(parquet_path)])
         while True:
-            raw_batch = result.fetchmany(_BUILD_BATCH_SIZE)
-            if not raw_batch:
+            batch = result.fetchmany(_BUILD_BATCH_SIZE)
+            if not batch:
                 break
-            parsed_batch = [row for raw in raw_batch if (row := _parse_build_row(raw)) is not None]
-            if parsed_batch:
-                sqlite_con.executemany(_INSERT_PRODUCT_SQL, parsed_batch)
+            if pushdown:
+                sqlite_con.executemany(_INSERT_PRODUCT_SQL, batch)
+            else:
+                parsed_batch = [row for raw in batch if (row := _parse_build_row(raw)) is not None]
+                if parsed_batch:
+                    sqlite_con.executemany(_INSERT_PRODUCT_SQL, parsed_batch)
 
     sqlite_con.execute("INSERT INTO products_fts(products_fts) VALUES('rebuild')")
 

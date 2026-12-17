@@ -1158,3 +1158,333 @@ def test_atomic_concurrent_first_run_sidecar_build(monkeypatch, tmp_path):
         assert list(tmp_path.glob("*.tmp")) == []
     finally:
         real_con.close()
+
+
+def _build_reference_rows(parquet_path: Path) -> list[tuple]:
+    """Reference SQLite rows computed via the legacy Python parser for parity assertions."""
+    con = duckdb.connect(":memory:")
+    try:
+        raw_rows = con.execute(off_parquet._BUILD_PARQUET_FALLBACK_SQL, [str(parquet_path)]).fetchall()
+    finally:
+        con.close()
+    parsed_with_sort_key: list[tuple[tuple[bool, str, str, bool, str], tuple]] = []
+    for raw in raw_rows:
+        parsed = off_parquet._parse_build_row(raw)
+        if parsed is None:
+            continue
+        _product_name, brands, code, _nutriments = raw
+        name = parsed[0]
+        sort_key = (
+            code is None,
+            "" if code is None else str(code),
+            name,
+            brands is None,
+            "" if brands is None else str(brands),
+        )
+        parsed_with_sort_key.append((sort_key, parsed))
+    parsed_with_sort_key.sort(key=lambda item: item[0])
+    return [row for _, row in parsed_with_sort_key]
+
+
+def _read_sidecar_product_rows(sidecar_path: Path) -> list[tuple]:
+    with sqlite3.connect(off_parquet._sqlite_ro_uri(sidecar_path), uri=True) as con:
+        return con.execute(
+            """
+            SELECT
+                name, brand, barcode, kcal_100g, protein_g_100g, carbs_g_100g, fat_g_100g, search_text
+            FROM products
+            ORDER BY id
+            """
+        ).fetchall()
+
+
+def test_duckdb_pushdown_parity_for_duplicate_and_non_numeric_nutriments(monkeypatch, tmp_path):
+    parquet_file = tmp_path / "str_nutr.parquet"
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            """
+            CREATE TABLE items (
+                product_name STRUCT(lang VARCHAR, text VARCHAR)[],
+                brands VARCHAR,
+                code VARCHAR,
+                nutriments STRUCT(name VARCHAR, "100g" VARCHAR)[]
+            )
+            """
+        )
+        records = [
+            # Duplicate macros + trailing non-numeric and NULL entries: last valid numeric must win.
+            (
+                [{"lang": "en", "text": "Trail Mix Crunch"}],
+                "TrailCo",
+                "4001",
+                [
+                    {"name": "energy-kcal", "100g": "120.0"},
+                    {"name": "energy-kcal", "100g": "not-a-number"},
+                    {"name": "energy-kcal", "100g": "485.5"},
+                    {"name": "energy-kcal", "100g": None},
+                    {"name": "energy-kcal", "100g": "N/A"},
+                    {"name": "proteins", "100g": "bad"},
+                    {"name": "proteins", "100g": "12.5"},
+                    {"name": "proteins", "100g": "14.2"},
+                    {"name": "carbohydrates", "100g": "45.0"},
+                    {"name": "carbohydrates", "100g": ""},
+                    {"name": "fat", "100g": "28.4"},
+                    {"name": "sodium", "100g": "0.5"},
+                ],
+            ),
+            # Only non-numeric energy-kcal -> defaults to 0.0 -> filtered out.
+            (
+                [{"lang": "en", "text": "Invalid Kcal Snack"}],
+                "BadCo",
+                "4002",
+                [
+                    {"name": "energy-kcal", "100g": "unknown"},
+                    {"name": "proteins", "100g": "5.0"},
+                ],
+            ),
+            # Positive kcal overwritten later by 0 -> last valid numeric is 0 -> filtered out.
+            (
+                [{"lang": "en", "text": "Overwritten Zero Kcal"}],
+                "ZeroCo",
+                "4003",
+                [
+                    {"name": "energy-kcal", "100g": "200.0"},
+                    {"name": "energy-kcal", "100g": "0"},
+                ],
+            ),
+            # Negative kcal -> filtered out.
+            (
+                [{"lang": "en", "text": "Negative Kcal"}],
+                "NegCo",
+                "4004",
+                [
+                    {"name": "energy-kcal", "100g": "-5.0"},
+                ],
+            ),
+            # Missing non-kcal macros default to 0.0.
+            (
+                [{"lang": "en", "text": "Pure Sugar Cubes"}],
+                "  \t \n ",
+                "4005",
+                [
+                    {"name": "energy-kcal", "100g": "399"},
+                ],
+            ),
+        ]
+        con.executemany("INSERT INTO items VALUES (?, ?, ?, ?)", records)
+        con.table("items").write_parquet(str(parquet_file))
+    finally:
+        con.close()
+
+    monkeypatch.setattr(off_parquet, "PARQUET_PATH", parquet_file)
+    monkeypatch.delenv("OFF_INDEX_PATH", raising=False)
+
+    res = off_parquet.search("trail mix", k=5)
+    assert len(res) == 1
+    assert (res[0].kcal_100g, res[0].protein_g_100g, res[0].carbs_g_100g, res[0].fat_g_100g) == (
+        485.5,
+        14.2,
+        45.0,
+        28.4,
+    )
+
+    sidecar = parquet_file.with_name(f"{parquet_file.name}.fts5.sqlite")
+    assert _read_sidecar_product_rows(sidecar) == _build_reference_rows(parquet_file)
+    assert [p.brand for p in off_parquet.search("sugar cubes", k=5)] == [" -- "]
+    assert off_parquet.search("invalid kcal", k=5) == []
+    assert off_parquet.search("overwritten zero", k=5) == []
+    assert off_parquet.search("negative kcal", k=5) == []
+
+
+def test_duckdb_pushdown_parity_for_multilang_fallbacks_and_null_barcodes(monkeypatch, tmp_path):
+    nutr = [
+        {"name": "energy-kcal", "100g": 150.0},
+        {"name": "proteins", "100g": 8.0},
+        {"name": "carbohydrates", "100g": 15.0},
+        {"name": "fat", "100g": 4.0},
+    ]
+    records = [
+        # 'en' beats 'main' and earlier languages; skips empty/NULL 'en' text; trims tab/newline.
+        (
+            [
+                {"lang": "fr", "text": "Poulet Grille"},
+                {"lang": "main", "text": "Main Chicken"},
+                {"lang": "en", "text": ""},
+                {"lang": "en", "text": None},
+                {"lang": "en", "text": "\t Grilled Chicken \n"},
+                {"lang": "en", "text": "Second English Name"},
+            ],
+            "  Acme Foods \t",
+            "5001",
+            nutr,
+        ),
+        # No 'en' -> 'main' beats earlier non-en entries.
+        (
+            [
+                {"lang": "fr", "text": "Riz Complet"},
+                {"lang": "main", "text": "Main Whole Rice"},
+                {"lang": "es", "text": "Arroz Integral"},
+            ],
+            None,
+            "5002",
+            nutr,
+        ),
+        # Neither 'en' nor 'main' -> first non-empty text wins.
+        (
+            [
+                {"lang": "de", "text": ""},
+                {"lang": "de", "text": "Haferflocken"},
+                {"lang": "fr", "text": "Flocons"},
+            ],
+            "",
+            None,
+            nutr,
+        ),
+        # Whitespace-only 'en' entry is chosen by _extract_name and stripped to "" -> excluded.
+        (
+            [
+                {"lang": "en", "text": "   \t "},
+                {"lang": "fr", "text": "Filtered Whitespace EN"},
+            ],
+            "SkipCo",
+            "5004",
+            nutr,
+        ),
+        # All empty/NULL text entries -> excluded.
+        (
+            [
+                {"lang": "en", "text": ""},
+                {"lang": "main", "text": None},
+            ],
+            "EmptyCo",
+            "5005",
+            nutr,
+        ),
+    ]
+    parquet_file = tmp_path / "multilang_parity.parquet"
+    _write_custom_parquet(parquet_file, records)
+
+    monkeypatch.setattr(off_parquet, "PARQUET_PATH", parquet_file)
+    monkeypatch.delenv("OFF_INDEX_PATH", raising=False)
+
+    assert [p.name for p in off_parquet.search("poulet", k=5)] == ["Grilled Chicken"]
+    assert [p.name for p in off_parquet.search("arroz", k=5)] == ["Main Whole Rice"]
+    assert [(p.barcode, p.name, p.brand) for p in off_parquet.search("haferflocken", k=5)] == [
+        ("", "Haferflocken", " -- ")
+    ]
+    assert off_parquet.search("filtered whitespace", k=5) == []
+
+    sidecar = parquet_file.with_name(f"{parquet_file.name}.fts5.sqlite")
+    rows = _read_sidecar_product_rows(sidecar)
+    assert rows == _build_reference_rows(parquet_file)
+    # NULL barcode sorted last before coercion to "".
+    assert [r[2] for r in rows] == ["5001", "5002", ""]
+
+
+def test_varchar_product_name_schema_and_deterministic_tie_breaking(monkeypatch, tmp_path):
+    nutr = [
+        {"name": "energy-kcal", "100g": 210.0},
+        {"name": "proteins", "100g": 9.0},
+        {"name": "carbohydrates", "100g": 22.0},
+        {"name": "fat", "100g": 7.0},
+    ]
+    records = [
+        ("  Oatmeal Bar  ", "BrandC", "1001", nutr),
+        ("Oatmeal Bar", "BrandA", "1001", nutr),
+        ("Oatmeal Cookie", "BrandB", "1001", nutr),
+        ("Oatmeal NullCode", "", None, nutr),
+        ("   \t\n ", "SkipCo", "1002", nutr),
+        ("Zero Kcal Oatmeal", "DietCo", "1003", [{"name": "energy-kcal", "100g": 0.0}]),
+    ]
+
+    def _write_varchar_parquet(path: Path, rows: list[tuple]) -> None:
+        con = duckdb.connect(":memory:")
+        try:
+            con.execute(
+                """
+                CREATE TABLE items (
+                    product_name VARCHAR,
+                    brands VARCHAR,
+                    code VARCHAR,
+                    nutriments STRUCT(name VARCHAR, "100g" DOUBLE)[]
+                )
+                """
+            )
+            con.executemany("INSERT INTO items VALUES (?, ?, ?, ?)", rows)
+            con.table("items").write_parquet(str(path))
+        finally:
+            con.close()
+
+    fwd_path = tmp_path / "varchar_fwd.parquet"
+    rev_path = tmp_path / "varchar_rev.parquet"
+    _write_varchar_parquet(fwd_path, records)
+    _write_varchar_parquet(rev_path, list(reversed(records)))
+
+    monkeypatch.delenv("OFF_INDEX_PATH", raising=False)
+    monkeypatch.setattr(off_parquet, "PARQUET_PATH", fwd_path)
+    fwd_res = off_parquet.search("oatmeal", k=10)
+
+    monkeypatch.setattr(off_parquet, "PARQUET_PATH", rev_path)
+    off_parquet.clear_search_cache()
+    rev_res = off_parquet.search("oatmeal", k=10)
+
+    assert fwd_res == rev_res
+    assert [(p.barcode, p.name, p.brand) for p in fwd_res] == [
+        ("1001", "Oatmeal Bar", "BrandA"),
+        ("1001", "Oatmeal Bar", "BrandC"),
+        ("1001", "Oatmeal Cookie", "BrandB"),
+        ("", "Oatmeal NullCode", " -- "),
+    ]
+    sidecar = fwd_path.with_name(f"{fwd_path.name}.fts5.sqlite")
+    assert _read_sidecar_product_rows(sidecar) == _build_reference_rows(fwd_path)
+
+
+def test_build_query_pushes_scalar_extraction_and_kcal_filter_into_duckdb(monkeypatch, tmp_path):
+    parquet_file = tmp_path / "rich.parquet"
+    _write_rich_parquet(parquet_file)
+
+    executed_sql: list[str] = []
+    fetched_rows: list[tuple] = []
+
+    class _CapturingResult:
+        def __init__(self, inner) -> None:
+            self._inner = inner
+
+        def fetchmany(self, size: int):
+            batch = self._inner.fetchmany(size)
+            fetched_rows.extend(batch)
+            return batch
+
+    class _CapturingConnection:
+        def __init__(self, real_con: duckdb.DuckDBPyConnection) -> None:
+            self._real_con = real_con
+
+        def read_parquet(self, path: str):
+            return self._real_con.read_parquet(path)
+
+        def execute(self, sql: str, params=None):
+            executed_sql.append(sql)
+            return _CapturingResult(self._real_con.execute(sql, params))
+
+    real_con = duckdb.connect(":memory:")
+    capturing_con = _CapturingConnection(real_con)
+    monkeypatch.setattr(off_parquet, "PARQUET_PATH", parquet_file)
+    monkeypatch.setattr(off_parquet, "_connection", lambda: capturing_con)
+    monkeypatch.delenv("OFF_INDEX_PATH", raising=False)
+
+    try:
+        assert len(off_parquet.search("broccoli", k=5)) == 1
+    finally:
+        real_con.close()
+
+    assert len(executed_sql) == 1
+    sql = executed_sql[0]
+    assert "kcal_100g > 0" in sql
+    assert "SELECT product_name, brands, code, nutriments" not in sql
+    assert fetched_rows
+    # Every row returned by DuckDB is a flat 8-column scalar tuple with kcal > 0 (no nested lists/dicts).
+    for row in fetched_rows:
+        assert len(row) == 8
+        assert all(not isinstance(val, (list, dict)) for val in row)
+        assert row[3] > 0
