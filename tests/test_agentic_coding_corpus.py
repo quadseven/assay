@@ -71,7 +71,8 @@ class TestCorpusInvariant(unittest.TestCase):
     def test_every_task_is_well_formed(self):
         specs = sorted(TASKS.glob("*/task.json"))
         self.assertGreater(len(specs), 0, "no tasks found")
-        max_workers = min(len(specs), os.cpu_count() or 4)
+        cpu_budget = 2 if os.environ.get("PYTEST_XDIST_WORKER") else (os.cpu_count() or 4)
+        max_workers = min(len(specs), cpu_budget)
         with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
             checked = list(pool.map(self._check_task, specs))
         for spec, task, has_hidden, shipped, hidden in checked:
