@@ -18,9 +18,11 @@ import hashlib
 import io
 import json
 import statistics
+import sys
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 
 import httpx
 from contracts import (
@@ -32,6 +34,12 @@ from contracts import (
     holds_vision,
     qualifies,
 )
+
+_TOOLS_DIR = str(Path(__file__).resolve().parents[2] / "tools")
+if _TOOLS_DIR not in sys.path:
+    sys.path.insert(0, _TOOLS_DIR)
+
+from http_client import validate_http_url  # noqa: E402
 
 ALL_CONTRACTS: tuple[str, ...] = ("json_object", "tool_calling", "vision", "context")
 _CONTEXT_SENTINEL = "SPARK-CTX-7F3A9C2E"
@@ -239,10 +247,9 @@ def _post(
     *,
     client: httpx.Client | None = None,
 ) -> dict:
-    # Enforce http(s) on caller-supplied --url so a stray argument cannot
-    # reach non-HTTP transports.
-    if not url.startswith(("http://", "https://")):
-        raise ValueError(f"refusing a non-http(s) URL: {url!r}")
+    # Enforce http(s) with valid host and port on caller-supplied --url so a
+    # stray argument cannot reach non-HTTP transports.
+    validate_http_url(url)
     if client is not None:
         response = client.post(url, json=body, timeout=timeout)
         response.raise_for_status()
@@ -567,6 +574,7 @@ def probe(
     if context_tokens < 1:
         raise ValueError(f"context_tokens must be >= 1, got {context_tokens}")
     selected = _resolve_contracts(contracts)
+    validate_http_url(base_url)
 
     chat = f"{base_url.rstrip('/')}/v1/chat/completions"
     results: list[Verdict] = []

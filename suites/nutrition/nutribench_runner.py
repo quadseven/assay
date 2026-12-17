@@ -49,7 +49,6 @@ import logging
 import os
 import sys
 import time
-import urllib.parse
 from pathlib import Path
 
 import httpx
@@ -59,8 +58,11 @@ import httpx
 _HERE = Path(__file__).resolve().parent
 if str(_HERE) not in sys.path:
     sys.path.insert(0, str(_HERE))
+_TOOLS = str(Path(__file__).resolve().parents[2] / "tools")
+if _TOOLS not in sys.path:
+    sys.path.insert(0, _TOOLS)
 
-
+from http_client import validate_http_url  # noqa: E402 -- must follow the sys.path insert above
 from nutribench_core import (  # noqa: E402 -- must follow the sys.path insert above
     AXES,
     DEFAULT_RETRY_POLICY,
@@ -79,6 +81,9 @@ from nutribench_core import (  # noqa: E402 -- re-exported for backward compatib
     within_tolerance as within_tolerance,
 )
 from nutribench_http import get_http_client  # noqa: E402 -- must follow the sys.path insert above
+
+# Re-exported for sibling nutrition runners (nutribench_provider, _cot, _rag).
+_validate_http_url = validate_http_url
 
 log = logging.getLogger("assay.nutrition.nutribench")
 
@@ -144,17 +149,6 @@ quantities are not specified, assume typical serving sizes.
 """
 
 
-def _validate_http_url(url: str) -> urllib.parse.ParseResult:
-    """Ensure url uses http or https with a hostname before opening a connection."""
-    parsed = urllib.parse.urlparse(url)
-    if parsed.scheme not in ("http", "https"):
-        raise ValueError(f"endpoint must be an http(s) URL, got scheme {parsed.scheme!r}: {url!r}")
-    if not parsed.hostname:
-        raise ValueError(f"endpoint must include a hostname: {url!r}")
-    _ = parsed.port
-    return parsed
-
-
 class _HTTPStatusError(http.client.HTTPException):
     """Non-2xx HTTP error carrying status code and optional Retry-After header."""
 
@@ -212,7 +206,7 @@ def _post_json(
     retry_policy: RetryPolicy = DEFAULT_RETRY_POLICY,
 ) -> dict:
     """POST JSON to a validated http(s) URL via the shared pooled httpx.Client with bounded retry."""
-    parsed = _validate_http_url(url)
+    parsed = validate_http_url(url)
     target = parsed.path or "/"
     if parsed.params:
         target = f"{target};{parsed.params}"
@@ -275,7 +269,7 @@ def ollama_generate_nb(
     if think is not None:
         body["think"] = think
     url = f"{OLLAMA_BASE_URL}/api/generate"
-    _validate_http_url(url)
+    validate_http_url(url)
     t0 = time.time()
     try:
         data = _post_json(url, body, timeout=OLLAMA_TIMEOUT)
