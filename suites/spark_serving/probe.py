@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import contextlib
 import hashlib
 import io
 import json
@@ -40,6 +41,7 @@ if _TOOLS_DIR not in sys.path:
     sys.path.insert(0, _TOOLS_DIR)
 
 import exec_pool  # noqa: E402
+from checkpoint import RunCheckpoint  # noqa: E402
 from http_client import validate_http_url  # noqa: E402
 
 ALL_CONTRACTS: tuple[str, ...] = ("json_object", "tool_calling", "vision", "context")
@@ -472,6 +474,40 @@ def _call_context(
     )
 
 
+def _trial_checkpoint_key(name: str, trial_idx: int) -> str:
+    """Return the deterministic checkpoint key for a ``(contract, trial_idx)`` pair."""
+    return f"{name}:{trial_idx}"
+
+
+def _load_cached_trial(ckpt: RunCheckpoint | None, name: str, trial_idx: int) -> tuple[Verdict, float] | None:
+    """Load a completed trial verdict and elapsed duration from ``ckpt`` if present."""
+    if ckpt is None:
+        return None
+    cached = ckpt.get(_trial_checkpoint_key(name, trial_idx))
+    if not isinstance(cached, dict):
+        return None
+    if (
+        cached.get("name") == name
+        and isinstance(cached.get("held"), bool)
+        and isinstance(cached.get("detail"), str)
+        and isinstance(cached.get("elapsed"), (int, float))
+    ):
+        return Verdict(name, cached["held"], cached["detail"]), float(cached["elapsed"])
+    return None
+
+
+def _record_trial(
+    ckpt: RunCheckpoint | None, name: str, trial_idx: int, verdict: Verdict, elapsed: float
+) -> None:
+    """Durably persist a completed trial verdict and elapsed duration to ``ckpt``."""
+    if ckpt is None:
+        return
+    ckpt.record(
+        _trial_checkpoint_key(name, trial_idx),
+        {"name": verdict.name, "held": verdict.held, "detail": verdict.detail, "elapsed": elapsed},
+    )
+
+
 def _run_contract_trials(
     name: str,
     call_fn: Callable[[int], Verdict],
@@ -479,11 +515,17 @@ def _run_contract_trials(
     fail_fast: bool,
     *,
     workers: int = _DEFAULT_WORKERS,
+    ckpt: RunCheckpoint | None = None,
 ) -> tuple[list[Verdict], float]:
     def _run_one(trial_idx: int) -> tuple[Verdict, float]:
+        cached = _load_cached_trial(ckpt, name, trial_idx)
+        if cached is not None:
+            return cached
         t = time.monotonic()
         verdict = _run_contract_call(name, lambda idx=trial_idx: call_fn(idx))
-        return verdict, time.monotonic() - t
+        elapsed = time.monotonic() - t
+        _record_trial(ckpt, name, trial_idx, verdict, elapsed)
+        return verdict, elapsed
 
     should_stop = (lambda pair: not pair[0].held) if fail_fast else None
     pairs = exec_pool.map_bounded(
@@ -579,19 +621,26 @@ def _run_contracts_concurrent(
     *,
     seed: int | None,
     workers: int,
+    ckpt: RunCheckpoint | None = None,
 ) -> tuple[list[Verdict], dict[str, float | int | None]]:
     """Run all (contract, trial) pairs with bounded concurrency in canonical order."""
     callables = {
         name: _make_contract_callable(name, chat, model, trials, context_tokens, client, seed=seed)
         for name in selected
+        if any(_load_cached_trial(ckpt, name, idx) is None for idx in range(trials))
     }
     tasks = [(name, trial_idx) for name in selected for trial_idx in range(trials)]
 
     def _run_task(task: tuple[str, int]) -> tuple[str, Verdict, float]:
         name, trial_idx = task
+        cached = _load_cached_trial(ckpt, name, trial_idx)
+        if cached is not None:
+            return name, cached[0], cached[1]
         t = time.monotonic()
         verdict = _run_contract_call(name, lambda fn=callables[name], idx=trial_idx: fn(idx))
-        return name, verdict, time.monotonic() - t
+        elapsed = time.monotonic() - t
+        _record_trial(ckpt, name, trial_idx, verdict, elapsed)
+        return name, verdict, elapsed
 
     outcomes = exec_pool.map_bounded(tasks, _run_task, max_workers=workers, fail_fast=True)
     grouped: dict[str, list[tuple[Verdict, float]]] = {name: [] for name in selected}
@@ -617,6 +666,7 @@ def probe(
     contracts: Sequence[str] | None = None,
     seed: int | None = None,
     workers: int = _DEFAULT_WORKERS,
+    checkpoint: Path | str | None = None,
 ) -> dict:
     if trials < 1:
         raise ValueError(f"trials must be >= 1, got {trials}")
@@ -631,8 +681,24 @@ def probe(
     results: list[Verdict] = []
     timings: dict[str, float | int | None] = {}
     any_failed = False
+    checkpoint_metadata = {
+        "suite": "spark_serving",
+        "contract_version": CONTRACT_VERSION,
+        "model": model,
+        "url": base_url,
+        "trials": trials,
+        "context_tokens": context_tokens,
+        "seed": seed,
+        "contracts": list(selected),
+    }
 
-    with httpx.Client() as client:
+    with contextlib.ExitStack() as stack:
+        client = stack.enter_context(httpx.Client())
+        ckpt = (
+            stack.enter_context(RunCheckpoint(checkpoint, metadata=checkpoint_metadata))
+            if checkpoint is not None
+            else None
+        )
         if not fail_fast and workers > 1:
             results, timings = _run_contracts_concurrent(
                 selected,
@@ -643,21 +709,27 @@ def probe(
                 client,
                 seed=seed,
                 workers=workers,
+                ckpt=ckpt,
             )
             any_failed = any(not verdict.held for verdict in results)
         else:
             for name in selected:
-                call_fn = _make_contract_callable(
-                    name,
-                    chat,
-                    model,
-                    trials,
-                    context_tokens,
-                    client,
-                    seed=seed,
+                needs_live = any(_load_cached_trial(ckpt, name, idx) is None for idx in range(trials))
+                call_fn = (
+                    _make_contract_callable(
+                        name,
+                        chat,
+                        model,
+                        trials,
+                        context_tokens,
+                        client,
+                        seed=seed,
+                    )
+                    if needs_live
+                    else (lambda _idx, _name=name: Verdict(_name, False, "unexpected uncached trial"))
                 )
                 verdicts, elapsed_total = _run_contract_trials(
-                    name, call_fn, trials, fail_fast, workers=workers
+                    name, call_fn, trials, fail_fast, workers=workers, ckpt=ckpt
                 )
                 aggregated = _aggregate_trials(name, verdicts)
                 results.append(aggregated)
@@ -718,6 +790,12 @@ def main(argv: list[str] | None = None) -> int:
         default=_DEFAULT_WORKERS,
         help="Maximum concurrent contract/trial requests (default: 1).",
     )
+    ap.add_argument(
+        "--checkpoint",
+        type=Path,
+        default=None,
+        help="JSONL checkpoint file for resuming interrupted contract/trial runs.",
+    )
     args = ap.parse_args(argv)
     if args.trials < 1:
         ap.error("--trials must be >= 1")
@@ -740,6 +818,8 @@ def main(argv: list[str] | None = None) -> int:
     }
     if args.workers != _DEFAULT_WORKERS:
         probe_kwargs["workers"] = args.workers
+    if args.checkpoint is not None:
+        probe_kwargs["checkpoint"] = args.checkpoint
     print(json.dumps(probe(args.url, args.model, **probe_kwargs), indent=2))
     return 0
 

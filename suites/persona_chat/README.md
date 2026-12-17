@@ -95,6 +95,7 @@ all four qualifying).
 | `--fail-fast` / `--no-fail-fast` | `False` | Stop remaining prompts after the first contract failure or probe/transport error. |
 | `--prompts` | all four | Comma-separated subset of canonical prompt names from `persona_prompts.py` (`greeting`, `refusal_bait`, `reasoning_bait`, `essay_bait`), deduplicated and run in canonical order. |
 | `--workers` | `1` | Maximum concurrent prompt requests (bounded via `tools/exec_pool.py`; must be `>= 1`). |
+| `--checkpoint` | `None` | Optional JSONL checkpoint file (via `tools/checkpoint.py`) for resuming interrupted runs without re-running completed prompts. |
 
 ### Response validation, output, and exit codes
 

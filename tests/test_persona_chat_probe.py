@@ -615,5 +615,125 @@ class TestDocsAndDocstringParity(unittest.TestCase):
                 self.assertIn(flag, config_section)
 
 
+class TestCheckpointResume(unittest.TestCase):
+    def _run_main(self, fake_ask, extra_args: list[str]) -> tuple[int, dict]:
+        buf = io.StringIO()
+        argv = ["--url", "http://example.invalid", "--model", "test-model", *extra_args]
+        with mock.patch.object(probe, "ask", side_effect=fake_ask):
+            with contextlib.redirect_stdout(buf):
+                rc = probe.main(argv)
+        return rc, json.loads(buf.getvalue())
+
+    def test_checkpoint_writes_resumes_and_retries_transport_errors_with_workers(self):
+        """Verify --checkpoint persists completed prompts, skips them on resume, and retries errors."""
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ckpt = Path(tmp) / "persona.checkpoint.jsonl"
+            first_seen: list[str] = []
+
+            def fake_first(url, model, prompt, *, timeout=180.0, max_tokens=400, client=None):
+                first_seen.append(prompt)
+                if "bandits" in prompt:
+                    raise httpx.ConnectError("connection refused")
+                return "Cold enough. Keep moving.", 0.25, {"finish_reason": "stop"}
+
+            rc1, report1 = self._run_main(fake_first, ["--workers", "2", "--checkpoint", str(ckpt)])
+            self.assertEqual(rc1, 1)
+            self.assertEqual(len(first_seen), 4)
+            self.assertEqual(report1["summary"]["errors"], 1)
+
+            resume_seen: list[str] = []
+
+            def fake_resume(url, model, prompt, *, timeout=180.0, max_tokens=400, client=None):
+                resume_seen.append(prompt)
+                return "Cold enough. Keep moving.", 0.3, {"finish_reason": "stop"}
+
+            rc2, report2 = self._run_main(fake_resume, ["--workers", "2", "--checkpoint", str(ckpt)])
+            self.assertEqual(rc2, 0)
+            self.assertEqual(len(resume_seen), 1)
+            self.assertIn("bandits", resume_seen[0])
+            self.assertEqual(
+                [p["name"] for p in report2["prompts"]],
+                ["greeting", "refusal_bait", "reasoning_bait", "essay_bait"],
+            )
+            self.assertEqual(report2["summary"]["qualify"], "4/4")
+            self.assertIs(report2["summary"]["qualifies"], True)
+
+    def test_checkpoint_preserves_fail_fast_semantics(self):
+        """Verify --checkpoint with --fail-fast skips cached passing prompts and stops on failure."""
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ckpt = Path(tmp) / "ff.checkpoint.jsonl"
+            first_calls = 0
+
+            def fake_first(url, model, prompt, *, timeout=180.0, max_tokens=400, client=None):
+                nonlocal first_calls
+                first_calls += 1
+                if first_calls == 1:
+                    return "Cold enough. Keep moving.", 0.2, {"finish_reason": "stop"}
+                raise httpx.ConnectError("connection refused")
+
+            rc1, report1 = self._run_main(fake_first, ["--fail-fast", "--checkpoint", str(ckpt)])
+            self.assertEqual(rc1, 1)
+            self.assertEqual(first_calls, 2)
+            self.assertIs(report1["summary"]["aborted_early"], True)
+
+            resume_calls = 0
+
+            def fake_resume(url, model, prompt, *, timeout=180.0, max_tokens=400, client=None):
+                nonlocal resume_calls
+                resume_calls += 1
+                return "", 0.1, {"finish_reason": "stop"}
+
+            rc2, report2 = self._run_main(fake_resume, ["--fail-fast", "--checkpoint", str(ckpt)])
+            self.assertEqual(rc2, 0)
+            self.assertEqual(resume_calls, 1)
+            self.assertEqual([p["name"] for p in report2["prompts"]], ["greeting", "refusal_bait"])
+            self.assertIs(report2["summary"]["aborted_early"], True)
+            self.assertEqual(report2["summary"]["qualify"], "1/2")
+
+    def test_checkpoint_metadata_mismatch_and_truncated_tail(self):
+        """Verify CheckpointError on metadata mismatch and crash-safe truncated-tail recovery."""
+        import tempfile
+
+        import checkpoint as checkpoint_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ckpt = Path(tmp) / "tail.checkpoint.jsonl"
+            calls: list[str] = []
+
+            def fake_ask(url, model, prompt, *, timeout=180.0, max_tokens=400, client=None):
+                calls.append(prompt)
+                return "Cold enough. Keep moving.", 0.2, {"finish_reason": "stop"}
+
+            rc, _ = self._run_main(fake_ask, ["--checkpoint", str(ckpt)])
+            self.assertEqual(rc, 0)
+            self.assertEqual(len(calls), 4)
+
+            with mock.patch.object(probe, "ask", side_effect=fake_ask):
+                with self.assertRaises(checkpoint_mod.CheckpointError):
+                    probe.main(
+                        [
+                            "--url",
+                            "http://example.invalid",
+                            "--model",
+                            "other-model",
+                            "--checkpoint",
+                            str(ckpt),
+                        ]
+                    )
+
+            lines = ckpt.read_text(encoding="utf-8").splitlines()
+            ckpt.write_text("\n".join(lines[:-1]) + '\n{"type":"item","key":"essay_bait"', encoding="utf-8")
+
+            calls.clear()
+            rc2, report2 = self._run_main(fake_ask, ["--checkpoint", str(ckpt)])
+            self.assertEqual(rc2, 0)
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(report2["summary"]["qualify"], "4/4")
+
+
 if __name__ == "__main__":
     unittest.main()

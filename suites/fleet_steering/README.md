@@ -123,6 +123,7 @@ Static-arm CLI flags:
 | `--engine-key-env` | environment variable holding the engine key |
 | `--engine-timeout` | per-request timeout in seconds for the live arm (default `120`) |
 | `--jobs` | concurrent live-arm requests (default `4`; values below `1` clamp to `1`) |
+| `--checkpoint` | optional JSONL checkpoint file (via `tools/checkpoint.py`) for resuming interrupted live-arm runs without re-running completed cases |
 
 The two owning repositories call this suite through
 `.github/workflows/check.fleet-steering.yml`, a reusable workflow maintained in

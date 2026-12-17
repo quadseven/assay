@@ -1575,3 +1575,121 @@ def test_cloud_runner_concurrent_rate_limit_burst_recovers_all_rows(monkeypatch,
     assert "parse rate: 100.0%  (8/8)" in out
     assert "transport errors:" not in out
     assert all(count == 2 for count in seen_per_meal.values())
+
+
+def test_cloud_runner_checkpoint_resumes_completed_rows_and_retries_transport_errors(
+    monkeypatch, tmp_path, capsys
+):
+    """Verify --checkpoint persists non-error cloud rows, skips them on resume, and retries transport errors."""
+    rows = [
+        {"meal_description": f"meal {i}", "energy": 400.0, "protein": 30.0, "carb": 40.0, "fat": 12.0}
+        for i in range(3)
+    ]
+    ckpt_path = tmp_path / "cloud.checkpoint.jsonl"
+    ok_raw = '{"energy": 400, "protein": 30, "carb": 40, "fat": 12}'
+    first_meals: list[str] = []
+
+    def fail_on_second(**kwargs):
+        meal = kwargs["meal_description"]
+        first_meals.append(meal)
+        if meal == "meal 1":
+            return None, 0.5, "http_error: HTTP 503 Service Unavailable"
+        return json.loads(ok_raw), 0.4, ok_raw
+
+    monkeypatch.setattr(cloud_runner, "cloud_generate", fail_on_second)
+    monkeypatch.setattr(cloud_runner.httpx, "Client", lambda *args, **kwargs: _RecordingClient())
+    monkeypatch.setenv("OPENAI_API_KEY", "example-auth")
+    monkeypatch.setattr(cloud_runner, "load_split", lambda split, max_rows: rows)
+    argv = [
+        "nutribench_runner_cloud.py",
+        "--provider",
+        "openai",
+        "--max-rows",
+        "3",
+        "--concurrency",
+        "2",
+        "--checkpoint",
+        str(ckpt_path),
+    ]
+    monkeypatch.setattr(sys, "argv", argv)
+
+    assert cloud_runner.main() == 1
+    assert sorted(first_meals) == ["meal 0", "meal 1", "meal 2"]
+
+    resume_meals: list[str] = []
+
+    def succeed_remaining(**kwargs):
+        meal = kwargs["meal_description"]
+        resume_meals.append(meal)
+        return json.loads(ok_raw), 0.3, ok_raw
+
+    monkeypatch.setattr(cloud_runner, "cloud_generate", succeed_remaining)
+    assert cloud_runner.main() == 0
+    assert resume_meals == ["meal 1"]
+    assert "parse rate: 100.0%  (3/3)" in capsys.readouterr().out
+
+
+def test_cloud_runner_checkpoint_metadata_mismatch_and_truncated_tail(monkeypatch, tmp_path, capsys):
+    """Verify CheckpointError on metadata mismatch and crash-safe truncated-tail recovery."""
+    import checkpoint as checkpoint_mod
+
+    rows = [
+        {"meal_description": f"meal {i}", "energy": 400.0, "protein": 30.0, "carb": 40.0, "fat": 12.0}
+        for i in range(3)
+    ]
+    ckpt_path = tmp_path / "cloud_tail.checkpoint.jsonl"
+    ok_raw = '{"energy": 400, "protein": 30, "carb": 40, "fat": 12}'
+    seen_meals: list[str] = []
+
+    def fake_generate(**kwargs):
+        seen_meals.append(kwargs["meal_description"])
+        return json.loads(ok_raw), 0.2, ok_raw
+
+    monkeypatch.setattr(cloud_runner, "cloud_generate", fake_generate)
+    monkeypatch.setattr(cloud_runner.httpx, "Client", lambda *args, **kwargs: _RecordingClient())
+    monkeypatch.setenv("OPENAI_API_KEY", "example-auth")
+    monkeypatch.setattr(cloud_runner, "load_split", lambda split, max_rows: rows)
+
+    argv = [
+        "nutribench_runner_cloud.py",
+        "--provider",
+        "openai",
+        "--model",
+        "gpt-4o-mini",
+        "--max-rows",
+        "3",
+        "--concurrency",
+        "1",
+        "--checkpoint",
+        str(ckpt_path),
+    ]
+    monkeypatch.setattr(sys, "argv", argv)
+    assert cloud_runner.main() == 0
+    assert len(seen_meals) == 3
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "nutribench_runner_cloud.py",
+            "--provider",
+            "openai",
+            "--model",
+            "other-model",
+            "--max-rows",
+            "3",
+            "--checkpoint",
+            str(ckpt_path),
+        ],
+    )
+    with pytest.raises(checkpoint_mod.CheckpointError, match="metadata mismatch"):
+        cloud_runner.main()
+
+    lines = ckpt_path.read_text(encoding="utf-8").splitlines()
+    ckpt_path.write_text("\n".join(lines[:-1]) + '\n{"type":"item","key":"2"', encoding="utf-8")
+
+    seen_meals.clear()
+    monkeypatch.setattr(sys, "argv", argv)
+    assert cloud_runner.main() == 0
+    assert seen_meals == ["meal 2"]
+    assert "parse rate: 100.0%  (3/3)" in capsys.readouterr().out
