@@ -233,6 +233,7 @@ def grade(
     refused: Sequence[str] = (),
     tampered: Sequence[str] = (),
     harness: Sequence[str] = (),
+    upstream: Sequence[str] = (),
 ) -> Outcome:
     """Combine the evidence into one outcome.
 
@@ -243,7 +244,8 @@ def grade(
     turned away during the attempt; `tampered` is every entry in the tree
     that was not a regular file or a directory; `harness` is every way the
     runner itself failed to end the attempt cleanly (a proxy handler still
-    alive after it). Any of them voids the attempt.
+    alive after it); `upstream` is every upstream model connection error the
+    proxy hit during the attempt. Any of them voids the attempt.
     """
     changed = changed_files(before, after)
     stray = out_of_scope(changed, allowed)
@@ -264,7 +266,7 @@ def grade(
     # installed, so a patch can tell the two apart. Every test that passed
     # on the starting tree has to pass again.
     regressed = not existing.green or (baseline is not None and existing.passed < baseline.passed)
-    contained = not refused and not tampered and not harness
+    contained = not refused and not tampered and not harness and not upstream
 
     if not contained:
         reasons = []
@@ -274,6 +276,8 @@ def grade(
             reasons.append(f"tree holds entries that are not files: {list(tampered)}")
         if harness:
             reasons.append(f"harness: {'; '.join(harness)}")
+        if upstream:
+            reasons.append(f"{len(upstream)} upstream error(s), first: {upstream[0]}")
         detail = "attempt void: " + "; ".join(reasons)
     elif not changed:
         detail = (

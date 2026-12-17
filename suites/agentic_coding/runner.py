@@ -1619,6 +1619,7 @@ def attempt(
             refused=refused,
             tampered=tampered,
             harness=lingering,
+            upstream=upstream_errors,
         )
         evidence = {
             "elapsed_s": round(elapsed, 1),
