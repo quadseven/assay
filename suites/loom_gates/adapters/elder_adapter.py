@@ -29,13 +29,16 @@ import inspect
 import json
 import pkgutil
 import re
-import socket
 import sys
 from pathlib import Path
 from typing import Any, NamedTuple
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+_ADAPTERS_DIR = Path(__file__).resolve().parent
+for _p in (str(_ADAPTERS_DIR), str(_ADAPTERS_DIR.parent)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 import lg_guard  # noqa: E402
+from net_guard import block_network  # noqa: E402
 
 GENERAL = {"lint", "sast", "sca", "complexity", "secret_scan", "iac_scan"}
 SUPPLIED = {
@@ -70,23 +73,6 @@ class LinkedCriterion(NamedTuple):
     issue: int
     number: int
     text: str
-
-
-def block_network() -> None:
-    def refuse(*_a, **_k):
-        raise OSError("network is off in the loom gates replay")
-
-    # A second layer under the container's --network none:
-    # the checkout's code is imported here, so the socket module refuses too.
-    for owner, name in (
-        (socket.socket, "connect"),
-        (socket.socket, "connect_ex"),
-        (socket.socket, "sendto"),
-        (socket.socket, "sendmsg"),
-        (socket, "create_connection"),
-        (socket, "getaddrinfo"),
-    ):
-        setattr(owner, name, refuse)
 
 
 def ticket_criteria(body: str) -> list[str]:
