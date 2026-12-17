@@ -15,8 +15,10 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import contextvars
 import email.utils
+import hashlib
 import json
 import math
 import os
@@ -40,6 +42,7 @@ if _TOOLS not in sys.path:
     sys.path.insert(0, _TOOLS)
 
 import gh_client  # noqa: E402
+from checkpoint import RunCheckpoint  # noqa: E402
 from http_client import validate_http_url  # noqa: E402
 
 URL = "https://opencode.ai/zen/go/v1/chat/completions"
@@ -238,6 +241,46 @@ async def call(
     raise AssertionError("unreachable")  # pragma: no cover
 
 
+def _checkpoint_key(name: str, case_id: str, rep: int) -> str:
+    """Return the deterministic checkpoint key for a ``(model, case_id, rep)`` item."""
+    return json.dumps([name, case_id, rep], separators=(",", ":"))
+
+
+def _checkpoint_metadata(
+    *,
+    models: Sequence[str],
+    reps: int,
+    cases: Sequence[rq_corpus.Case],
+    corpus_version: str,
+    system: str,
+    url: str,
+) -> dict[str, object]:
+    """Build deterministic run metadata for ``RunCheckpoint`` validation."""
+    return {
+        "suite": "review_quality",
+        "url": url,
+        "models": list(models),
+        "reps": reps,
+        "corpus_version": corpus_version,
+        "cases": [c.case_id for c in cases],
+        "system_sha256": hashlib.sha256(system.encode("utf-8")).hexdigest(),
+    }
+
+
+def _load_cached_row(ckpt: RunCheckpoint | None, name: str, case_id: str, rep: int) -> dict | None:
+    """Return a cached completed row from ``ckpt``, or ``None`` if absent or a transport error."""
+    if ckpt is None:
+        return None
+    cached = ckpt.get(_checkpoint_key(name, case_id, rep))
+    if not isinstance(cached, dict):
+        return None
+    if cached.get("status") == "error":
+        return None
+    if cached.get("model") != name or cached.get("case") != case_id or cached.get("rep") != rep:
+        return None
+    return dict(cached)
+
+
 async def run(
     models: list[str],
     reps: int,
@@ -247,6 +290,7 @@ async def run(
     system: str = SYSTEM,
     warmup: bool = False,
     corpus_version: str = "v1",
+    checkpoint: Path | str | None = None,
 ) -> list[dict]:
     if concurrency < 1:
         raise ValueError("concurrency must be >= 1")
@@ -254,44 +298,71 @@ async def run(
         raise ValueError(f"unknown corpus version: {corpus_version!r}")
     sem = asyncio.Semaphore(concurrency)
 
-    async def one(name: str, case: rq_corpus.Case, rep: int) -> dict:
-        model, extra, p_in, p_out, _limit = MODELS[name]
-        async with sem:
-            out = await call(client, key, model, extra, case.diff, system)
-        g = rq_grade.grade(
-            out.get("text"),
-            has_bug=case.has_bug,
-            path=case.path,
-            line=case.line,
-            keywords=case.keywords,
-            failure=out.get("failure"),
-            locations=case.locations,
-            whole_pr=case.whole_pr,
-            version=corpus_version,
-        )
-        cost = ((out.get("in_tok") or 0) * p_in + (out.get("out_tok") or 0) * p_out) / 1e6
-        return {
-            "model": name,
-            "case": case.case_id,
-            "kind": case.kind,
-            "size": case.size,
-            "rep": rep,
-            "corpus_version": corpus_version,
-            "status": g.status,
-            "caught": g.caught,
-            "fp": g.false_positives,
-            "findings": g.findings,
-            "seconds": out["seconds"],
-            "in_tok": out.get("in_tok"),
-            "out_tok": out.get("out_tok"),
-            "cost": cost,
-            "detail": out.get("detail"),
-        }
+    with contextlib.ExitStack() as stack:
+        ckpt: RunCheckpoint | None = None
+        if checkpoint is not None:
+            meta = _checkpoint_metadata(
+                models=models,
+                reps=reps,
+                cases=cases,
+                corpus_version=corpus_version,
+                system=system,
+                url=URL,
+            )
+            ckpt = stack.enter_context(RunCheckpoint(checkpoint, metadata=meta))
 
-    async with httpx.AsyncClient(timeout=TIMEOUT_S + 5) as client:
-        if warmup:
-            await _warm(models, key, system, concurrency, client=client, sem=sem)
-        rows = await asyncio.gather(*(one(m, c, r) for m in models for c in cases for r in range(reps)))
+        async def one(name: str, case: rq_corpus.Case, rep: int) -> dict:
+            cached = _load_cached_row(ckpt, name, case.case_id, rep)
+            if cached is not None:
+                return cached
+            model, extra, p_in, p_out, _limit = MODELS[name]
+            async with sem:
+                out = await call(client, key, model, extra, case.diff, system)
+            g = rq_grade.grade(
+                out.get("text"),
+                has_bug=case.has_bug,
+                path=case.path,
+                line=case.line,
+                keywords=case.keywords,
+                failure=out.get("failure"),
+                locations=case.locations,
+                whole_pr=case.whole_pr,
+                version=corpus_version,
+            )
+            cost = ((out.get("in_tok") or 0) * p_in + (out.get("out_tok") or 0) * p_out) / 1e6
+            row = {
+                "model": name,
+                "case": case.case_id,
+                "kind": case.kind,
+                "size": case.size,
+                "rep": rep,
+                "corpus_version": corpus_version,
+                "status": g.status,
+                "caught": g.caught,
+                "fp": g.false_positives,
+                "findings": g.findings,
+                "seconds": out["seconds"],
+                "in_tok": out.get("in_tok"),
+                "out_tok": out.get("out_tok"),
+                "cost": cost,
+                "detail": out.get("detail"),
+            }
+            if ckpt is not None and row["status"] != "error":
+                ckpt.record(_checkpoint_key(name, case.case_id, rep), row)
+            return row
+
+        async with httpx.AsyncClient(timeout=TIMEOUT_S + 5) as client:
+            if warmup:
+                warm_models = [
+                    m
+                    for m in models
+                    if any(
+                        _load_cached_row(ckpt, m, c.case_id, r) is None for c in cases for r in range(reps)
+                    )
+                ]
+                if warm_models:
+                    await _warm(warm_models, key, system, concurrency, client=client, sem=sem)
+            rows = await asyncio.gather(*(one(m, c, r) for m in models for c in cases for r in range(reps)))
     return list(rows)
 
 
@@ -619,6 +690,12 @@ def _args() -> argparse.Namespace:
         default="",
         help="use this file as the system prompt (e.g. a reviewer's real prompt, kept out of this repo)",
     )
+    ap.add_argument(
+        "--checkpoint",
+        type=Path,
+        default=None,
+        help="JSONL checkpoint file for resuming interrupted runs",
+    )
     args = ap.parse_args()
     if args.concurrency < 1:
         ap.error("--concurrency must be >= 1")
@@ -678,6 +755,7 @@ def main() -> int:
             system,
             warmup=args.warmup,
             corpus_version=corpus_version,
+            checkpoint=args.checkpoint,
         )
     )
     text = report(rows, args.chain_out, policy=corpus_version)
