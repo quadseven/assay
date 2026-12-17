@@ -18,8 +18,13 @@ pairs meal descriptions with known macro totals. This suite runs a fixed
 a prediction passes when it lands within **+/-20%** of ground truth.
 
 Reported per run: parse rate (did valid JSON come back), pass rate per axis,
-MAE in original units, MAPE over rows with non-zero ground truth, and
-wall-clock latency.
+MAE in original units, MAPE over rows with non-zero ground truth, wall-clock
+latency, and `transport errors: N` when HTTP or network failures occur.
+Transport errors are excluded from `total_rows`, parse/axis denominators, and
+latencies, and cause a non-zero exit code so infrastructure failures are not
+silently scored as model misses. Transient HTTP 429 and 5xx faults (plus
+transient network errors) are retried with bounded exponential backoff honoring
+`Retry-After`.
 
 The 30 rows are stratified, not the first 30 in the file. An earlier slice
 took the first 30 rows and turned out to be 100% Zambian metric meals -- the
@@ -39,14 +44,14 @@ the published numbers.
 
 | Module | Arm |
 |---|---|
-| `nutribench_core.py` | shared pure-stdlib parsing, grading (`grade_row`, `RunMetrics`), and cloud provider (`PROVIDERS`) helpers |
+| `nutribench_core.py` | shared pure-stdlib parsing, grading (`grade_row`, `RunMetrics`), bounded HTTP retry (`RetryPolicy`, `run_with_retry`), transport-error (`is_transport_error`), and cloud provider (`PROVIDERS`) helpers |
 | `nutribench_runner.py` | base -- meal description straight to a local model under a 4-field JSON schema |
 | `nutribench_runner_cot.py` | chain-of-thought -- same, with a `reasoning` string forced first in the schema |
 | `nutribench_runner_rag.py` | retrieval -- extracts food keywords, pulls Open Food Facts candidates, injects them before the description |
 | `nutribench_runner_cloud.py` | cloud -- OpenAI-compatible endpoints with bounded concurrent requests (`--concurrency`) and a `--no-thinking` toggle |
 | `nutribench_provider.py` | promptfoo provider dispatching only `kind: ollama` and `kind: cloud` cells |
 | `nutribench_judge.py` | promptfoo grading wrapper around `nutribench_core.py` (tested in [`tests/test_nutribench_judge.py`](../../tests/test_nutribench_judge.py)) |
-| `off_parquet.py` | Open Food Facts retriever, DuckDB over a local parquet dump |
+| `off_parquet.py` | Open Food Facts retriever backed by a lazily built SQLite FTS5 trigram sidecar index (populated from the local parquet dump via DuckDB on first query or parquet change) |
 | `off_retriever.py` | standalone Open Food Facts API client and `Product` dataclass module |
 
 ## Results

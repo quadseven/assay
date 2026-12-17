@@ -6,10 +6,13 @@ up real per-100g values + multiply by grams given in the meal text,
 instead of guessing macros from memory.
 
 Key difference from `nutribench_runner.py`:
-  Before sending the meal description to the local Ollama host, we extract food
-  keywords from the description, search the OFF parquet for candidates
-  (top-N most relevant products with non-null nutriments), and inject
-  those as a `<food_candidates>` context block in the system prompt.
+  Before sending meal descriptions to the local Ollama host, `retrieve_for_rows`
+  extracts food keywords across all rows up front, deduplicates normalized
+  keywords, and runs chunked `off_parquet.search_many` batch retrieval
+  (`BATCH_KEYWORD_CHUNK_SIZE = 512`) over the SQLite FTS5 trigram sidecar index
+  to assemble per-row candidates (top-N most relevant products with non-null
+  nutriments), injecting them as a `<food_candidates>` context block in the
+  prompt.
 
 Naive keyword extraction: tokenize the description, drop English
 stopwords + numeric tokens, take any 1-2 word phrases that look like
