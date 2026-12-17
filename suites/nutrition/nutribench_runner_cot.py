@@ -32,6 +32,7 @@ import logging
 import os
 import sys
 import time
+from collections.abc import Mapping
 from pathlib import Path
 
 # Sibling modules in this suite are imported by bare name, so the
@@ -48,6 +49,8 @@ from nutribench_core import (  # noqa: E402 -- must follow the sys.path insert a
     PORTION_NORMALIZATION_PROTOCOL,
     TOLERANCE,
     RunMetrics,
+    build_evidence_row,
+    build_run_summary,
     format_axis_summary_lines,
     format_axis_value,
     grade_row,
@@ -56,10 +59,14 @@ from nutribench_core import (  # noqa: E402 -- must follow the sys.path insert a
 )
 from nutribench_runner import (  # noqa: E402 -- must follow the sys.path insert above
     SPLIT_PATHS,
+    _extract_ollama_reasoning,
     _post_json,
-    _run_rows_bounded,
+    _run_rows_with_evidence,
+    _set_call_evidence,
     _validate_http_url,
     load_split,
+    rescore_artifact,
+    write_evidence_artifact,
 )
 
 log = logging.getLogger("assay.nutrition.nutribench_cot")
@@ -127,6 +134,7 @@ def ollama_generate_cot(*, model: str, meal_description: str) -> tuple[dict | No
         return None, time.time() - t0, f"http_error: {e}"
     elapsed = time.time() - t0
     text = data.get("response") or ""
+    _set_call_evidence("reasoning", _extract_ollama_reasoning(data, text))
     parsed = parse_json(text)
     if parsed is not None:
         return parsed, elapsed, text
@@ -140,6 +148,18 @@ def _parse_args() -> argparse.Namespace:
     p.add_argument("--model", default="nemotron-3-nano:30b-a3b-q4_K_M")
     p.add_argument("--split", default="v2", choices=list(SPLIT_PATHS))
     p.add_argument("--max-rows", type=int, default=20)
+    p.add_argument(
+        "--output",
+        type=Path,
+        default=None,
+        help="write complete raw responses, reasoning, and grading evidence to JSON",
+    )
+    p.add_argument(
+        "--rescore",
+        type=Path,
+        default=None,
+        help="offline re-grade a saved JSON evidence artifact without model calls",
+    )
     p.add_argument(
         "--checkpoint",
         type=Path,
@@ -156,6 +176,8 @@ def _parse_args() -> argparse.Namespace:
     args = p.parse_args()
     if args.concurrency < 1:
         p.error("--concurrency must be >= 1")
+    if args.rescore and args.output:
+        p.error("--rescore cannot be combined with --output")
     return args
 
 
@@ -173,23 +195,65 @@ def _record_and_print_cot_row(
     reasoning_tokens: list[int],
     *,
     show_reasoning: bool = False,
+    evidence: Mapping[str, object] | None = None,
+    evidence_rows: list[dict[str, object]] | None = None,
 ) -> None:
     """Record one CoT row's metrics and print its formatted progress line."""
     parsed, elapsed, raw = result
+    ev_reasoning = str(evidence.get("reasoning", "")) if evidence else ""
+    retries_raw = evidence.get("retries", []) if evidence else []
+    retries = list(retries_raw) if isinstance(retries_raw, list) else []
+
     if parsed is None:
         if is_transport_error(raw):
             metrics.record_error()
+            if evidence_rows is not None:
+                evidence_rows.append(
+                    build_evidence_row(
+                        index=index,
+                        row=row,
+                        raw_text=raw,
+                        elapsed_s=elapsed,
+                        reasoning=ev_reasoning,
+                        retries=retries,
+                        transport_error=True,
+                    )
+                )
             print(f"  {index:3d}/{total} HTTP-ERROR  {elapsed:5.1f}s  {raw[:80]}")
             return
+        if evidence_rows is not None:
+            evidence_rows.append(
+                build_evidence_row(
+                    index=index,
+                    row=row,
+                    raw_text=raw,
+                    elapsed_s=elapsed,
+                    reasoning=ev_reasoning,
+                    retries=retries,
+                )
+            )
         metrics.record_parse_failure(elapsed)
         print(f"  {index:3d}/{total} PARSE-FAIL  {elapsed:5.1f}s  {raw[:80]}")
         return
 
     reasoning_raw = parsed.get("reasoning")
     reasoning = reasoning_raw if isinstance(reasoning_raw, str) else ""
+    stored_reasoning = reasoning if reasoning else ev_reasoning
     word_count = len(reasoning.split())
     reasoning_tokens.append(word_count)
     row_grade = grade_row(row, parsed, tol=TOLERANCE)
+    if evidence_rows is not None:
+        evidence_rows.append(
+            build_evidence_row(
+                index=index,
+                row=row,
+                raw_text=raw,
+                elapsed_s=elapsed,
+                reasoning=stored_reasoning,
+                retries=retries,
+                row_grade=row_grade,
+            )
+        )
     metrics.record_row(row_grade, elapsed)
     line = [f"{axis[0]}={'ok' if row_grade.axes[axis].passed else 'X'}" for axis in AXES]
     pred_energy = format_axis_value(row_grade.axes["energy"].predicted, ".0f")
@@ -229,11 +293,15 @@ def _print_cot_summary(
 
 def main() -> int:
     args = _parse_args()
+    if args.rescore is not None:
+        return rescore_artifact(args.rescore, expected_runner="cot")
+
     rows = _load_cot_inputs(args)
     print(f"\n=== NutriBench CoT eval  --  model={args.model} split={args.split} rows={len(rows)} ===\n")
 
     metrics = RunMetrics()
     reasoning_tokens: list[int] = []
+    evidence_rows: list[dict[str, object]] | None = [] if args.output else None
     checkpoint_metadata = {
         "runner": "cot",
         "model": args.model,
@@ -241,14 +309,14 @@ def main() -> int:
         "max_rows": args.max_rows,
         "rows": len(rows),
     }
-    results = _run_rows_bounded(
+    results_with_ev = _run_rows_with_evidence(
         rows,
         lambda _idx, row: ollama_generate_cot(model=args.model, meal_description=row["meal_description"]),
         concurrency=args.concurrency,
         checkpoint_path=args.checkpoint,
         checkpoint_metadata=checkpoint_metadata,
     )
-    for i, (row, result) in enumerate(zip(rows, results, strict=True), start=1):
+    for i, (row, (result, ev)) in enumerate(zip(rows, results_with_ev, strict=True), start=1):
         _record_and_print_cot_row(
             i,
             len(rows),
@@ -257,9 +325,25 @@ def main() -> int:
             metrics,
             reasoning_tokens,
             show_reasoning=args.show_reasoning,
+            evidence=ev,
+            evidence_rows=evidence_rows,
         )
 
     _print_cot_summary(args.model, args.split, metrics, reasoning_tokens)
+    if args.output and evidence_rows is not None:
+        write_evidence_artifact(
+            args.output,
+            runner_name="cot",
+            model=args.model,
+            source=f"split={args.split}",
+            run_config={
+                "split": args.split,
+                "max_rows": args.max_rows,
+                "tolerance": TOLERANCE,
+            },
+            rows=evidence_rows,
+            summary=build_run_summary(metrics, reasoning_words=reasoning_tokens),
+        )
     return 1 if metrics.error_rows > 0 else 0
 
 
