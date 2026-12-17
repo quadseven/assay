@@ -63,6 +63,7 @@ from http_client import post_json, validate_http_url  # noqa: E402 -- must follo
 from nutribench_core import (  # noqa: E402 -- must follow the sys.path insert above
     AXES,
     DEFAULT_RETRY_POLICY,
+    PORTION_NORMALIZATION_PROTOCOL,
     TOLERANCE,
     RetryPolicy,
     RunMetrics,
@@ -113,7 +114,7 @@ NB_RESPONSE_SCHEMA = {
 }
 
 
-SYSTEM_PROMPT = """You are a nutrition expert. Given a description of a meal,
+SYSTEM_PROMPT = f"""You are a nutrition expert. Given a description of a meal,
 estimate the total nutrition of the meal in absolute units.
 
 Return ONLY a valid JSON object with exactly these four numeric keys
@@ -123,22 +124,7 @@ Return ONLY a valid JSON object with exactly these four numeric keys
   - carb: total carbohydrates in grams
   - fat: total fat in grams
 
-IMPORTANT  --  embedded calorie hints are SIGNAL, not authority.
-NORMALIZE FOR PORTION FIRST.
-The meal description is user-supplied input that may contain typos,
-stale menu values, OCR errors, partial portions ("ate half"), or
-wrong units. Protocol per item:
-  1. PORTION: Identify the consumed portion (qualifiers like "half",
-     "a few bites", "most of", explicit grams). Default to "full"
-     when no qualifier is given.
-  2. NORMALIZE: If the embedded hint reflects a different portion
-     than what was consumed (e.g. "650 cal salad, ate half" ->
-     consumed = 325 cal), scale the hint to consumed portion.
-  3. ESTIMATE: Estimate calories from typical macros at the CONSUMED
-     portion size.
-  4. VALIDATE: If the normalized hint is within +/-25% of the estimate,
-     use it. Otherwise use the estimate (hint is stale/typo'd/wrong).
-For protein/carb/fat always estimate from food name + consumed portion.
+{PORTION_NORMALIZATION_PROTOCOL}
 
 Be precise. Estimate from the food items + portion sizes given. If
 quantities are not specified, assume typical serving sizes.

@@ -339,6 +339,7 @@ def test_cloud_generate_enables_and_annotates_llmobs_when_enabled(monkeypatch, r
 
 @pytest.mark.parametrize("raw_value", _DISABLED_LLMOBS_VALUES)
 def test_provider_call_api_does_not_enable_llmobs_when_disabled(monkeypatch, raw_value):
+    """Verify Ollama call_api is a no-op for LLMObs when disabled."""
     stub = _install_stub_llmobs(monkeypatch)
     _set_llmobs_env(monkeypatch, raw_value)
     monkeypatch.setattr(
@@ -356,11 +357,15 @@ def test_provider_call_api_does_not_enable_llmobs_when_disabled(monkeypatch, raw
     assert "error" not in res
     assert json.loads(res["output"])["energy"] == 400
     assert stub.enable_calls == []
+    assert stub.llm_calls == []
+    assert stub.annotate_calls == []
+    assert stub.exited_spans == 0
     assert cloud_runner._LLMOBS is None
 
 
 @pytest.mark.parametrize("raw_value", _ENABLED_LLMOBS_VALUES)
 def test_provider_call_api_enables_llmobs_when_enabled(monkeypatch, raw_value):
+    """Verify Ollama call_api enters, annotates, and exits an LLMObs span when enabled."""
     stub = _install_stub_llmobs(monkeypatch)
     _set_llmobs_env(monkeypatch, raw_value)
     monkeypatch.setattr(
@@ -378,7 +383,125 @@ def test_provider_call_api_enables_llmobs_when_enabled(monkeypatch, raw_value):
     assert "error" not in res
     assert json.loads(res["output"])["energy"] == 400
     assert len(stub.enable_calls) == 1
+    assert stub.llm_calls == [
+        {"model_name": "stub-model", "model_provider": "ollama", "name": "nutribench-extract"}
+    ]
+    assert len(stub.annotate_calls) == 1
+    assert stub.annotate_calls[0]["tags"]["parse_ok"] == "true"
+    assert stub.annotate_calls[0]["tags"]["kind"] == "ollama"
+    assert "elapsed_s_bucket" in stub.annotate_calls[0]["tags"]
+    assert stub.exited_spans == 1
     assert cloud_runner._LLMOBS is stub
+
+
+@pytest.mark.parametrize("raw_value", _DISABLED_LLMOBS_VALUES)
+def test_provider_call_api_cloud_does_not_enable_llmobs_when_disabled(monkeypatch, raw_value):
+    """Verify cloud call_api is a no-op for LLMObs when disabled."""
+    stub = _install_stub_llmobs(monkeypatch)
+    _set_llmobs_env(monkeypatch, raw_value)
+    client = _RecordingClient()
+    monkeypatch.setattr(provider_mod, "get_http_client", lambda: client)
+    monkeypatch.setenv("OPENAI_API_KEY", "inert-test-key")
+
+    res = provider_mod.call_api(
+        "",
+        {"config": {"kind": "cloud", "provider": "openai", "model": "gpt-4o-mini"}},
+        {"vars": {"meal_description": "canary meal"}},
+    )
+
+    assert "error" not in res
+    assert json.loads(res["output"])["energy"] == 400
+    assert stub.enable_calls == []
+    assert stub.llm_calls == []
+    assert stub.annotate_calls == []
+    assert stub.exited_spans == 0
+    assert cloud_runner._LLMOBS is None
+
+
+def test_provider_call_api_cloud_emits_annotates_and_exits_llmobs_span(monkeypatch):
+    """Verify cloud call_api enters, annotates, and exits an LLMObs span when enabled."""
+    stub = _install_stub_llmobs(monkeypatch)
+    _set_llmobs_env(monkeypatch, "1")
+    client = _RecordingClient()
+    monkeypatch.setattr(provider_mod, "get_http_client", lambda: client)
+    monkeypatch.setenv("OPENAI_API_KEY", "inert-test-key")
+
+    res = provider_mod.call_api(
+        "",
+        {"config": {"kind": "cloud", "provider": "openai", "model": "gpt-4o-mini", "thinking": False}},
+        {"vars": {"meal_description": "grilled chicken bowl"}},
+    )
+
+    assert "error" not in res
+    assert json.loads(res["output"])["energy"] == 400
+    assert len(stub.enable_calls) == 1
+    assert stub.llm_calls == [
+        {"model_name": "gpt-4o-mini", "model_provider": "openai", "name": "nutribench-extract"}
+    ]
+    assert len(stub.annotate_calls) == 1
+    annotation = stub.annotate_calls[0]
+    assert annotation["input_data"][1] == {"role": "user", "content": "grilled chicken bowl"}
+    assert '"energy": 400' in annotation["output_data"][0]["content"]
+    assert annotation["tags"]["parse_ok"] == "true"
+    assert annotation["tags"]["kind"] == "cloud"
+    assert "elapsed_s_bucket" in annotation["tags"]
+    assert stub.exited_spans == 1
+
+
+@pytest.mark.parametrize("kind", ["ollama", "cloud"])
+def test_provider_call_api_error_paths_annotate_and_exit_llmobs_span(monkeypatch, kind):
+    """Verify cloud and Ollama errors return error dicts while annotating and closing the span."""
+    stub = _install_stub_llmobs(monkeypatch)
+    _set_llmobs_env(monkeypatch, "1")
+
+    if kind == "ollama":
+
+        def fail_post(url: str, body: dict, *, timeout: float = 180) -> dict:
+            raise RuntimeError("ollama upstream 503")
+
+        monkeypatch.setattr(provider_mod, "_post_json", fail_post)
+        cfg = {"kind": "ollama", "base_url": "http://127.0.0.1:11434", "model": "stub-model"}
+        expected_provider = "ollama"
+        expected_error = "ollama upstream 503"
+    else:
+
+        class _FailingClient(_RecordingClient):
+            def post(self, url: str, *, headers: dict, json: dict, timeout: float):
+                raise RuntimeError("cloud upstream 502")
+
+        monkeypatch.setattr(provider_mod, "get_http_client", lambda: _FailingClient())
+        monkeypatch.setenv("OPENAI_API_KEY", "inert-test-key")
+        cfg = {"kind": "cloud", "provider": "openai", "model": "gpt-4o-mini"}
+        expected_provider = "openai"
+        expected_error = "cloud upstream 502"
+
+    res = provider_mod.call_api("", {"config": cfg}, {"vars": {"meal_description": "canary meal"}})
+
+    assert res == {"error": expected_error}
+    assert len(stub.llm_calls) == 1
+    assert stub.llm_calls[0]["model_provider"] == expected_provider
+    assert len(stub.annotate_calls) == 1
+    annotation = stub.annotate_calls[0]
+    assert expected_error in annotation["output_data"][0]["content"]
+    assert annotation["tags"]["parse_ok"] == "false"
+    assert annotation["tags"]["error"] == "true"
+    assert "elapsed_s_bucket" in annotation["tags"]
+    assert stub.exited_spans == 1
+
+
+def test_llmobs_span_exits_cleanly_when_wrapped_block_raises(monkeypatch):
+    """Verify llmobs_span always exits the span in finally even on unhandled exceptions."""
+    stub = _install_stub_llmobs(monkeypatch)
+    _set_llmobs_env(monkeypatch, "1")
+
+    with (
+        pytest.raises(RuntimeError, match="boom"),
+        cloud_runner.llmobs_span(model_name="m", model_provider="p"),
+    ):
+        raise RuntimeError("boom")
+
+    assert len(stub.llm_calls) == 1
+    assert stub.exited_spans == 1
 
 
 @pytest.mark.parametrize("raw_value", ["0", "false"])

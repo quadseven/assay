@@ -42,6 +42,7 @@ if str(_HERE) not in sys.path:
 
 from nutribench_core import (  # noqa: E402 -- must follow the sys.path insert above
     AXES,
+    PORTION_NORMALIZATION_PROTOCOL,
     TOLERANCE,
     RunMetrics,
     format_axis_summary_lines,
@@ -79,7 +80,7 @@ COT_RESPONSE_SCHEMA = {
 }
 
 
-COT_SYSTEM_PROMPT = """You are a nutrition expert. Given a description of a meal,
+COT_SYSTEM_PROMPT = f"""You are a nutrition expert. Given a description of a meal,
 estimate the total nutrition of the meal in absolute units.
 
 Return ONLY a valid JSON object with these five fields, in this order:
@@ -92,6 +93,8 @@ Return ONLY a valid JSON object with these five fields, in this order:
   3. protein: total protein in grams  --  number only
   4. carb: total carbohydrates in grams  --  number only
   5. fat: total fat in grams  --  number only
+
+{PORTION_NORMALIZATION_PROTOCOL}
 
 Be precise. Show the arithmetic in `reasoning`. Then write the four totals.
 """

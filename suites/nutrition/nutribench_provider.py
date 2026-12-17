@@ -7,7 +7,7 @@ test-case) cell. We dispatch to either:
     provider name, model, optional thinking toggle)
 
 Returns the model's raw text  --  promptfoo's assertion stage parses it.
-DD LLM Obs spans emitted via the same `_maybe_init_llmobs()` shared with
+DD LLM Obs spans emitted via the shared `llmobs_span()` helper in
 `nutribench_runner_cloud.py`.
 
 Promptfoo provider config example (in promptfooconfig_nutribench_5cell.yaml):
@@ -44,9 +44,11 @@ if str(_HERE) not in sys.path:
     sys.path.insert(0, str(_HERE))
 
 from nutribench_core import (  # noqa: E402 -- must follow the sys.path insert above
+    AXES,
     PROVIDERS,
     build_cloud_request,
     extract_cloud_text,
+    parse_json,
 )
 from nutribench_runner import (  # noqa: E402 -- must follow the sys.path insert above
     NB_RESPONSE_SCHEMA,
@@ -60,8 +62,8 @@ from nutribench_runner_cloud import (  # noqa: E402 -- must follow the sys.path 
     SYSTEM_PROMPT as CLOUD_SYSTEM_PROMPT,
 )
 from nutribench_runner_cloud import (  # noqa: E402 -- must follow the sys.path insert above
-    _maybe_init_llmobs,
     get_http_client,
+    llmobs_span,
 )
 
 
@@ -121,6 +123,25 @@ def _cloud_call(
 _DD_INIT_LOGGED = False
 
 
+def _dispatch_provider_call(kind: str, cfg: dict, meal: str) -> tuple[str, float]:
+    """Dispatch a single Promptfoo call to either Ollama or a cloud provider."""
+    if kind == "ollama":
+        think_raw = cfg.get("think")
+        think = bool(think_raw) if think_raw is not None else None
+        return _ollama_call(
+            base_url=cfg.get("base_url") or os.getenv("OLLAMA_BASE_URL", "http://localhost:11434"),
+            model=cfg["model"],
+            meal=meal,
+            think=think,
+        )
+    return _cloud_call(
+        provider_name=cfg["provider"],
+        model=cfg["model"],
+        meal=meal,
+        thinking=bool(cfg.get("thinking", False)),
+    )
+
+
 def call_api(prompt: str, options: dict, context: dict) -> dict:
     """Promptfoo entrypoint. `prompt` ignored (we build our own).
     `options.config` carries the provider-config dict from YAML.
@@ -134,6 +155,10 @@ def call_api(prompt: str, options: dict, context: dict) -> dict:
     if not meal:
         return {"error": "missing meal_description in test vars"}
 
+    kind = cfg.get("kind")
+    if kind not in ("ollama", "cloud"):
+        return {"error": f"unknown kind: {kind}"}
+
     if not _DD_INIT_LOGGED:
         # one-shot diagnostic so we can confirm DD env vars made it
         # through promptfoo's worker spawn
@@ -145,29 +170,59 @@ def call_api(prompt: str, options: dict, context: dict) -> dict:
         )
         _DD_INIT_LOGGED = True
 
-    _maybe_init_llmobs()
+    model_provider = "ollama" if kind == "ollama" else str(cfg.get("provider") or "")
+    model_name = str(cfg.get("model") or "")
+    system_prompt = OLLAMA_SYSTEM_PROMPT if kind == "ollama" else CLOUD_SYSTEM_PROMPT
+    prompt_input = [
+        {"role": "system", "content": system_prompt[:200] + "..."},
+        {"role": "user", "content": meal},
+    ]
+    base_metadata: dict[str, object] = {"kind": kind}
+    if kind == "cloud":
+        base_metadata["thinking_enabled"] = bool(cfg.get("thinking", False))
+    elif cfg.get("think") is not None:
+        base_metadata["think"] = bool(cfg.get("think"))
 
-    try:
-        if cfg.get("kind") == "ollama":
-            think_raw = cfg.get("think")
-            think = bool(think_raw) if think_raw is not None else None
-            text, elapsed = _ollama_call(
-                base_url=cfg.get("base_url") or os.getenv("OLLAMA_BASE_URL", "http://localhost:11434"),
-                model=cfg["model"],
-                meal=meal,
-                think=think,
+    with llmobs_span(
+        model_name=model_name,
+        model_provider=model_provider,
+        name="nutribench-extract",
+    ) as annotate:
+        t0 = time.time()
+        try:
+            text, elapsed = _dispatch_provider_call(kind, cfg, meal)
+        except Exception as e:
+            elapsed = max(0.0, time.time() - t0)
+            err_str = str(e)
+            annotate(
+                input_data=prompt_input,
+                output_data=[{"role": "assistant", "content": f"error: {err_str}"[:500]}],
+                metadata={**base_metadata, "elapsed_s": elapsed, "error": err_str},
+                tags={
+                    "eval": "nutribench",
+                    "source": "promptfoo",
+                    "kind": kind,
+                    "parse_ok": "false",
+                    "error": "true",
+                    "elapsed_s_bucket": f"{int(elapsed)}-{int(elapsed) + 1}",
+                },
             )
-        elif cfg.get("kind") == "cloud":
-            text, elapsed = _cloud_call(
-                provider_name=cfg["provider"],
-                model=cfg["model"],
-                meal=meal,
-                thinking=bool(cfg.get("thinking", False)),
-            )
-        else:
-            return {"error": f"unknown kind: {cfg.get('kind')}"}
-    except Exception as e:
-        return {"error": str(e)}
+            return {"error": err_str}
+
+        parsed = parse_json(text)
+        parse_ok = parsed is not None and all(k in parsed for k in AXES)
+        annotate(
+            input_data=prompt_input,
+            output_data=[{"role": "assistant", "content": text[:500]}],
+            metadata={**base_metadata, "elapsed_s": elapsed},
+            tags={
+                "eval": "nutribench",
+                "source": "promptfoo",
+                "kind": kind,
+                "parse_ok": "true" if parse_ok else "false",
+                "elapsed_s_bucket": f"{int(elapsed)}-{int(elapsed) + 1}",
+            },
+        )
 
     return {
         "output": text,

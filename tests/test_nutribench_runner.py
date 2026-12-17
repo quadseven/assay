@@ -24,7 +24,9 @@ import httpx
 import nutribench_core as core
 import nutribench_http
 import nutribench_judge as judge
+import nutribench_provider as provider_mod
 import nutribench_runner as runner
+import nutribench_runner_cloud as cloud_runner
 import nutribench_runner_cot as cot_runner
 import nutribench_runner_rag as rag_runner
 import pytest
@@ -811,3 +813,47 @@ def test_base_runner_frozen_slice_replay_identical_at_concurrency_1_and_4(monkey
     rates_c4 = re.findall(r"^ +(\w+) +([\d.]+%) +MAE=([\d.]+) +MAPE=([\d.]+%)$", stdout_c4, re.MULTILINE)
     assert len(rates_c1) == 4
     assert rates_c1 == rates_c4
+
+
+def test_portion_normalization_protocol_has_canonical_four_steps():
+    """Verify nutribench_core defines the canonical four-step portion-normalization protocol."""
+    protocol = core.PORTION_NORMALIZATION_PROTOCOL
+    assert "NORMALIZE FOR PORTION FIRST." in protocol
+    for step in ("1. PORTION:", "2. NORMALIZE:", "3. ESTIMATE:", "4. VALIDATE:"):
+        assert step in protocol
+
+
+def test_all_nutribench_runners_and_provider_embed_canonical_protocol(monkeypatch):
+    """Verify all four NutriBench runners and nutribench_provider compose the shared protocol."""
+    protocol = core.PORTION_NORMALIZATION_PROTOCOL
+    assert protocol in runner.SYSTEM_PROMPT
+    assert protocol in cloud_runner.SYSTEM_PROMPT
+    assert protocol in cloud_runner.STRICT_RETRY_PROMPT
+    assert protocol in cot_runner.COT_SYSTEM_PROMPT
+    assert protocol in rag_runner.build_rag_prompt("1 apple (95 cal), ate half", [])
+    assert protocol in provider_mod.OLLAMA_SYSTEM_PROMPT
+    assert protocol in provider_mod.CLOUD_SYSTEM_PROMPT
+
+    seen_ollama: list[dict] = []
+
+    def fake_post(url: str, body: dict, *, timeout: float) -> dict:
+        seen_ollama.append(body)
+        return {"response": '{"energy": 50, "protein": 0, "carb": 12, "fat": 0}'}
+
+    monkeypatch.setattr(provider_mod, "_post_json", fake_post)
+    provider_mod._ollama_call(
+        base_url="http://127.0.0.1:11434",
+        model="stub-model",
+        meal="1 apple (95 cal), ate half",
+    )
+    assert len(seen_ollama) == 1
+    assert protocol in seen_ollama[0]["prompt"]
+
+    _, _, cloud_body, _ = core.build_cloud_request(
+        provider=core.PROVIDERS["openai"],
+        model="gpt-4o-mini",
+        api_key="inert-test-key",
+        system_prompt=provider_mod.CLOUD_SYSTEM_PROMPT,
+        meal_description="1 apple (95 cal), ate half",
+    )
+    assert protocol in cloud_body["messages"][0]["content"]

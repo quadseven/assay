@@ -45,6 +45,7 @@ if str(_HERE) not in sys.path:
 
 from nutribench_core import (  # noqa: E402 -- must follow the sys.path insert above
     AXES,
+    PORTION_NORMALIZATION_PROTOCOL,
     TOLERANCE,
     RunMetrics,
     format_axis_summary_lines,
@@ -304,6 +305,8 @@ Return ONLY a valid JSON object with exactly these four numeric keys
   - protein: total protein in grams
   - carb: total carbohydrates in grams
   - fat: total fat in grams
+
+{PORTION_NORMALIZATION_PROTOCOL}
 
 REAL FOOD DATABASE  --  Open Food Facts entries to use as your reference.
 Each line is `<barcode> | <name> (<brand>) | per100g: <kcal>, <protein>g

@@ -31,6 +31,29 @@ AXES: tuple[str, ...] = ("energy", "protein", "carb", "fat")
 TRANSPORT_ERROR_PREFIXES: tuple[str, ...] = ("http_error:", "retry_http_error:")
 TRANSIENT_HTTP_STATUS_CODES: frozenset[int] = frozenset({429, 500, 502, 503, 504})
 
+PORTION_NORMALIZATION_PROTOCOL: str = """IMPORTANT  --  when embedded calorie hints are present, USE THEM AS A
+SIGNAL but VALIDATE before trusting. NORMALIZE FOR PORTION FIRST.
+The meal description is user-supplied input that may contain typos,
+stale menu values, OCR errors, serving-size mismatches, partial
+portions ("ate half"), or wrong units. Embedded hints in parentheses
+(e.g. "brioche bun (290 cal)") are useful signals but never
+authoritative.
+Protocol per item:
+  1. PORTION: Identify the consumed portion. Look for qualifiers like
+     "half", "a few bites", "most of", "all of", explicit gram
+     weights, or "regular sized". Default to "full serving" if none.
+  2. NORMALIZE: If the embedded kcal hint reflects a different portion
+     than what was consumed (e.g. "650 cal salad, ate maybe half"
+     -> consumed=325 cal), scale the hint to the consumed portion.
+  3. ESTIMATE: Estimate calories from typical macros for the named
+     food at the CONSUMED portion size. Call this `estimate_i`.
+  4. VALIDATE: Compare the normalized hint to `estimate_i`. If within
+     +/-25%, use the normalized hint. Otherwise use the estimate (the
+     hint is likely typo'd, stale, or for a different item).
+Sum across items to produce `energy`. For protein/carb/fat, always
+estimate from typical macros at the consumed portion (hints rarely
+specify these)."""
+
 
 def is_transport_error(raw: object) -> bool:
     """Return True if a runner raw response string represents a transport error."""
