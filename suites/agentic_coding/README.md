@@ -127,8 +127,14 @@ uv run python runner.py --rescore results/qwen3.6.json
   from `--label`), `--task` (repeatable task-name filter), `--timeout`
   (per-task cap in seconds, default `900`), `--workers` (parallel worker
   threads with isolated proxies, default `1`, must be `>= 1`), `--out`
-  (result JSON path), `--resume` (requires `--out`), and `--allow-unfrozen`
-  (run on tasks that do not match `corpus.sha256`).
+  (result JSON path), `--resume` (requires `--out`), `--allow-unfrozen`
+  (run on tasks that do not match `corpus.sha256`), and shared decoding
+  controls `--temperature` (default `0.0`), `--seed` (default `0`), and
+  `--allow-nondeterministic` (required for non-zero temperature or unset
+  seed). The proxy injects the pinned decoding parameters on proxied
+  generation requests (`/v1/chat/completions`, `/v1/messages`) and records
+  effective settings and redacted endpoint metadata in a top-level
+  `provenance` object.
 - Checkpoints: when `--out` is set, completed tasks are appended to
   `<out>.checkpoint.jsonl`. A fresh run without `--resume` deletes any
   existing `<out>.checkpoint.jsonl` before starting. With `--resume`, every

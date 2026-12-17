@@ -54,6 +54,7 @@ from __future__ import annotations
 import argparse
 import functools
 import importlib.util
+import inspect
 import json
 import os
 import queue
@@ -73,6 +74,7 @@ if _TOOLS not in sys.path:
     sys.path.insert(0, _TOOLS)
 
 import gh_client  # noqa: E402
+import provenance  # noqa: E402
 import replay_digests  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
@@ -310,8 +312,11 @@ class _Countdown:
 class _StreamingReview:
     """Typed callable wrapper marking a reviewer that consumes fixtures lazily."""
 
-    def __init__(self, fn: Callable[[Iterable[dict]], list]) -> None:
+    def __init__(
+        self, fn: Callable[[Iterable[dict]], list], *, meta: dict[str, object] | None = None
+    ) -> None:
         self._fn = fn
+        self.meta: dict[str, object] = meta if meta is not None else {}
 
     def __call__(self, fixtures: Iterable[dict]) -> list:
         return self._fn(fixtures)
@@ -459,22 +464,70 @@ def _load_lr_pipeline() -> ModuleType:
     return module
 
 
+def _call_replay_reviews(
+    lr_pipeline: ModuleType,
+    args: argparse.Namespace,
+    fixtures: Iterable[dict],
+    decoding: provenance.DecodingConfig,
+):
+    kwargs: dict[str, object] = {
+        "gateway_url": os.environ["LR_GATEWAY_URL"],
+        "cache_dir": args.cache,
+        "workers": args.workers,
+        "seed": args.seed,
+    }
+    params = inspect.signature(lr_pipeline.replay_reviews).parameters
+    if "decoding" in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        kwargs["decoding"] = decoding
+    return lr_pipeline.replay_reviews(args.grug, fixtures, **kwargs)
+
+
 def _pipeline_review(args: argparse.Namespace) -> _StreamingReview:
     lr_pipeline = _load_lr_pipeline()
+    resolved_decoding = provenance.decoding_config_from_args(args)
+    meta: dict[str, object] = {}
 
     def review(fixtures: Iterable[dict]) -> list:
-        reviews, cache = lr_pipeline.replay_reviews(
-            args.grug,
-            fixtures,
-            gateway_url=os.environ["LR_GATEWAY_URL"],
-            cache_dir=args.cache,
-            workers=args.workers,
-            seed=args.seed,
-        )
+        reviews, cache = _call_replay_reviews(lr_pipeline, args, fixtures, resolved_decoding)
+        raw_models = getattr(cache, "models", None)
+        meta["models"] = dict(sorted(raw_models.items())) if raw_models is not None else {}
+        meta["decoding"] = getattr(cache, "decoding", resolved_decoding)
         print(f"model replies: {cache.hits} cached, {cache.misses} new", file=sys.stderr)
         return reviews
 
-    return _StreamingReview(review)
+    return _StreamingReview(review, meta=meta)
+
+
+def _primary_replay_model(models: dict[str, int]) -> str:
+    if models:
+        return max(models.items(), key=lambda kv: (kv[1], kv[0]))[0]
+    return "replay"
+
+
+def _build_replay_provenance(
+    args: argparse.Namespace,
+    *,
+    resolved_grug_sha: str,
+    decoding: provenance.DecodingConfig,
+    models: dict[str, int],
+    only: list[str] | None,
+) -> dict[str, object]:
+    return provenance.build_provenance(
+        suite="pr_review",
+        model=_primary_replay_model(models),
+        decoding=decoding,
+        endpoint_url=os.environ.get("LR_GATEWAY_URL"),
+        corpus_sha256=corpus.fingerprint(),
+        runner_params={
+            "mode": "replay",
+            "grug_sha": resolved_grug_sha or None,
+            "workers": args.workers,
+            "gh_workers": args.gh_workers,
+            "only": only,
+            "allow_unverified": bool(args.allow_unverified),
+            "models": models,
+        },
+    )
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -484,7 +537,7 @@ def _parser() -> argparse.ArgumentParser:
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--only", help="comma-separated case ids")
     ap.add_argument("--workers", type=int, default=2, help="cases reviewed at once")
-    ap.add_argument("--seed", type=int, default=0, help="deterministic replay seed")
+    provenance.add_decoding_args(ap)
     ap.add_argument("--cache", type=Path, default=DEFAULT_CACHE, help="model reply cache dir")
     ap.add_argument(
         "--gh-workers",
@@ -505,6 +558,20 @@ def _parser() -> argparse.ArgumentParser:
     return ap
 
 
+def _validate_live_args(ap: argparse.ArgumentParser, args: argparse.Namespace) -> provenance.DecodingConfig:
+    try:
+        decoding = provenance.decoding_config_from_args(args)
+    except ValueError as exc:
+        ap.error(str(exc))
+    if args.gh_workers < 1:
+        ap.error("--gh-workers must be >= 1")
+    if not (args.grug / "services" / "_shared" / "personas" / "code_reviewer").is_dir():
+        ap.error(f"{args.grug} is not a grug checkout (no services/_shared/personas/code_reviewer)")
+    if not os.environ.get("LR_GATEWAY_URL"):
+        ap.error("--live needs LR_GATEWAY_URL, the inference gateway's base URL")
+    return decoding
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = _parser()
     args = ap.parse_args(argv)
@@ -514,29 +581,43 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
         return 2
-    if args.gh_workers < 1:
-        ap.error("--gh-workers must be >= 1")
-    if not (args.grug / "services" / "_shared" / "personas" / "code_reviewer").is_dir():
-        ap.error(f"{args.grug} is not a grug checkout (no services/_shared/personas/code_reviewer)")
-    if not os.environ.get("LR_GATEWAY_URL"):
-        ap.error("--live needs LR_GATEWAY_URL, the inference gateway's base URL")
+    decoding = _validate_live_args(ap, args)
     corpus.verify()
     cases = corpus.load()
+    only_ids: list[str] | None = None
     if args.only:
         wanted = set(args.only.split(","))
+        only_ids = sorted(wanted)
         cases = [c for c in cases if c["id"] in wanted]
     digests = None if args.allow_unverified else replay_digests.load_sidecar(corpus.REPLAY_DIGESTS)
     disk_cache = gh_client.DiskCache()
+    reviewer = _pipeline_review(args)
     rows = replay(
         cases,
-        _pipeline_review(args),
+        reviewer,
         fetch_diff=functools.partial(compare_diff, cache=disk_cache, no_cache=args.no_cache),
         fetch_text=functools.partial(pr_text, cache=disk_cache, no_cache=args.no_cache),
         gh_workers=args.gh_workers,
         digests=digests,
         allow_unverified=args.allow_unverified,
     )
-    out = {"grug_sha": grug_sha(args.grug), "cases": rows}
+    resolved_grug_sha = grug_sha(args.grug)
+    meta = getattr(reviewer, "meta", {})
+    answered_models = dict(meta.get("models") or {})
+    effective_decoding = meta.get("decoding") or decoding
+    assert isinstance(effective_decoding, provenance.DecodingConfig)
+    out = {
+        "grug_sha": resolved_grug_sha,
+        "models": answered_models,
+        "provenance": _build_replay_provenance(
+            args,
+            resolved_grug_sha=resolved_grug_sha,
+            decoding=effective_decoding,
+            models=answered_models,
+            only=only_ids,
+        ),
+        "cases": rows,
+    }
     args.out.write_text(json.dumps(out, indent=1, ensure_ascii=True) + "\n", encoding="utf-8")
     errors = [cid for cid, r in rows.items() if r["status"] == "error"]
     print(f"replayed {len(rows) - len(errors)} of {len(rows)} cases; {len(errors)} errors")

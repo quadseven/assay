@@ -57,6 +57,7 @@ import ac_proxy  # noqa: E402
 import ac_reaper  # noqa: E402
 import ac_sandbox  # noqa: E402
 import corpus_hash  # noqa: E402
+import provenance  # noqa: E402
 from ac_corpus import (  # noqa: E402, F401
     BYPRODUCT_DIRS,
     BYPRODUCT_FILES,
@@ -134,6 +135,7 @@ from ac_sweep import (  # noqa: E402, F401
     _execute_serial_tasks,
     _format_task_line,
     _init_checkpoint,
+    _merge_effective_decoding,
     _prepare_sweep_proxies,
     _print_sweep_summary,
     _SweepCoordinator,
@@ -221,6 +223,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="run on tasks that do not match corpus.sha256",
     )
+    provenance.add_decoding_args(ap)
     return ap.parse_args(argv)
 
 
@@ -238,6 +241,12 @@ def _check_rescore_conflicts(args: argparse.Namespace) -> str | None:
         ("--workers", args.workers is not None),
         ("--timeout", args.timeout is not None),
         ("--allow-unfrozen", args.allow_unfrozen),
+        (
+            "--temperature",
+            getattr(args, "temperature", provenance.DEFAULT_TEMPERATURE) != provenance.DEFAULT_TEMPERATURE,
+        ),
+        ("--seed", getattr(args, "seed", provenance.DEFAULT_SEED) != provenance.DEFAULT_SEED),
+        ("--allow-nondeterministic", bool(getattr(args, "allow_nondeterministic", False))),
     )
     conflicts = [flag for flag, supplied in live_flags if supplied]
     if conflicts:
@@ -271,6 +280,43 @@ def _verify_frozen_corpus(fingerprint: str, *, allow_unfrozen: bool) -> str | No
     return None
 
 
+def _normalize_endpoint_url(endpoint: str | None, proxy: ModelProxy | None) -> str | None:
+    """Format `--endpoint` (or proxy upstream) as a URL so sanitize_url strips creds/query/private hosts."""
+    raw = endpoint.strip() if isinstance(endpoint, str) and endpoint.strip() else None
+    if raw is None and proxy is not None:
+        raw = f"{proxy.upstream[0]}:{proxy.upstream[1]}"
+    if raw is None:
+        return None
+    return raw if "://" in raw else f"http://{raw}"
+
+
+def _build_sweep_provenance(
+    args,
+    *,
+    endpoint_model: str,
+    fingerprint: str,
+    tasks: list[dict],
+    workers: int,
+    decoding: provenance.DecodingConfig,
+    proxy: ModelProxy | None,
+) -> dict[str, object]:
+    return provenance.build_provenance(
+        suite="agentic_coding",
+        model=args.label,
+        decoding=decoding,
+        endpoint_url=_normalize_endpoint_url(getattr(args, "endpoint", None), proxy),
+        corpus_sha256=fingerprint,
+        runner_params={
+            "agent": getattr(args, "agent", None),
+            "endpoint_model": endpoint_model,
+            "task_filter": list(args.task) if getattr(args, "task", None) else None,
+            "tasks_run": [t["name"] for t in tasks],
+            "timeout": getattr(args, "timeout", None),
+            "workers": workers,
+        },
+    )
+
+
 def _run_live(args: argparse.Namespace) -> int:
     missing = [
         flag
@@ -279,6 +325,11 @@ def _run_live(args: argparse.Namespace) -> int:
     ]
     if missing:
         print(f"the following arguments are required: {', '.join(missing)}", file=sys.stderr)
+        return 2
+    try:
+        decoding = provenance.decoding_config_from_args(args)
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
         return 2
     args.timeout = 900 if args.timeout is None else args.timeout
     args.workers = 1 if args.workers is None else args.workers
@@ -311,11 +362,24 @@ def _run_live(args: argparse.Namespace) -> int:
 
         def make_proxy(worker_id: int) -> ModelProxy:
             return _create_worker_proxy(
-                worker_id, host=host, port=int(port), model=wire_model, proxy_dir=proxy_root
+                worker_id,
+                host=host,
+                port=int(port),
+                model=wire_model,
+                proxy_dir=proxy_root,
+                decoding=decoding,
             )
 
         print(f"corpus {fingerprint}\nproxying inference for {wire_model} -> {args.endpoint}\n")
-        return sweep(args, tasks, env=env, proxy=None, fingerprint=fingerprint, proxy_factory=make_proxy)
+        return sweep(
+            args,
+            tasks,
+            env=env,
+            proxy=None,
+            fingerprint=fingerprint,
+            proxy_factory=make_proxy,
+            decoding=decoding,
+        )
 
 
 def sweep(
@@ -326,10 +390,16 @@ def sweep(
     proxy: ModelProxy | None,
     fingerprint: str,
     proxy_factory: Callable[[int], ModelProxy] | None = None,
+    decoding: provenance.DecodingConfig | None = None,
 ) -> int:
     workers = getattr(args, "workers", 1)
     if workers < 1:
         print(f"--workers must be >= 1, got {workers}", file=sys.stderr)
+        return 2
+    try:
+        effective_decoding = decoding if decoding is not None else provenance.decoding_config_from_args(args)
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
         return 2
     task_filter = list(args.task) if args.task else None
     endpoint_model = getattr(args, "endpoint_model", None) or (
@@ -367,6 +437,7 @@ def sweep(
                         proxy=proxy,
                         proxy_factory=proxy_factory,
                         proxy_dir=Path(fallback_dir),
+                        decoding=effective_decoding,
                     )
                     coordinator.register_proxies(worker_proxies)
                     baselines = grader_preflight(remaining_tasks)
@@ -383,6 +454,7 @@ def sweep(
                             baselines=baseline_map,
                             worker_proxies=worker_proxies,
                         )
+                    effective_decoding = _merge_effective_decoding(effective_decoding, worker_proxies)
                 finally:
                     for p in owned_proxies:
                         _close_proxy_quietly(p)
@@ -396,6 +468,15 @@ def sweep(
         results = [coordinator.results_by_task[t["name"]] for t in tasks]
         _print_sweep_summary(args.label, results)
         if args.out:
+            provenance_data = _build_sweep_provenance(
+                args,
+                endpoint_model=endpoint_model,
+                fingerprint=fingerprint,
+                tasks=tasks,
+                workers=workers,
+                decoding=effective_decoding,
+                proxy=proxy,
+            )
             _write_sweep_results(
                 args.out,
                 label=args.label,
@@ -403,6 +484,7 @@ def sweep(
                 task_filter=args.task,
                 tasks=tasks,
                 results=results,
+                provenance_data=provenance_data,
             )
         return 0
 

@@ -79,7 +79,9 @@ the shipped code. A checkout from before that module replays its
 | `--pipeline` | With `--grug`, replay the whole review including model calls via `lr_pipeline.py` (needs `LR_GATEWAY_URL`). |
 | `--cache PATH` | Model reply cache directory for `--pipeline` (default `.cache/lane_review`). |
 | `--workers N` | Concurrent fixtures reviewed at once in `--pipeline` mode (default `2`). |
-| `--seed N` | Deterministic replay seed for `--pipeline` mode (default `0`). |
+| `--temperature FLOAT` | Decoding temperature for `--pipeline` calls (default `0.0`; non-zero requires `--allow-nondeterministic`). |
+| `--seed N` | Deterministic replay seed for `--pipeline` mode, or `none` with `--allow-nondeterministic` (default `0`). |
+| `--allow-nondeterministic` | Explicitly allow non-zero `--temperature` or `--seed none`. |
 | `--only IDS` | Comma-separated fixture IDs to replay. |
 | `--sample N` | Replay a fixed hash-ordered sample of `N` fixtures of each label. |
 | `--allow-unfrozen` | Run on fixtures that do not match `corpus.sha256`. |

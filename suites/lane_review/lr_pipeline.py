@@ -46,6 +46,7 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import hashlib
+import json
 import os
 import random
 import re
@@ -66,6 +67,15 @@ if _TOOLS not in sys.path:
 from checkpoint import (  # noqa: E402
     _DEFAULT_SCOPE,
     ReplyCache,
+    _config_fingerprint,
+)
+from provenance import (  # noqa: E402
+    DecodingConfig,
+    apply_ollama_decoding,
+    apply_openai_decoding,
+    degrade_decoding_config,
+    detect_unsupported_decoding_params,
+    make_decoding_config,
 )
 
 if TYPE_CHECKING:
@@ -229,21 +239,132 @@ class _Run:
         }
 
 
-def _make_cached_call(real_call, cache: ReplyCache):
+_FALLBACK_STATUS_CODES = frozenset({400, 422})
+_MAX_DECODING_ATTEMPTS = 3
+
+
+class _DecodingHolder:
+    """Thread-safe holder for the effective DecodingConfig across replay workers."""
+
+    def __init__(self, initial: DecodingConfig) -> None:
+        self._lock = threading.Lock()
+        self._value = initial
+
+    def get(self) -> DecodingConfig:
+        with self._lock:
+            return self._value
+
+    def degrade(self, status_code: int, error_text: str) -> bool:
+        rejected = detect_unsupported_decoding_params(status_code, error_text)
+        if not rejected:
+            return False
+        with self._lock:
+            current = self._value
+            active = {
+                name
+                for name in rejected
+                if (name == "seed" and current.seed_applied)
+                or (name == "temperature" and current.temperature_applied)
+            }
+            if not active:
+                return False
+            summary = f"HTTP {status_code}: {error_text[:200]}"
+            self._value = degrade_decoding_config(current, unsupported_params=active, reason=summary)
+            return True
+
+
+def _apply_decoding_to_config(config: object, decoding: DecodingConfig) -> object:
+    """Apply effective decoding controls to dataclass backend configs that expose them."""
+    if not dataclasses.is_dataclass(config) or isinstance(config, type):
+        return config
+    field_names = {f.name for f in dataclasses.fields(config)}
+    updates: dict[str, object] = {}
+    if "temperature" in field_names:
+        updates["temperature"] = decoding.temperature if decoding.temperature_applied else None
+    if "seed" in field_names:
+        updates["seed"] = decoding.seed if decoding.seed_applied else None
+    return dataclasses.replace(config, **updates) if updates else config
+
+
+def _digest_config(config: object, decoding: DecodingConfig | None) -> object:
+    """Include effective decoding controls in the config passed to ReplyCache.digest."""
+    if decoding is None:
+        return config
+    fp = dict(_config_fingerprint(config))
+    if decoding.temperature_applied:
+        fp["temperature"] = decoding.temperature
+    else:
+        fp.pop("temperature", None)
+    if decoding.seed_applied and decoding.seed is not None:
+        fp["seed"] = decoding.seed
+    else:
+        fp.pop("seed", None)
+    return fp
+
+
+def _inject_httpx_decoding(request, decoding: DecodingConfig):
+    """Return an httpx.Request with decoding controls injected into JSON POST bodies."""
     import httpx
+
+    if request.method.upper() != "POST" or not request.content:
+        return request
+    try:
+        parsed = json.loads(request.content)
+    except (UnicodeDecodeError, ValueError):
+        return request
+    if not isinstance(parsed, dict):
+        return request
+    if request.url.path.endswith(("/api/chat", "/api/generate")):
+        patched = apply_ollama_decoding(parsed, decoding)
+    else:
+        patched = apply_openai_decoding(parsed, decoding)
+    encoded = json.dumps(patched, separators=(",", ":")).encode("utf-8")
+    headers = httpx.Headers(request.headers)
+    headers["content-length"] = str(len(encoded))
+    return httpx.Request(
+        method=request.method,
+        url=request.url,
+        headers=headers,
+        content=encoded,
+        extensions=request.extensions,
+    )
+
+
+def _make_cached_call(
+    real_call,
+    cache: ReplyCache,
+    decoding_holder: _DecodingHolder | None = None,
+):
+    import httpx
+
+    def _invoke_with_fallback(config, messages, cancel_event):
+        for _ in range(_MAX_DECODING_ATTEMPTS):
+            active = decoding_holder.get() if decoding_holder is not None else None
+            call_cfg = _apply_decoding_to_config(config, active) if active is not None else config
+            call_cfg = dataclasses.replace(
+                call_cfg, extra_headers={**call_cfg.extra_headers, **_BATCH_HEADERS}
+            )
+            resp = real_call(call_cfg, messages, cancel_event=cancel_event)
+            if (
+                decoding_holder is not None
+                and resp.status_code in _FALLBACK_STATUS_CODES
+                and decoding_holder.degrade(resp.status_code, resp.text)
+            ):
+                continue
+            return resp, call_cfg
+        return resp, call_cfg
 
     def cached_call(config, messages, cancel_event=None):
         tier = f"{config.backend.value}:{urlparse(config.url).path}"
         run = getattr(_CURRENT, "run", None)
         scope = run.fixture["id"] if run is not None else _DEFAULT_SCOPE
-        digest = cache.digest(tier, messages, config)
+        effective = decoding_holder.get() if decoding_holder is not None else None
+        digest = cache.digest(tier, messages, _digest_config(config, effective))
         key, row = cache.reserve(digest, scope=scope)
         if row is not None and _replayable(row):
             return _replayed(row, config.url)
-        # Replay traffic queues behind live reviews at the gateway.
-        config = dataclasses.replace(config, extra_headers={**config.extra_headers, **_BATCH_HEADERS})
         try:
-            resp = real_call(config, messages, cancel_event=cancel_event)
+            resp, final_cfg = _invoke_with_fallback(config, messages, cancel_event)
         except httpx.RequestError as e:
             _trace(tier, type(e).__name__)
             if row is None and _replayable({"error": type(e).__name__}):
@@ -253,7 +374,7 @@ def _make_cached_call(real_call, cache: ReplyCache):
         # decided in this process and happens again on its own.
         _trace(tier, f"{resp.status_code} {resp.text[:200]}")
         if row is None:
-            cache.put(key, _outcome(resp, config))
+            cache.put(key, _outcome(resp, final_cfg))
         return resp
 
     return cached_call
@@ -284,7 +405,11 @@ def _lookup_run(runs: dict[int, _Run], number: int, lock: threading.Lock | None)
         return runs[number]
 
 
-def _http_isolation_patches(gateway_host: str) -> list[tuple[object, str, object]]:
+def _http_isolation_patches(
+    gateway_host: str,
+    *,
+    decoding_holder: _DecodingHolder | None = None,
+) -> list[tuple[object, str, object]]:
     import httpx
 
     real_send = httpx.Client.send
@@ -292,15 +417,29 @@ def _http_isolation_patches(gateway_host: str) -> list[tuple[object, str, object
     def guarded_send(self, request, *a, **k):
         if request.url.host != gateway_host:
             raise httpx.ConnectError(f"replay: {request.url.host} is offline", request=request)
-        return real_send(self, request, *a, **k)
+        if decoding_holder is None:
+            return real_send(self, request, *a, **k)
+        for _ in range(_MAX_DECODING_ATTEMPTS):
+            outbound = _inject_httpx_decoding(request, decoding_holder.get())
+            resp = real_send(self, outbound, *a, **k)
+            if resp.status_code in _FALLBACK_STATUS_CODES and decoding_holder.degrade(
+                resp.status_code, resp.text
+            ):
+                continue
+            return resp
+        return resp
 
     return [(httpx.Client, "send", guarded_send)]
 
 
-def _llm_cache_patches(cache: ReplyCache) -> list[tuple[object, str, object]]:
+def _llm_cache_patches(
+    cache: ReplyCache,
+    *,
+    decoding_holder: _DecodingHolder | None = None,
+) -> list[tuple[object, str, object]]:
     import llm_client
 
-    cached_call = _make_cached_call(llm_client._call_backend, cache)
+    cached_call = _make_cached_call(llm_client._call_backend, cache, decoding_holder=decoding_holder)
     return [
         (llm_client, "_call_backend", cached_call),
         (llm_client, "_load_poolside_key", lambda: ""),
@@ -391,12 +530,13 @@ def _patched(
     *,
     seed: int = 0,
     runs_lock: threading.Lock | None = None,
+    decoding_holder: _DecodingHolder | None = None,
 ) -> Iterator[None]:
     """Stand the fixtures in for GitHub, keep every other host offline, and
     route model calls through the cache."""
     groups = (
-        _http_isolation_patches(gateway_host),
-        _llm_cache_patches(cache),
+        _http_isolation_patches(gateway_host, decoding_holder=decoding_holder),
+        _llm_cache_patches(cache, decoding_holder=decoding_holder),
         _github_and_store_patches(runs, runs_lock=runs_lock),
         _random_patches(seed),
     )
@@ -524,25 +664,42 @@ def _drive(
     cache_dir: Path,
     workers: int,
     review,
-    seed: int = 0,
+    seed: int | None = 0,
+    decoding: DecodingConfig | None = None,
 ):
     runs: dict[int, _Run] = {}
     runs_lock = threading.Lock()
     host = urlparse(gateway_url).hostname or ""
+    effective_decoding = (
+        decoding if decoding is not None else make_decoding_config(seed=0 if seed is None else seed)
+    )
+    rng_seed = (
+        effective_decoding.seed if effective_decoding.seed is not None else (0 if seed is None else seed)
+    )
+    decoding_holder = _DecodingHolder(effective_decoding)
     with (
         _prepared(grug, gateway_url),
         ReplyCache(cache_dir / "replies.jsonl") as cache,
-        _patched(host, runs, cache, seed=seed, runs_lock=runs_lock),
+        _patched(
+            host,
+            runs,
+            cache,
+            seed=rng_seed,
+            runs_lock=runs_lock,
+            decoding_holder=decoding_holder,
+        ),
         ThreadPoolExecutor(max_workers=workers) as pool,
     ):
         futures = []
         for idx, fixture in enumerate(corpus, start=1):
             pr_number = int(fixture["pr_number"]) if fixture.get("pr_number") is not None else idx
-            run = _Run(pr_number, fixture, seed=seed)
+            run = _Run(pr_number, fixture, seed=rng_seed)
             with runs_lock:
                 runs[pr_number] = run
             futures.append(pool.submit(review, run))
-        return [future.result() for future in futures], cache
+        results = [future.result() for future in futures]
+        cache.decoding = decoding_holder.get()
+        return results, cache
 
 
 def replay_pipeline(
@@ -552,10 +709,11 @@ def replay_pipeline(
     gateway_url: str,
     cache_dir: Path,
     workers: int = 2,
-    seed: int = 0,
+    seed: int | None = 0,
+    decoding: DecodingConfig | None = None,
 ) -> tuple[list[lr_score.Verdict], ReplyCache]:
     """Verdicts of the checkout's full review on every fixture."""
-    return _drive(grug, corpus, gateway_url, cache_dir, workers, _review, seed=seed)
+    return _drive(grug, corpus, gateway_url, cache_dir, workers, _review, seed=seed, decoding=decoding)
 
 
 def replay_reviews(
@@ -565,8 +723,9 @@ def replay_reviews(
     gateway_url: str,
     cache_dir: Path,
     workers: int = 2,
-    seed: int = 0,
+    seed: int | None = 0,
+    decoding: DecodingConfig | None = None,
 ) -> tuple[list[Review], ReplyCache]:
     """The checkout's full review of every fixture, findings and timing kept
     (`replay_pipeline` keeps only rule and severity)."""
-    return _drive(grug, corpus, gateway_url, cache_dir, workers, _review_detail, seed=seed)
+    return _drive(grug, corpus, gateway_url, cache_dir, workers, _review_detail, seed=seed, decoding=decoding)
