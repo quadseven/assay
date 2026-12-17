@@ -491,11 +491,11 @@ class ModelProxy:
                     self._live.add(upstream)
                 try:
                     upstream.settimeout(None)
+                    upstream.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                     client.settimeout(None)
                     upstream.sendall(request_line + b"\r\n" + headers + b"\r\n\r\n")
                     if forward_body:
-                        with memoryview(forward_body) as view:
-                            upstream.sendall(view)
+                        upstream.sendall(forward_body)
                     # No half-close after the request. The first version
                     # sent SHUT_WR here to say "nothing follows", and the
                     # stub server did not mind; Ollama's (Go's net/http)

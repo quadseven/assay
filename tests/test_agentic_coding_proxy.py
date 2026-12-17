@@ -227,21 +227,26 @@ class TestModelProxy(unittest.TestCase):
         self.assertNotIn(b"/api/delete", self.model.requests[0])
 
     def test_split_sendall_skips_empty_body_and_splits_nonempty_body(self):
-        """ModelProxy writes the header block first, skips the body write for
-        zero-length requests, and writes non-empty bodies in a second sendall."""
+        """ModelProxy sets TCP_NODELAY before writing the header block, skips the
+        body write for zero-length requests, and writes non-empty bodies directly
+        in a second sendall."""
         import runner
 
         real_connect = runner.socket.create_connection
-        writes_by_conn: list[list[bytes]] = []
+        events_by_conn: list[list[tuple[str, object]]] = []
 
         class RecordingSocket:
             def __init__(self, sock):
                 self._sock = sock
-                self._writes: list[bytes] = []
-                writes_by_conn.append(self._writes)
+                self._events: list[tuple[str, object]] = []
+                events_by_conn.append(self._events)
+
+            def setsockopt(self, level, optname, value):
+                self._events.append(("setsockopt", (level, optname, value)))
+                return self._sock.setsockopt(level, optname, value)
 
             def sendall(self, data):
-                self._writes.append(bytes(data))
+                self._events.append(("sendall", data))
                 return self._sock.sendall(data)
 
             def __getattr__(self, name):
@@ -263,12 +268,18 @@ class TestModelProxy(unittest.TestCase):
             self.assertEqual(self.request("HEAD /api/hello"), self.model.response)
             self.assertEqual(self.request("POST /v1/messages", b'{"model":"m"}'), self.model.response)
 
-        self.assertEqual(len(writes_by_conn), 2)
-        self.assertEqual(len(writes_by_conn[0]), 1)
-        self.assertTrue(writes_by_conn[0][0].endswith(b"\r\n\r\n"))
-        self.assertEqual(len(writes_by_conn[1]), 2)
-        self.assertTrue(writes_by_conn[1][0].endswith(b"\r\n\r\n"))
-        self.assertEqual(writes_by_conn[1][1], b'{"model":"m"}')
+        nodelay = ("setsockopt", (socket.IPPROTO_TCP, socket.TCP_NODELAY, 1))
+        self.assertEqual(len(events_by_conn), 2)
+        self.assertEqual(len(events_by_conn[0]), 2)
+        self.assertEqual(events_by_conn[0][0], nodelay)
+        self.assertEqual(events_by_conn[0][1][0], "sendall")
+        self.assertTrue(events_by_conn[0][1][1].endswith(b"\r\n\r\n"))
+        self.assertEqual(len(events_by_conn[1]), 3)
+        self.assertEqual(events_by_conn[1][0], nodelay)
+        self.assertEqual(events_by_conn[1][1][0], "sendall")
+        self.assertTrue(events_by_conn[1][1][1].endswith(b"\r\n\r\n"))
+        self.assertEqual(events_by_conn[1][2], ("sendall", b'{"model":"m"}'))
+        self.assertIsInstance(events_by_conn[1][2][1], bytes)
 
     def test_body_exceeding_max_body_is_refused_before_reading_or_forwarding(self):
         """A request declaring Content-Length > MAX_BODY is refused with 403,
