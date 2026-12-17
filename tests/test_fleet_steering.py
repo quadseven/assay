@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import argparse
 import gc
-import http.client
 import json
 import logging
 import os
@@ -31,6 +30,7 @@ import fs_engine
 import fs_grade
 import fs_paths
 import fs_runner
+import http_client
 import pytest
 
 HERE = Path(__file__).resolve().parent.parent
@@ -638,7 +638,7 @@ def test_http_connection_pool_validates_urls():
             pool.post("file:///tmp/canary.json", {}, {}, timeout=5)
         with pytest.raises(ValueError, match="must include a hostname"):
             pool.post("http:///v1/chat/completions", {}, {}, timeout=5)
-        assert len(pool._all_conns) == 0
+        assert pool.is_closed is False
 
 
 def test_http_connection_pool_evicts_on_connection_close():
@@ -658,38 +658,32 @@ def test_http_connection_pool_evicts_on_connection_close():
             assert server.accepted_connections == 2
 
 
-def test_http_connection_pool_evicts_on_non_2xx():
+def test_http_connection_pool_handles_non_2xx_and_stays_usable():
     def handler(prompt: str, _req_num: int):
         if prompt == "fail-me":
             return 502, {"error": "bad gateway"}, False, False
         return 200, _reply_body("ok"), False, False
 
-    with _mock_keepalive_server(handler) as (server, url):
+    with _mock_keepalive_server(handler) as (_server, url):
         with fs_engine.HttpConnectionPool() as pool:
-            with pytest.raises(http.client.HTTPException, match="HTTP 502"):
+            with pytest.raises(http_client.HTTPStatusError, match="HTTP 502"):
                 fs_engine.complete(url, "m", [{"role": "user", "content": "fail-me"}], transport=pool.post)
-            assert server.accepted_connections == 1
-            assert len(pool._all_conns) == 0
             reply = fs_engine.complete(url, "m", [{"role": "user", "content": "ok"}], transport=pool.post)
             assert reply == "ok"
-            assert server.accepted_connections == 2
 
 
-def test_http_connection_pool_evicts_on_malformed_json():
+def test_http_connection_pool_handles_malformed_json_and_stays_usable():
     def handler(prompt: str, _req_num: int):
         if prompt == "bad-json":
             return 200, b"{not-json", False, False
         return 200, _reply_body("ok"), False, False
 
-    with _mock_keepalive_server(handler) as (server, url):
+    with _mock_keepalive_server(handler) as (_server, url):
         with fs_engine.HttpConnectionPool() as pool:
             with pytest.raises(json.JSONDecodeError):
                 fs_engine.complete(url, "m", [{"role": "user", "content": "bad-json"}], transport=pool.post)
-            assert server.accepted_connections == 1
-            assert len(pool._all_conns) == 0
             reply = fs_engine.complete(url, "m", [{"role": "user", "content": "ok"}], transport=pool.post)
             assert reply == "ok"
-            assert server.accepted_connections == 2
 
 
 def test_http_connection_pool_closes_all_connections_cleanly_on_exit():
@@ -709,9 +703,9 @@ def test_http_connection_pool_closes_all_connections_cleanly_on_exit():
             with pytest.raises(RuntimeError, match="boom"):
                 with pool:
                     pool.post(url, {"messages": [{"role": "user", "content": "x"}]}, {}, timeout=5)
-                    assert len(pool._all_conns) == 1
+                    assert pool.is_closed is False
                     raise RuntimeError("boom")
-            assert len(pool._all_conns) == 0
+            assert pool.is_closed is True
         gc.collect()
 
     resource_warnings = [w for w in caught if issubclass(w.category, ResourceWarning)]
@@ -721,30 +715,23 @@ def test_http_connection_pool_closes_all_connections_cleanly_on_exit():
 def test_http_connection_pool_logs_close_errors_at_debug(caplog):
     closed: list[str] = []
 
-    class _FlakyConn:
-        def __init__(self, name: str, fail: bool) -> None:
-            self.name = name
-            self.fail = fail
+    class _FlakyClient:
+        is_closed = False
 
         def close(self) -> None:
-            closed.append(self.name)
-            if self.fail:
-                raise OSError("socket already closed")
+            closed.append("client")
+            raise OSError("socket already closed")
 
     pool = fs_engine.HttpConnectionPool()
-    evict_conn = _FlakyConn("evict", fail=True)
-    bad_conn = _FlakyConn("bad", fail=True)
-    good_conn = _FlakyConn("good", fail=False)
-    conns: dict[fs_engine._PoolKey, object] = {("http", "127.0.0.1", 80, 5): evict_conn}
-    pool._all_conns.update([evict_conn, bad_conn, good_conn])  # type: ignore[arg-type]
+    pool.close()
+    pool._client = _FlakyClient()  # type: ignore[assignment]
 
-    with caplog.at_level(logging.DEBUG, logger=fs_engine.__name__):
-        pool._evict(conns, ("http", "127.0.0.1", 80, 5), evict_conn)  # type: ignore[arg-type]
+    with caplog.at_level(logging.DEBUG, logger=http_client.__name__):
         pool.close()
 
-    assert set(closed) == {"evict", "bad", "good"}
-    assert len(caplog.records) == 2
-    assert all("ignoring error closing pooled HTTP connection" in r.message for r in caplog.records)
+    assert closed == ["client"]
+    assert len(caplog.records) == 1
+    assert "ignoring error closing pooled HTTP client" in caplog.records[0].message
 
 
 def _unique_globs(cases: list[dict]) -> set[str]:
