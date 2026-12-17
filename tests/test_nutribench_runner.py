@@ -616,8 +616,6 @@ def test_local_runners_bound_workers_and_preserve_row_order(monkeypatch, capsys,
         try:
             if enforce_reverse and idx == 0:
                 assert release_first.wait(timeout=5)
-            elif enforce_reverse and idx == 2:
-                release_first.set()
             time.sleep(0.01)
             scale = idx + 1
             body: dict[str, object] = {
@@ -632,6 +630,8 @@ def test_local_runners_bound_workers_and_preserve_row_order(monkeypatch, capsys,
                 completion_order.append(idx)
             return {"response": json.dumps(body)}
         finally:
+            if enforce_reverse and idx == 2:
+                release_first.set()
             with lock:
                 in_flight -= 1
 
