@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import functools
 import json
+import os
 import subprocess
 import threading
 import time
@@ -228,6 +229,79 @@ def test_disk_cache_does_not_persist_on_fetch_error(tmp_path):
     with pytest.raises(gh_client.GitHubError, match="network down"):
         cache.get_or_fetch(key, boom)
     assert cache.read(key) == (False, None)
+
+
+def test_disk_cache_skips_fsync_by_default(tmp_path, monkeypatch):
+    cache = gh_client.DiskCache(tmp_path)
+    fsync_calls: list[int] = []
+    monkeypatch.setattr(gh_client.os, "fsync", fsync_calls.append)
+
+    cache.write(("write", "example/widgets", "1"), {"ok": True})
+    fetched = cache.get_or_fetch(("fetch", "example/widgets", "2"), lambda: {"ok": 2})
+
+    assert fetched == {"ok": 2}
+    assert cache.read(("write", "example/widgets", "1")) == (True, {"ok": True})
+    assert cache.read(("fetch", "example/widgets", "2")) == (True, {"ok": 2})
+    assert fsync_calls == []
+    assert not list(tmp_path.rglob("*.tmp"))
+
+
+def test_disk_cache_write_fsync_opt_in_syncs_before_replace(tmp_path, monkeypatch):
+    cache = gh_client.DiskCache(tmp_path)
+    key = ("durable", "example/widgets", "1")
+    events: list[str] = []
+    real_fsync = os.fsync
+    real_replace = os.replace
+
+    def tracked_fsync(fd: int) -> None:
+        events.append("fsync")
+        real_fsync(fd)
+
+    def tracked_replace(src, dst) -> None:
+        events.append("replace")
+        real_replace(src, dst)
+
+    monkeypatch.setattr(gh_client.os, "fsync", tracked_fsync)
+    monkeypatch.setattr(gh_client.os, "replace", tracked_replace)
+
+    cache.write(key, {"durable": True}, fsync=True)
+
+    assert events == ["fsync", "replace"]
+    assert cache.read(key) == (True, {"durable": True})
+    assert not list(tmp_path.rglob("*.tmp"))
+
+
+def test_disk_cache_write_cleans_up_temp_file_on_failure(tmp_path, monkeypatch):
+    cache = gh_client.DiskCache(tmp_path)
+    key = ("fail", "example/widgets", "1")
+    cache.write(key, {"v": "original"})
+
+    real_fdopen = os.fdopen
+
+    class _FailingHandle:
+        def __init__(self, inner) -> None:
+            self._inner = inner
+
+        def write(self, _data: str) -> int:
+            raise OSError("disk full")
+
+        def __enter__(self) -> _FailingHandle:
+            self._inner.__enter__()
+            return self
+
+        def __exit__(self, exc_type, exc, tb) -> None:
+            self._inner.__exit__(exc_type, exc, tb)
+
+    def failing_fdopen(fd: int, *args, **kwargs) -> _FailingHandle:
+        return _FailingHandle(real_fdopen(fd, *args, **kwargs))
+
+    monkeypatch.setattr(gh_client.os, "fdopen", failing_fdopen)
+
+    with pytest.raises(OSError, match="disk full"):
+        cache.write(key, {"v": "corrupted"})
+
+    assert not list(tmp_path.rglob("*.tmp"))
+    assert cache.read(key) == (True, {"v": "original"})
 
 
 # --- gh_client: transient retry & rate-limit backoff -------------------------
