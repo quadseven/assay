@@ -9,6 +9,7 @@ names, credentials, and private hostnames never appear in cache paths.
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import os
 import re
@@ -233,6 +234,38 @@ def gh_jsonl(
         sleep_fn=sleep_fn,
         semaphore=semaphore,
     )
+
+
+def accepts_semaphore(fn: Callable[..., Any]) -> bool:
+    """Return True when `fn` declares an explicit `semaphore` keyword parameter.
+
+    Handles `functools.partial` wrappers via `inspect.signature`. Bare `**kwargs`
+    catch-all stubs return False because they may silently ignore `semaphore`
+    instead of acquiring it; callers should guard those with `with semaphore:`.
+    """
+    try:
+        param = inspect.signature(fn).parameters.get("semaphore")
+    except (TypeError, ValueError):
+        return False
+    return param is not None and param.kind in (
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        inspect.Parameter.KEYWORD_ONLY,
+    )
+
+
+def call_with_semaphore(
+    fn: Callable[..., R],
+    *args: Any,
+    semaphore: threading.Semaphore | None = None,
+    **kwargs: Any,
+) -> R:
+    """Invoke `fn`, forwarding `semaphore` if accepted or guarding with `with semaphore:`."""
+    if semaphore is None:
+        return fn(*args, **kwargs)
+    if accepts_semaphore(fn):
+        return fn(*args, semaphore=semaphore, **kwargs)
+    with semaphore:
+        return fn(*args, **kwargs)
 
 
 def map_bounded(

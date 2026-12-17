@@ -19,7 +19,6 @@ completion.
 
 from __future__ import annotations
 
-import inspect
 import json
 import re
 import sys
@@ -125,33 +124,12 @@ def _merge_paginated_pages(pages: object, key: str, context: str) -> list[dict]:
     raise GitHubError(f"{context}: unreadable check data")
 
 
-def _accepts_semaphore(fn) -> bool:
-    try:
-        param = inspect.signature(fn).parameters.get("semaphore")
-    except (TypeError, ValueError):
-        return False
-    return param is not None and param.kind in (
-        inspect.Parameter.POSITIONAL_OR_KEYWORD,
-        inspect.Parameter.KEYWORD_ONLY,
-    )
-
-
 def _call_gh(semaphore: threading.Semaphore | None, *args: str) -> str:
-    if semaphore is None:
-        return gh(*args)
-    if _accepts_semaphore(gh):
-        return gh(*args, semaphore=semaphore)
-    with semaphore:
-        return gh(*args)
+    return gh_client.call_with_semaphore(gh, *args, semaphore=semaphore)
 
 
 def _call_gh_json(semaphore: threading.Semaphore | None, *args: str):
-    if semaphore is None:
-        return gh_json(*args)
-    if _accepts_semaphore(gh_json):
-        return gh_json(*args, semaphore=semaphore)
-    with semaphore:
-        return gh_json(*args)
+    return gh_client.call_with_semaphore(gh_json, *args, semaphore=semaphore)
 
 
 def _committer_date(data: dict) -> str | None:

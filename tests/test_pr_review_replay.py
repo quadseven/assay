@@ -11,6 +11,7 @@ import threading
 import time
 import types
 
+import gh_client
 import prr_corpus as corpus
 import prr_replay as replay
 import prr_runner as runner
@@ -1224,10 +1225,10 @@ def test_replay_warm_cache_does_not_block_behind_retrying_cache_miss(tmp_path, m
 def test_replay_legacy_fetchers_without_semaphore_still_bound_concurrency():
     import functools
 
-    assert replay._accepts_semaphore(replay.compare_diff)
-    assert replay._accepts_semaphore(replay.pr_text)
-    assert replay._accepts_semaphore(functools.partial(replay.compare_diff, no_cache=True))
-    assert replay._accepts_semaphore(functools.partial(replay.pr_text, no_cache=True))
+    assert gh_client.accepts_semaphore(replay.compare_diff)
+    assert gh_client.accepts_semaphore(replay.pr_text)
+    assert gh_client.accepts_semaphore(functools.partial(replay.compare_diff, no_cache=True))
+    assert gh_client.accepts_semaphore(functools.partial(replay.pr_text, no_cache=True))
 
     tracker = _ConcurrencyTracker()
 
@@ -1247,8 +1248,8 @@ def test_replay_legacy_fetchers_without_semaphore_still_bound_concurrency():
         finally:
             tracker.exit()
 
-    assert not replay._accepts_semaphore(legacy_diff)
-    assert not replay._accepts_semaphore(legacy_text)
+    assert not gh_client.accepts_semaphore(legacy_diff)
+    assert not gh_client.accepts_semaphore(legacy_text)
 
     cases = [{**_case(f"c{i}"), "pr": i, "head_sha": f"{i}" * 40} for i in range(4)]
     rows = replay.replay(
