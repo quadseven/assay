@@ -8,19 +8,22 @@ It performs no I/O and has no third-party dependencies.
 
 from __future__ import annotations
 
+import concurrent.futures
 import email.utils
 import json
 import math
 import os
 import random
 import re
+import threading
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC
 from typing import TypeVar
 
 _T = TypeVar("_T")
+_R = TypeVar("_R")
 
 # Pass criterion: predicted value within +/-20% of ground truth.
 TOLERANCE: float = 0.20
@@ -137,6 +140,42 @@ def run_with_retry(
             if delay > 0:
                 sleep(delay)
     raise AssertionError("unreachable")  # pragma: no cover
+
+
+def map_bounded_ordered(
+    fn: Callable[[_T], _R],
+    items: Sequence[_T],
+    *,
+    concurrency: int = 1,
+) -> Iterator[_R]:
+    """Map `fn` over `items` with bounded concurrency while yielding in input order.
+
+    Pure-stdlib helper safe for `nutribench_core.py`: runs serially on the
+    calling thread when `concurrency == 1` (without creating a thread pool)
+    and gates concurrent workers with a `threading.Semaphore`.
+    """
+    if concurrency < 1:
+        raise ValueError("concurrency must be >= 1")
+
+    def _iter() -> Iterator[_R]:
+        if not items:
+            return
+        if concurrency == 1:
+            for item in items:
+                yield fn(item)
+            return
+
+        max_workers = max(1, min(concurrency, len(items)))
+        sem = threading.Semaphore(max_workers)
+
+        def _bounded(item: _T) -> _R:
+            with sem:
+                return fn(item)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
+            yield from executor.map(_bounded, items)
+
+    return _iter()
 
 
 _THOUGHT_BLOCK_RE = re.compile(r"<thought>.*?</thought>", re.DOTALL)

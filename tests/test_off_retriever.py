@@ -101,3 +101,64 @@ def test_prompt_line_is_single_line_and_ascii():
     line.encode("ascii")
     assert "5201054000000" in line
     assert "97 kcal" in line
+
+
+def test_search_reuses_pooled_httpx_client_across_repeated_calls(monkeypatch):
+    import httpx
+    import nutribench_http
+    import off_retriever
+
+    nutribench_http.close_http_client()
+    created: list[httpx.Client] = []
+    seen_requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_requests.append(request)
+        return httpx.Response(200, json={"hits": [_raw()]}, request=request)
+
+    real_client = httpx.Client
+
+    def make_client() -> httpx.Client:
+        c = real_client(transport=httpx.MockTransport(handler))
+        created.append(c)
+        return c
+
+    monkeypatch.setattr(nutribench_http.httpx, "Client", make_client)
+    try:
+        first = off_retriever.search("yogurt", k=5)
+        second = off_retriever.search("greek yogurt", k=5)
+    finally:
+        nutribench_http.close_http_client()
+
+    assert len(created) == 1
+    assert len(seen_requests) == 2
+    assert all(req.headers.get("User-Agent") == off_retriever.OFF_USER_AGENT for req in seen_requests)
+    assert len(first) == 1 and first[0].name == "Greek Yogurt"
+    assert len(second) == 1 and second[0].name == "Greek Yogurt"
+
+
+def test_search_retries_transient_failure_and_returns_empty_list(monkeypatch):
+    import httpx
+    import nutribench_http
+    import off_retriever
+
+    nutribench_http.close_http_client()
+    sleeps: list[float] = []
+    attempts = 0
+    monkeypatch.setattr(off_retriever.time, "sleep", sleeps.append)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        raise httpx.ReadTimeout("timed out", request=request)
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    monkeypatch.setattr(off_retriever, "get_http_client", lambda: client)
+    try:
+        result = off_retriever.search("chicken", k=5, retries=2)
+    finally:
+        client.close()
+
+    assert result == []
+    assert attempts == 3
+    assert sleeps == [1.0, 2.0]

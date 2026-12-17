@@ -12,6 +12,7 @@ import http.client
 import json
 
 import fs_engine
+import httpx
 import nutribench_core
 import nutribench_provider
 import nutribench_runner
@@ -105,6 +106,42 @@ def _ollama_ok_bytes(payload: dict) -> bytes:
     return json.dumps({"response": json.dumps(payload)}).encode("utf-8")
 
 
+def _forbid_httpx_client(monkeypatch):
+    def _forbid(*_args, **_kwargs):
+        raise AssertionError("pooled httpx client must not be used for a rejected URL")
+
+    monkeypatch.setattr(nutribench_runner, "get_http_client", _forbid)
+
+
+def _install_fake_httpx_transport(
+    monkeypatch, *, status: int = 200, reason: str = "OK", response_body: bytes
+):
+    records: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        records.append(
+            {
+                "scheme": request.url.scheme,
+                "host": request.url.host,
+                "port": request.url.port,
+                "method": request.method,
+                "target": request.url.raw_path.decode("ascii"),
+                "body": request.content,
+                "headers": dict(request.headers),
+            }
+        )
+        return httpx.Response(
+            status_code=status,
+            content=response_body,
+            extensions={"reason_phrase": reason.encode("ascii")},
+            request=request,
+        )
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    monkeypatch.setattr(nutribench_runner, "get_http_client", lambda: client)
+    return records, client
+
+
 # --- suites/fleet_steering/fs_engine.py ---
 
 
@@ -184,14 +221,14 @@ def test_fs_engine_complete_preserves_injectable_transport(monkeypatch):
 
 @pytest.mark.parametrize(("bad_url", "expected_scheme"), BAD_SCHEME_CASES)
 def test_nutribench_provider_ollama_call_rejects_non_http_schemes(monkeypatch, bad_url, expected_scheme):
-    _forbid_connections(monkeypatch)
+    _forbid_httpx_client(monkeypatch)
     with pytest.raises(ValueError, match=f"got scheme {expected_scheme!r}"):
         nutribench_provider._ollama_call(base_url=bad_url, model="test-model", meal="1 apple")
 
 
 @pytest.mark.parametrize("bad_url", MISSING_HOST_CASES)
 def test_nutribench_provider_ollama_call_rejects_missing_hostname(monkeypatch, bad_url):
-    _forbid_connections(monkeypatch)
+    _forbid_httpx_client(monkeypatch)
     with pytest.raises(ValueError, match="must include a hostname"):
         nutribench_provider._ollama_call(base_url=bad_url, model="test-model", meal="1 apple")
 
@@ -214,11 +251,16 @@ def test_nutribench_provider_call_api_blocks_local_file_canary(tmp_path):
 def test_nutribench_provider_ollama_call_allows_http_and_https(
     monkeypatch, base_url, scheme, host, port, prefix
 ):
-    records = _install_fake_connections(
+    records, client = _install_fake_httpx_transport(
         monkeypatch,
         response_body=_ollama_ok_bytes({"energy": 95, "protein": 0.5, "carb": 25, "fat": 0.3}),
     )
-    text, elapsed = nutribench_provider._ollama_call(base_url=base_url, model="test-model", meal="1 apple")
+    try:
+        text, elapsed = nutribench_provider._ollama_call(
+            base_url=base_url, model="test-model", meal="1 apple"
+        )
+    finally:
+        client.close()
     assert json.loads(text)["energy"] == 95
     assert elapsed >= 0
     assert len(records) == 1
@@ -227,23 +269,24 @@ def test_nutribench_provider_ollama_call_allows_http_and_https(
     assert rec["host"] == host
     assert rec["port"] == port
     assert rec["target"] == f"{prefix}/api/generate"
-    assert rec["closed"] is True
 
 
 def test_nutribench_provider_call_api_returns_error_on_non_2xx(monkeypatch):
     monkeypatch.setattr(nutribench_core.time, "sleep", lambda _: None)
-    records = _install_fake_connections(
+    records, client = _install_fake_httpx_transport(
         monkeypatch, status=500, reason="Internal Server Error", response_body=b"model error"
     )
-    res = nutribench_provider.call_api(
-        "",
-        {"config": {"kind": "ollama", "base_url": "http://localhost:11434", "model": "test-model"}},
-        {"vars": {"meal_description": "1 apple"}},
-    )
+    try:
+        res = nutribench_provider.call_api(
+            "",
+            {"config": {"kind": "ollama", "base_url": "http://localhost:11434", "model": "test-model"}},
+            {"vars": {"meal_description": "1 apple"}},
+        )
+    finally:
+        client.close()
     assert "error" in res
     assert "HTTP 500 Internal Server Error" in res["error"]
     assert len(records) == nutribench_core.DEFAULT_RETRY_POLICY.max_attempts
-    assert all(rec["closed"] is True for rec in records)
 
 
 # --- suites/nutrition/nutribench_runner.py, _cot.py, _rag.py ---
@@ -270,7 +313,7 @@ RUNNER_MODULES = [
 @pytest.mark.parametrize(("bad_url", "expected_scheme"), BAD_SCHEME_CASES)
 def test_nutribench_runners_reject_non_http_schemes(monkeypatch, mod, bad_url, expected_scheme):
     monkeypatch.setattr(mod, "OLLAMA_BASE_URL", bad_url)
-    _forbid_connections(monkeypatch)
+    _forbid_httpx_client(monkeypatch)
     with pytest.raises(ValueError, match=f"got scheme {expected_scheme!r}"):
         _invoke_runner(mod)
 
@@ -279,7 +322,7 @@ def test_nutribench_runners_reject_non_http_schemes(monkeypatch, mod, bad_url, e
 @pytest.mark.parametrize("bad_url", MISSING_HOST_CASES)
 def test_nutribench_runners_reject_missing_hostname(monkeypatch, mod, bad_url):
     monkeypatch.setattr(mod, "OLLAMA_BASE_URL", bad_url)
-    _forbid_connections(monkeypatch)
+    _forbid_httpx_client(monkeypatch)
     with pytest.raises(ValueError, match="must include a hostname"):
         _invoke_runner(mod)
 
@@ -304,9 +347,12 @@ def test_nutribench_runners_allow_http_and_https(monkeypatch, mod, base_url, sch
     if mod is nutribench_runner_cot:
         payload = {"reasoning": "1 apple", **payload}
 
-    records = _install_fake_connections(monkeypatch, response_body=_ollama_ok_bytes(payload))
+    records, client = _install_fake_httpx_transport(monkeypatch, response_body=_ollama_ok_bytes(payload))
     monkeypatch.setattr(mod, "OLLAMA_BASE_URL", base_url)
-    parsed, elapsed, raw = _invoke_runner(mod)
+    try:
+        parsed, elapsed, raw = _invoke_runner(mod)
+    finally:
+        client.close()
     assert parsed == payload
     assert elapsed >= 0
     assert json.loads(raw) == payload
@@ -316,19 +362,20 @@ def test_nutribench_runners_allow_http_and_https(monkeypatch, mod, base_url, sch
     assert rec["host"] == host
     assert rec["port"] == port
     assert rec["target"] == f"{prefix}/api/generate"
-    assert rec["closed"] is True
 
 
 @pytest.mark.parametrize("mod", RUNNER_MODULES)
 def test_nutribench_runners_return_http_error_on_non_2xx(monkeypatch, mod):
     monkeypatch.setattr(nutribench_core.time, "sleep", lambda _: None)
-    records = _install_fake_connections(
+    records, client = _install_fake_httpx_transport(
         monkeypatch, status=503, reason="Service Unavailable", response_body=b"overloaded"
     )
     monkeypatch.setattr(mod, "OLLAMA_BASE_URL", "http://localhost:11434")
-    parsed, elapsed, raw = _invoke_runner(mod)
+    try:
+        parsed, elapsed, raw = _invoke_runner(mod)
+    finally:
+        client.close()
     assert parsed is None
     assert elapsed >= 0
     assert raw.startswith("http_error: HTTP 503 Service Unavailable: overloaded")
     assert len(records) == nutribench_core.DEFAULT_RETRY_POLICY.max_attempts
-    assert all(rec["closed"] is True for rec in records)

@@ -20,10 +20,20 @@ from __future__ import annotations
 
 import dataclasses
 import logging
+import sys
 import time
-import urllib.parse
-import urllib.request
+from pathlib import Path
 from typing import Any
+
+import httpx
+
+# Sibling modules in this suite are imported by bare name, so the
+# suite directory has to be importable when run as a script.
+_HERE = Path(__file__).resolve().parent
+if str(_HERE) not in sys.path:
+    sys.path.insert(0, str(_HERE))
+
+from nutribench_http import get_http_client  # noqa: E402 -- must follow the sys.path insert above
 
 log = logging.getLogger("assay.nutrition.off")
 
@@ -131,16 +141,19 @@ def search(query: str, *, k: int = 20, retries: int = 2) -> list[Product]:
         "page_size": str(k),
         "page": "1",
     }
-    url = f"{OFF_BASE_URL}?{urllib.parse.urlencode(params)}"
-    req = urllib.request.Request(url, headers={"User-Agent": OFF_USER_AGENT})
+    client = get_http_client()
 
     last_err: Exception | None = None
     for attempt in range(retries + 1):
         try:
-            with urllib.request.urlopen(req, timeout=OFF_TIMEOUT) as resp:
-                import json
-
-                data = json.loads(resp.read().decode("utf-8"))
+            resp = client.get(
+                OFF_BASE_URL,
+                params=params,
+                headers={"User-Agent": OFF_USER_AGENT},
+                timeout=OFF_TIMEOUT,
+            )
+            resp.raise_for_status()
+            data = resp.json()
             products: list[Product] = []
             # Search-A-Licious returns under `hits`; v2 returned under `products`.
             # Support both for resilience if endpoint is swapped later.
@@ -151,7 +164,7 @@ def search(query: str, *, k: int = 20, retries: int = 2) -> list[Product]:
                 if len(products) >= k:
                     break
             return products
-        except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError) as e:
+        except (httpx.HTTPError, TimeoutError) as e:
             last_err = e
             if attempt < retries:
                 time.sleep(1.0 * (attempt + 1))

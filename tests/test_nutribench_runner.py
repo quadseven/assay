@@ -7,16 +7,22 @@ number in the README at once.
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import http.client
 import json
 import math
 import re
 import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import duckdb
+import httpx
 import nutribench_core as core
+import nutribench_http
 import nutribench_judge as judge
 import nutribench_runner as runner
 import nutribench_runner_cot as cot_runner
@@ -396,49 +402,35 @@ def test_retry_policy_backoff_jitter_and_retry_after():
 def test_post_json_retries_transient_faults_and_honors_retry_after(monkeypatch, failure_kind, retry_after):
     sleeps: list[float] = []
     monkeypatch.setattr(core.time, "sleep", sleeps.append)
-    attempts: list[dict] = []
+    attempts: list[httpx.Request] = []
 
-    class _FakeResp:
-        def __init__(self, status: int, body: bytes, headers: dict[str, str] | None = None):
-            self.status = status
-            self.reason = "Err" if status >= 400 else "OK"
-            self._body = body
-            self.headers = headers or {}
-
-        def read(self) -> bytes:
-            return self._body
-
-    class _FakeConn:
-        def __init__(self, host, port=None, timeout=None):
-            self.rec = {"closed": False}
-            attempts.append(self.rec)
-
-        def request(self, method, url, body=None, headers=None):
-            if len(attempts) == 1 and failure_kind == "timeout":
-                raise TimeoutError("timed out")
-            if len(attempts) == 1 and failure_kind == "conn_reset":
-                raise ConnectionResetError("connection reset")
-
-        def getresponse(self):
-            if len(attempts) == 1 and isinstance(failure_kind, int):
+    def handler(request: httpx.Request) -> httpx.Response:
+        attempts.append(request)
+        if len(attempts) == 1:
+            if failure_kind == "timeout":
+                raise httpx.ReadTimeout("timed out", request=request)
+            if failure_kind == "conn_reset":
+                raise httpx.ConnectError("connection reset", request=request)
+            if isinstance(failure_kind, int):
                 hdrs = {"Retry-After": retry_after} if retry_after else {}
-                return _FakeResp(failure_kind, b"try again", headers=hdrs)
-            return _FakeResp(200, b'{"response": "ok"}')
+                return httpx.Response(failure_kind, content=b"try again", headers=hdrs, request=request)
+        return httpx.Response(200, json={"response": "ok"}, request=request)
 
-        def close(self):
-            self.rec["closed"] = True
-
-    monkeypatch.setattr(http.client, "HTTPConnection", _FakeConn)
-    out = runner._post_json(
-        "http://localhost:11434/api/generate",
-        {"model": "m"},
-        timeout=5.0,
-        retry_policy=RetryPolicy(max_attempts=3, base_delay_s=0.2, max_delay_s=5.0, jitter_ratio=0.0),
-    )
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    monkeypatch.setattr(runner, "get_http_client", lambda: client)
+    try:
+        out = runner._post_json(
+            "http://localhost:11434/api/generate",
+            {"model": "m"},
+            timeout=5.0,
+            retry_policy=RetryPolicy(max_attempts=3, base_delay_s=0.2, max_delay_s=5.0, jitter_ratio=0.0),
+        )
+        assert client.is_closed is False
+    finally:
+        client.close()
 
     assert out == {"response": "ok"}
     assert len(attempts) == 2
-    assert all(rec["closed"] for rec in attempts)
     assert len(sleeps) == 1
     if retry_after is not None:
         assert sleeps[0] == pytest.approx(float(retry_after))
@@ -452,32 +444,24 @@ def test_post_json_does_not_retry_non_transient_client_errors(monkeypatch, statu
     monkeypatch.setattr(core.time, "sleep", sleeps.append)
     attempts = 0
 
-    class _FakeResp:
-        def __init__(self):
-            self.status = status_code
-            self.reason = "Client Error"
-            self.headers = {"Retry-After": "1"}
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        return httpx.Response(
+            status_code,
+            content=b"bad request",
+            headers={"Retry-After": "1"},
+            request=request,
+        )
 
-        def read(self) -> bytes:
-            return b"bad request"
-
-    class _FakeConn:
-        def __init__(self, host, port=None, timeout=None):
-            nonlocal attempts
-            attempts += 1
-
-        def request(self, method, url, body=None, headers=None):
-            return None
-
-        def getresponse(self):
-            return _FakeResp()
-
-        def close(self):
-            return None
-
-    monkeypatch.setattr(http.client, "HTTPConnection", _FakeConn)
-    with pytest.raises(http.client.HTTPException, match=f"HTTP {status_code}"):
-        runner._post_json("http://localhost:11434/api/generate", {"model": "m"}, timeout=5.0)
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    monkeypatch.setattr(runner, "get_http_client", lambda: client)
+    try:
+        with pytest.raises(http.client.HTTPException, match=f"HTTP {status_code}"):
+            runner._post_json("http://localhost:11434/api/generate", {"model": "m"}, timeout=5.0)
+        assert client.is_closed is False
+    finally:
+        client.close()
 
     assert attempts == 1
     assert sleeps == []
@@ -565,3 +549,265 @@ def test_base_runner_output_refuses_to_write_http_error_into_frozen_slice(monkey
             think=None,
         )
     assert not output.exists()
+
+
+def test_nutribench_core_imports_only_stdlib():
+    core_path = Path(core.__file__)
+    tree = ast.parse(core_path.read_text(encoding="utf-8"), filename=str(core_path))
+    imported: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                imported.add(alias.name.split(".")[0])
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+            imported.add(node.module.split(".")[0])
+    non_stdlib = sorted(imported - sys.stdlib_module_names)
+    assert non_stdlib == [], f"nutribench_core.py imported non-stdlib modules: {non_stdlib}"
+
+
+@pytest.mark.parametrize("mod", [runner, cot_runner, rag_runner], ids=["base", "cot", "rag"])
+@pytest.mark.parametrize("bad_value", ["0", "-1"])
+def test_local_runners_reject_invalid_concurrency(monkeypatch, capsys, mod, bad_value):
+    load_called = False
+
+    def fail_load_split(*_args, **_kwargs):
+        nonlocal load_called
+        load_called = True
+        return []
+
+    monkeypatch.setattr(mod, "load_split", fail_load_split)
+    monkeypatch.setattr(sys, "argv", [f"{mod.__name__}.py", "--concurrency", bad_value])
+
+    with pytest.raises(SystemExit) as exc_info:
+        mod.main()
+
+    assert exc_info.value.code == 2
+    assert "--concurrency" in capsys.readouterr().err
+    assert load_called is False
+
+
+@pytest.mark.parametrize("mod", [runner, cot_runner, rag_runner], ids=["base", "cot", "rag"])
+def test_local_runners_bound_workers_and_preserve_row_order(monkeypatch, capsys, mod):
+    rows = [
+        {
+            "meal_description": f"meal {i}",
+            "energy": 100.0 * (i + 1),
+            "protein": 10.0 * (i + 1),
+            "carb": 20.0 * (i + 1),
+            "fat": 5.0 * (i + 1),
+        }
+        for i in range(6)
+    ]
+    lock = threading.Lock()
+    in_flight = 0
+    max_in_flight = 0
+    completion_order: list[int] = []
+    release_first = threading.Event()
+    enforce_reverse = False
+
+    def fake_post(url, payload, *, headers=None, timeout):
+        nonlocal in_flight, max_in_flight
+        match = re.search(r"meal (\d+)", payload["prompt"])
+        assert match is not None
+        idx = int(match.group(1))
+        with lock:
+            in_flight += 1
+            max_in_flight = max(max_in_flight, in_flight)
+        try:
+            if enforce_reverse and idx == 0:
+                assert release_first.wait(timeout=5)
+            elif enforce_reverse and idx == 2:
+                release_first.set()
+            time.sleep(0.01)
+            scale = idx + 1
+            body: dict[str, object] = {
+                "energy": 100.0 * scale,
+                "protein": 10.0 * scale,
+                "carb": 20.0 * scale,
+                "fat": 5.0 * scale,
+            }
+            if mod is cot_runner:
+                body = {"reasoning": f"row {idx}", **body}
+            with lock:
+                completion_order.append(idx)
+            return {"response": json.dumps(body)}
+        finally:
+            with lock:
+                in_flight -= 1
+
+    monkeypatch.setattr(mod, "_post_json", fake_post)
+    monkeypatch.setattr(mod, "load_split", lambda split, max_rows: rows)
+    if mod is rag_runner:
+        monkeypatch.setattr(mod, "retrieve_for_row", lambda desc: ([], ["meal"]))
+
+    monkeypatch.setattr(
+        sys, "argv", [f"{mod.__name__}.py", "--model", "local-model", "--max-rows", "6", "--concurrency", "1"]
+    )
+    assert mod.main() == 0
+    serial_out = capsys.readouterr().out
+
+    in_flight = 0
+    max_in_flight = 0
+    completion_order.clear()
+    release_first.clear()
+    enforce_reverse = True
+    monkeypatch.setattr(
+        sys, "argv", [f"{mod.__name__}.py", "--model", "local-model", "--max-rows", "6", "--concurrency", "3"]
+    )
+    assert mod.main() == 0
+    concurrent_out = capsys.readouterr().out
+
+    assert 1 < max_in_flight <= 3
+    assert completion_order.index(2) < completion_order.index(0)
+    # Normalize per-row elapsed times when comparing formatted stdout lines.
+    norm = lambda s: re.sub(r"\b\d+\.\d+s\b", "0.0s", s)  # noqa: E731
+    assert norm(concurrent_out) == norm(serial_out)
+
+
+def test_local_threaded_http_server_reuses_connections_and_speeds_up(monkeypatch, capsys):
+    rows = [
+        {"meal_description": f"meal {i}", "energy": 400.0, "protein": 20.0, "carb": 50.0, "fat": 10.0}
+        for i in range(30)
+    ]
+    payload_bytes = json.dumps(
+        {"response": json.dumps({"energy": 400, "protein": 20, "carb": 50, "fat": 10})}
+    ).encode("utf-8")
+
+    class _CountingThreadingHTTPServer(ThreadingHTTPServer):
+        allow_reuse_address = True
+
+        def __init__(self, server_address, RequestHandlerClass):
+            super().__init__(server_address, RequestHandlerClass)
+            self._conn_lock = threading.Lock()
+            self.accepted_connections = 0
+
+        def get_request(self):
+            conn, addr = super().get_request()
+            with self._conn_lock:
+                self.accepted_connections += 1
+            return conn, addr
+
+    class _OllamaStubHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            if length:
+                self.rfile.read(length)
+            time.sleep(0.05)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload_bytes)))
+            self.end_headers()
+            self.wfile.write(payload_bytes)
+
+        def log_message(self, format: str, *args) -> None:
+            return None
+
+    def _run_with_concurrency(concurrency: int) -> tuple[float, int]:
+        nutribench_http.close_http_client()
+        server = _CountingThreadingHTTPServer(("127.0.0.1", 0), _OllamaStubHandler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            monkeypatch.setattr(runner, "OLLAMA_BASE_URL", f"http://127.0.0.1:{port}")
+            monkeypatch.setattr(runner, "load_split", lambda split, max_rows: rows)
+            monkeypatch.setattr(
+                sys,
+                "argv",
+                [
+                    "nutribench_runner.py",
+                    "--model",
+                    "local-model",
+                    "--max-rows",
+                    "30",
+                    "--concurrency",
+                    str(concurrency),
+                ],
+            )
+            t0 = time.perf_counter()
+            rc = runner.main()
+            elapsed = time.perf_counter() - t0
+            assert rc == 0
+            assert "parse rate: 100.0%  (30/30)" in capsys.readouterr().out
+            return elapsed, server.accepted_connections
+        finally:
+            nutribench_http.close_http_client()
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
+
+    elapsed_c1, conns_c1 = _run_with_concurrency(1)
+    elapsed_c4, conns_c4 = _run_with_concurrency(4)
+
+    assert conns_c1 <= 1
+    assert conns_c4 <= 4
+    assert elapsed_c4 < elapsed_c1
+
+
+def test_base_runner_frozen_slice_replay_identical_at_concurrency_1_and_4(monkeypatch, tmp_path, capsys):
+    slice_file = Path(runner.__file__).with_name("eval_prompts_nutribench.csv")
+    out_c1 = tmp_path / "c1.json"
+    out_c4 = tmp_path / "c4.json"
+
+    def fake_post(url, payload, *, headers=None, timeout):
+        # Deterministic per-meal output with staggered sleep so later rows finish earlier under concurrency.
+        meal = payload["prompt"].split("Meal description:\n", 1)[1].split("\n\nReturn", 1)[0]
+        digest = hashlib.sha256(meal.encode("utf-8")).digest()
+        time.sleep((digest[0] % 5) * 0.002)
+        resp = {
+            "energy": 200 + digest[0],
+            "protein": 10 + (digest[1] % 40),
+            "carb": 20 + (digest[2] % 60),
+            "fat": 5 + (digest[3] % 30),
+        }
+        return {"response": json.dumps(resp)}
+
+    monkeypatch.setattr(runner, "_post_json", fake_post)
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "nutribench_runner.py",
+            "--model",
+            "local-model",
+            "--slice-file",
+            str(slice_file),
+            "--output",
+            str(out_c1),
+            "--concurrency",
+            "1",
+        ],
+    )
+    assert runner.main() == 0
+    stdout_c1 = capsys.readouterr().out
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "nutribench_runner.py",
+            "--model",
+            "local-model",
+            "--slice-file",
+            str(slice_file),
+            "--output",
+            str(out_c4),
+            "--concurrency",
+            "4",
+        ],
+    )
+    assert runner.main() == 0
+    stdout_c4 = capsys.readouterr().out
+
+    rec_c1 = json.loads(out_c1.read_text(encoding="utf-8"))
+    rec_c4 = json.loads(out_c4.read_text(encoding="utf-8"))
+    assert rec_c1["corpus_sha256"] == rec_c4["corpus_sha256"]
+    assert [r["response"] for r in rec_c1["responses"]] == [r["response"] for r in rec_c4["responses"]]
+
+    rates_c1 = re.findall(r"^ +(\w+) +([\d.]+%) +MAE=([\d.]+) +MAPE=([\d.]+%)$", stdout_c1, re.MULTILINE)
+    rates_c4 = re.findall(r"^ +(\w+) +([\d.]+%) +MAE=([\d.]+) +MAPE=([\d.]+%)$", stdout_c4, re.MULTILINE)
+    assert len(rates_c1) == 4
+    assert rates_c1 == rates_c4

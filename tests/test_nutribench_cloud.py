@@ -12,6 +12,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import httpx
 import nutribench_core as core
+import nutribench_http
 import nutribench_judge as judge
 import nutribench_provider as provider_mod
 import nutribench_runner as base_runner
@@ -448,6 +449,8 @@ def test_cloud_runner_reexports_core_symbols():
     assert cloud_runner.PROVIDERS is core.PROVIDERS
     assert cloud_runner.TOLERANCE == core.TOLERANCE
     assert cloud_runner.within_tolerance is core.within_tolerance
+    assert cloud_runner.get_http_client is nutribench_http.get_http_client
+    assert cloud_runner.close_http_client is nutribench_http.close_http_client
     assert provider_mod.PROVIDERS is core.PROVIDERS
 
 
@@ -1063,7 +1066,7 @@ def test_cloud_runner_concurrency_one_runs_serially_without_thread_pool(monkeypa
         seen_tids.append(threading.get_ident())
         return {"energy": 100, "protein": 10, "carb": 20, "fat": 5}, 0.1, "stub"
 
-    monkeypatch.setattr(cloud_runner, "ThreadPoolExecutor", forbid_pool)
+    monkeypatch.setattr(core.concurrent.futures, "ThreadPoolExecutor", forbid_pool)
     monkeypatch.setattr(cloud_runner, "cloud_generate", fake_cloud_generate)
     monkeypatch.setattr(cloud_runner.httpx, "Client", lambda *args, **kwargs: _RecordingClient())
     monkeypatch.setenv("OPENAI_API_KEY", "example-auth")
@@ -1108,7 +1111,7 @@ def test_cloud_runner_handles_empty_rows_with_concurrency(monkeypatch, capsys):
     def forbid_pool(*args, **kwargs):
         raise AssertionError("ThreadPoolExecutor must not be created for empty rows")
 
-    monkeypatch.setattr(cloud_runner, "ThreadPoolExecutor", forbid_pool)
+    monkeypatch.setattr(core.concurrent.futures, "ThreadPoolExecutor", forbid_pool)
     monkeypatch.setattr(cloud_runner.httpx, "Client", lambda *args, **kwargs: _RecordingClient())
     monkeypatch.setenv("OPENAI_API_KEY", "example-auth")
     monkeypatch.setattr(cloud_runner, "load_split", lambda split, max_rows: [])

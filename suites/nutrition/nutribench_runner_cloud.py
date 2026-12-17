@@ -32,14 +32,12 @@ Usage:
 from __future__ import annotations
 
 import argparse
-import atexit
 import logging
 import os
 import sys
 import threading
 import time
 from collections.abc import Iterator
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import httpx
@@ -62,6 +60,7 @@ from nutribench_core import (  # noqa: E402 -- must follow the sys.path insert a
     format_axis_value,
     grade_row,
     is_transport_error,
+    map_bounded_ordered,
     parse_json,
     run_with_retry,
     sanitize_meal_description,
@@ -76,38 +75,18 @@ from nutribench_core import (  # noqa: E402 -- re-exported for backward compatib
 from nutribench_core import (  # noqa: E402 -- re-exported for backward compatibility
     within_tolerance as within_tolerance,
 )
+from nutribench_http import (  # noqa: E402 -- re-exported for backward compatibility
+    close_http_client as close_http_client,
+)
+from nutribench_http import (  # noqa: E402 -- re-exported for backward compatibility
+    get_http_client as get_http_client,
+)
 from nutribench_runner import (  # noqa: E402 -- must follow the sys.path insert above
     SPLIT_PATHS,
     load_split,
 )
 
 log = logging.getLogger("assay.nutrition.nutribench_cloud")
-
-_HTTP_CLIENT_LOCK = threading.Lock()
-_HTTP_CLIENT: httpx.Client | None = None
-_HTTP_CLIENT_ATEXIT_REGISTERED = False
-
-
-def get_http_client() -> httpx.Client:
-    """Return a shared persistent httpx.Client for connection pooling."""
-    global _HTTP_CLIENT, _HTTP_CLIENT_ATEXIT_REGISTERED
-    with _HTTP_CLIENT_LOCK:
-        if _HTTP_CLIENT is None or getattr(_HTTP_CLIENT, "is_closed", False):
-            _HTTP_CLIENT = httpx.Client()
-            if not _HTTP_CLIENT_ATEXIT_REGISTERED:
-                atexit.register(close_http_client)
-                _HTTP_CLIENT_ATEXIT_REGISTERED = True
-        return _HTTP_CLIENT
-
-
-def close_http_client() -> None:
-    """Close and clear the shared httpx.Client, if open."""
-    global _HTTP_CLIENT
-    with _HTTP_CLIENT_LOCK:
-        client = _HTTP_CLIENT
-        _HTTP_CLIENT = None
-    if client is not None and not getattr(client, "is_closed", False):
-        client.close()
 
 
 # --- DD LLM Observability (manual instrumentation) ----------------------
@@ -402,8 +381,6 @@ def _iter_row_results(
     client: httpx.Client,
 ) -> Iterator[tuple[dict | None, float, str]]:
     """Evaluate rows serially or via a bounded ThreadPoolExecutor in original row order."""
-    if not rows:
-        return
 
     def _eval_row(row: dict) -> tuple[dict | None, float, str]:
         return cloud_generate(
@@ -415,20 +392,7 @@ def _iter_row_results(
             client=client,
         )
 
-    if concurrency == 1:
-        for row in rows:
-            yield _eval_row(row)
-        return
-
-    max_workers = max(1, min(concurrency, len(rows)))
-    sem = threading.Semaphore(max_workers)
-
-    def _bounded_eval_row(row: dict) -> tuple[dict | None, float, str]:
-        with sem:
-            return _eval_row(row)
-
-    with ThreadPoolExecutor(max_workers=max_workers) as executor:
-        yield from executor.map(_bounded_eval_row, rows)
+    return map_bounded_ordered(_eval_row, rows, concurrency=concurrency)
 
 
 def _record_and_print_row(
