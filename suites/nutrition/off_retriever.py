@@ -21,18 +21,19 @@ from __future__ import annotations
 import dataclasses
 import logging
 import sys
-import time
 from pathlib import Path
 from typing import Any
-
-import httpx
 
 # Sibling modules in this suite are imported by bare name, so the
 # suite directory has to be importable when run as a script.
 _HERE = Path(__file__).resolve().parent
 if str(_HERE) not in sys.path:
     sys.path.insert(0, str(_HERE))
+_TOOLS = str(Path(__file__).resolve().parents[2] / "tools")
+if _TOOLS not in sys.path:
+    sys.path.insert(0, _TOOLS)
 
+from http_client import RetryPolicy, get_json  # noqa: E402 -- must follow the sys.path insert above
 from nutribench_http import get_http_client  # noqa: E402 -- must follow the sys.path insert above
 
 log = logging.getLogger("assay.nutrition.off")
@@ -141,40 +142,38 @@ def search(query: str, *, k: int = 20, retries: int = 2) -> list[Product]:
         "page_size": str(k),
         "page": "1",
     }
-    client = get_http_client()
+    policy = RetryPolicy(
+        max_attempts=max(1, retries + 1),
+        base_delay_s=1.0,
+        max_delay_s=8.0,
+        jitter_ratio=0.0,
+    )
+    try:
+        data = get_json(
+            OFF_BASE_URL,
+            params=params,
+            headers={"User-Agent": OFF_USER_AGENT},
+            timeout=OFF_TIMEOUT,
+            client=get_http_client(),
+            retry_policy=policy,
+        )
+    except Exception as e:
+        log.warning("off_search failed for %r: %s", query, e)
+        return []
 
-    last_err: Exception | None = None
-    for attempt in range(retries + 1):
-        try:
-            resp = client.get(
-                OFF_BASE_URL,
-                params=params,
-                headers={"User-Agent": OFF_USER_AGENT},
-                timeout=OFF_TIMEOUT,
-            )
-            resp.raise_for_status()
-            data = resp.json()
-            products: list[Product] = []
-            # Search-A-Licious returns under `hits`; v2 returned under `products`.
-            # Support both for resilience if endpoint is swapped later.
-            for raw in data.get("hits", []) or data.get("products", []):
-                parsed = _parse_product(raw)
-                if parsed is not None:
-                    products.append(parsed)
-                if len(products) >= k:
-                    break
-            return products
-        except (httpx.HTTPError, TimeoutError) as e:
-            last_err = e
-            if attempt < retries:
-                time.sleep(1.0 * (attempt + 1))
-                continue
-        except Exception as e:
-            log.warning("off_search unexpected error for %r: %s", query, e)
-            return []
-
-    log.warning("off_search exhausted retries for %r: %s", query, last_err)
-    return []
+    if not isinstance(data, dict):
+        log.warning("off_search unexpected payload type for %r: %s", query, type(data).__name__)
+        return []
+    products: list[Product] = []
+    # Search-A-Licious returns under `hits`; v2 returned under `products`.
+    # Support both for resilience if endpoint is swapped later.
+    for raw in data.get("hits", []) or data.get("products", []):
+        parsed = _parse_product(raw)
+        if parsed is not None:
+            products.append(parsed)
+        if len(products) >= k:
+            break
+    return products
 
 
 if __name__ == "__main__":

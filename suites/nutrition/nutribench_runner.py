@@ -42,7 +42,6 @@ from __future__ import annotations
 import argparse
 import csv
 import hashlib
-import http.client
 import io
 import json
 import logging
@@ -50,8 +49,6 @@ import os
 import sys
 import time
 from pathlib import Path
-
-import httpx
 
 # Sibling modules in this suite are imported by bare name, so the
 # suite directory has to be importable when run as a script.
@@ -62,7 +59,7 @@ _TOOLS = str(Path(__file__).resolve().parents[2] / "tools")
 if _TOOLS not in sys.path:
     sys.path.insert(0, _TOOLS)
 
-from http_client import validate_http_url  # noqa: E402 -- must follow the sys.path insert above
+from http_client import post_json, validate_http_url  # noqa: E402 -- must follow the sys.path insert above
 from nutribench_core import (  # noqa: E402 -- must follow the sys.path insert above
     AXES,
     DEFAULT_RETRY_POLICY,
@@ -75,7 +72,6 @@ from nutribench_core import (  # noqa: E402 -- must follow the sys.path insert a
     is_transport_error,
     map_bounded_ordered,
     parse_json,
-    run_with_retry,
 )
 from nutribench_core import (  # noqa: E402 -- re-exported for backward compatibility
     within_tolerance as within_tolerance,
@@ -149,54 +145,6 @@ quantities are not specified, assume typical serving sizes.
 """
 
 
-class _HTTPStatusError(http.client.HTTPException):
-    """Non-2xx HTTP error carrying status code and optional Retry-After header."""
-
-    def __init__(self, message: str, *, status_code: int, retry_after: str | None = None) -> None:
-        super().__init__(message)
-        self.status_code = status_code
-        self.retry_after = retry_after
-
-
-def _extract_retry_after(resp: object) -> str | None:
-    headers = getattr(resp, "headers", None)
-    if headers is not None and hasattr(headers, "get"):
-        return headers.get("Retry-After")
-    getheader = getattr(resp, "getheader", None)
-    if callable(getheader):
-        return getheader("Retry-After")
-    return None
-
-
-def _is_retryable_http_client_error(
-    exc: Exception,
-    policy: RetryPolicy,
-) -> tuple[bool, str | float | int | None]:
-    if isinstance(exc, _HTTPStatusError):
-        if policy.is_retryable_status(exc.status_code):
-            return True, exc.retry_after
-        return False, None
-    if isinstance(exc, httpx.HTTPStatusError):
-        resp = exc.response
-        status_code = getattr(resp, "status_code", None)
-        if policy.is_retryable_status(status_code):
-            return True, _extract_retry_after(resp)
-        return False, None
-    if isinstance(
-        exc,
-        (
-            httpx.TimeoutException,
-            httpx.TransportError,
-            TimeoutError,
-            ConnectionError,
-            OSError,
-            http.client.HTTPException,
-        ),
-    ):
-        return True, None
-    return False, None
-
-
 def _post_json(
     url: str,
     payload: dict,
@@ -212,29 +160,13 @@ def _post_json(
         target = f"{target};{parsed.params}"
     if parsed.query:
         target = f"{target}?{parsed.query}"
-    req_headers = {"Content-Type": "application/json"}
-    if headers:
-        req_headers.update(headers)
-    client = get_http_client()
-
-    def _attempt() -> dict:
-        resp = client.post(url, json=payload, headers=req_headers, timeout=timeout)
-        if not (200 <= resp.status_code < 300):
-            detail = resp.content.decode("utf-8", errors="replace").strip()
-            msg = f"HTTP {resp.status_code} {resp.reason_phrase}".strip()
-            if detail:
-                msg = f"{msg}: {detail[:200]}"
-            raise _HTTPStatusError(
-                msg,
-                status_code=resp.status_code,
-                retry_after=_extract_retry_after(resp),
-            )
-        return resp.json()
-
-    return run_with_retry(
-        _attempt,
-        is_retryable=lambda exc: _is_retryable_http_client_error(exc, retry_policy),
-        policy=retry_policy,
+    return post_json(
+        url,
+        payload,
+        headers=headers,
+        timeout=timeout,
+        client=get_http_client(),
+        retry_policy=retry_policy,
         on_retry=lambda attempt, exc, delay: log.warning(
             "HTTP POST transient error (%s) on attempt %d/%d: %s; retrying in %.2fs",
             target,

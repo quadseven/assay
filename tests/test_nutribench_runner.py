@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import ast
 import hashlib
-import http.client
 import json
 import math
 import re
@@ -20,6 +19,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import duckdb
+import http_client
 import httpx
 import nutribench_core as core
 import nutribench_http
@@ -457,7 +457,7 @@ def test_post_json_does_not_retry_non_transient_client_errors(monkeypatch, statu
     client = httpx.Client(transport=httpx.MockTransport(handler))
     monkeypatch.setattr(runner, "get_http_client", lambda: client)
     try:
-        with pytest.raises(http.client.HTTPException, match=f"HTTP {status_code}"):
+        with pytest.raises(http_client.HTTPStatusError, match=f"HTTP {status_code}"):
             runner._post_json("http://localhost:11434/api/generate", {"model": "m"}, timeout=5.0)
         assert client.is_closed is False
     finally:
@@ -478,9 +478,9 @@ def test_ollama_runners_separate_transport_errors_and_exit_nonzero(monkeypatch, 
     )
     outcomes: list[object] = [
         {"response": passing_payload},
-        http.client.HTTPException("HTTP 503 Service Unavailable"),
+        http_client.HTTPStatusError("HTTP 503 Service Unavailable", status_code=503),
         {"response": passing_payload},
-        http.client.HTTPException("HTTP 429 Too Many Requests"),
+        http_client.HTTPStatusError("HTTP 429 Too Many Requests", status_code=429),
     ]
     it = iter(outcomes)
 
@@ -516,7 +516,7 @@ def test_base_runner_output_refuses_to_write_http_error_into_frozen_slice(monkey
         nonlocal calls
         calls += 1
         if calls == 2:
-            raise http.client.HTTPException("HTTP 503 Service Unavailable")
+            raise http_client.HTTPStatusError("HTTP 503 Service Unavailable", status_code=503)
         return {"response": '{"energy": 290, "protein": 12.33, "carb": 30, "fat": 5}'}
 
     monkeypatch.setattr(runner, "_post_json", fake_post)

@@ -138,6 +138,7 @@ def test_search_reuses_pooled_httpx_client_across_repeated_calls(monkeypatch):
 
 
 def test_search_retries_transient_failure_and_returns_empty_list(monkeypatch):
+    import http_client
     import httpx
     import nutribench_http
     import off_retriever
@@ -145,7 +146,7 @@ def test_search_retries_transient_failure_and_returns_empty_list(monkeypatch):
     nutribench_http.close_http_client()
     sleeps: list[float] = []
     attempts = 0
-    monkeypatch.setattr(off_retriever.time, "sleep", sleeps.append)
+    monkeypatch.setattr(http_client.time, "sleep", sleeps.append)
 
     def handler(request: httpx.Request) -> httpx.Response:
         nonlocal attempts
@@ -162,3 +163,29 @@ def test_search_retries_transient_failure_and_returns_empty_list(monkeypatch):
     assert result == []
     assert attempts == 3
     assert sleeps == [1.0, 2.0]
+
+
+def test_search_does_not_retry_non_retryable_http_status_and_returns_empty_list(monkeypatch):
+    import http_client
+    import httpx
+    import off_retriever
+
+    sleeps: list[float] = []
+    attempts = 0
+    monkeypatch.setattr(http_client.time, "sleep", sleeps.append)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        return httpx.Response(404, content=b"not found", request=request)
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    monkeypatch.setattr(off_retriever, "get_http_client", lambda: client)
+    try:
+        result = off_retriever.search("chicken", k=5, retries=2)
+    finally:
+        client.close()
+
+    assert result == []
+    assert attempts == 1
+    assert sleeps == []
