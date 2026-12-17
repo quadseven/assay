@@ -464,9 +464,15 @@ class ModelProxy:
                 if not chunk:
                     return
                 body += chunk
-            if (why := check_model(body[:length], model=self.model)) is not None:
-                self._refuse(client, why, mismatch=True)
+            checked_model = check_model(body[:length], model=self.model)
+            if isinstance(checked_model, str):
+                self._refuse(client, checked_model, mismatch=True)
                 return
+            if checked_model is not None:
+                forward_body = json.dumps(checked_model, separators=(",", ":")).encode("utf-8")
+                headers = _replace_content_length(headers, len(forward_body))
+            else:
+                forward_body = b""
             with self._lock:
                 if not self._current(attempt):
                     return
@@ -486,7 +492,7 @@ class ModelProxy:
                 try:
                     upstream.settimeout(None)
                     client.settimeout(None)
-                    upstream.sendall(request_line + b"\r\n" + headers + b"\r\n\r\n" + body[:length])
+                    upstream.sendall(request_line + b"\r\n" + headers + b"\r\n\r\n" + forward_body)
                     # No half-close after the request. The first version
                     # sent SHUT_WR here to say "nothing follows", and the
                     # stub server did not mind; Ollama's (Go's net/http)
@@ -629,19 +635,55 @@ def check_request(head: bytes, *, model: str) -> tuple[bytes, bytes, int] | str:
     return lines[0], headers, length
 
 
-def check_model(body: bytes, *, model: str) -> str | None:
-    """None when the body names the model the results are labeled with.
-    A run that measured one model under another's name is worse than no
-    number: the sweep stops on the first mismatch."""
+def _replace_content_length(headers: bytes, length: int) -> bytes:
+    """Replace the Content-Length header value with `length` (preserving header name casing)."""
+    out: list[bytes] = []
+    replaced = False
+    for line in headers.split(b"\r\n"):
+        raw_name, _, _ = line.partition(b":")
+        if raw_name.lower() == b"content-length":
+            out.append(raw_name + b": " + str(length).encode())
+            replaced = True
+        else:
+            out.append(line)
+    if not replaced:
+        out.append(b"Content-Length: " + str(length).encode())
+    return b"\r\n".join(out)
+
+
+def check_model(body: bytes, *, model: str) -> dict[str, object] | str | None:
+    """Return None for an empty body, the validated top-level JSON object when
+    the body names the model the results are labeled with, or an error string
+    otherwise. A run that measured one model under another's name is worse than
+    no number: the sweep stops on the first mismatch."""
     if not body:
         return None
+    top_pairs: list[tuple[str, object]] | None = None
+
+    def _capture_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        nonlocal top_pairs
+        top_pairs = pairs
+        return dict(pairs)
+
     try:
-        asked = json.loads(body).get("model")
-    except (ValueError, AttributeError):
+        parsed = json.loads(body, object_pairs_hook=_capture_pairs)
+    except ValueError:
         return "the request body is not a JSON object"
+    if not isinstance(parsed, dict) or top_pairs is None:
+        return "the request body is not a JSON object"
+    seen: set[str] = set()
+    for key, _ in top_pairs:
+        if key in seen:
+            return f"duplicate top-level JSON key {key!r} in request body"
+        seen.add(key)
+        if key.casefold() == "model" and key != "model":
+            return f"case-variant model key {key!r} is not allowed in request body"
+    asked = parsed.get("model")
+    if not isinstance(asked, str):
+        return f"the request body model field must be a string, got {type(asked).__name__}"
     if asked != model:
         return f"the agent asked for model {asked!r} but the results are labeled {model!r}"
-    return None
+    return parsed
 
 
 # Host interfaces that are not files or sockets, denied by name because the

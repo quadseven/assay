@@ -109,6 +109,74 @@ class TestModelProxy(unittest.TestCase):
         self.assertIn("'m'", self.proxy.mismatched[0])
         self.assertEqual(self.proxy.refused, [], "a mismatch is its own category: it stops the sweep")
 
+    def test_case_variant_and_duplicate_model_keys_are_refused_as_mismatches(self):
+        cases = [
+            ("case_variant_trailing_key", b'{"model":"m","Model":"other","messages":[]}'),
+            ("case_variant_only_key", b'{"MODEL":"m"}'),
+            ("duplicate_model_other_first", b'{"model":"other","model":"m"}'),
+            ("duplicate_model_pinned_first", b'{"model":"m","model":"other"}'),
+            ("duplicate_non_model_top_level_key", b'{"model":"m","messages":[],"messages":[]}'),
+        ]
+        for name, body in cases:
+            with self.subTest(case=name):
+                got = self.request("POST /v1/chat/completions", body)
+                self.assertTrue(got.startswith(b"HTTP/1.1 403 Forbidden\r\n"), f"{name}: {got!r}")
+        self.assertEqual(self.model.requests, [], "ambiguous model payloads must never reach upstream")
+        self.assertEqual(len(self.proxy.mismatched), len(cases))
+        self.assertEqual(self.proxy.refused, [])
+
+    def test_non_object_json_roots_and_non_string_model_values_are_refused(self):
+        cases = [
+            ("json_list", b"[]"),
+            ("json_list_of_object", b'[{"model":"m"}]'),
+            ("json_number", b"123"),
+            ("json_string", b'"m"'),
+            ("json_null", b"null"),
+            ("json_bool", b"true"),
+            ("model_null", b'{"model":null}'),
+            ("model_int", b'{"model":123}'),
+            ("model_list", b'{"model":["m"]}'),
+            ("model_object", b'{"model":{"name":"m"}}'),
+            ("model_bool", b'{"model":true}'),
+            ("model_missing", b'{"messages":[]}'),
+        ]
+        for name, body in cases:
+            with self.subTest(case=name):
+                got = self.request("POST /v1/messages", body)
+                self.assertTrue(got.startswith(b"HTTP/1.1 403 Forbidden\r\n"), f"{name}: {got!r}")
+        self.assertEqual(self.model.requests, [], "invalid model payloads must never reach upstream")
+        self.assertEqual(len(self.proxy.mismatched), len(cases))
+        self.assertEqual(self.proxy.refused, [])
+
+    def test_canonical_json_reserialization_updates_content_length_and_preserves_empty_head(self):
+        padded = b'  { "model" : "m" , "messages" : [ { "role" : "user" , "content" : "hi" } ] , "tools" : [ { "Model" : "nested-ok" } ] }  '
+        canonical = (
+            b'{"model":"m","messages":[{"role":"user","content":"hi"}],"tools":[{"Model":"nested-ok"}]}'
+        )
+        self.assertNotEqual(len(padded), len(canonical))
+
+        got = self.request("POST /v1/chat/completions", padded)
+        self.assertEqual(got, self.model.response)
+        self.assertEqual(len(self.model.requests), 1)
+        head, _, forwarded_body = self.model.requests[0].partition(b"\r\n\r\n")
+        self.assertEqual(forwarded_body, canonical)
+        self.assertIn(f"Content-Length: {len(canonical)}".encode(), head)
+        self.assertNotIn(f"Content-Length: {len(padded)}".encode(), head)
+
+        # Empty-body HEAD /api/hello must continue working without invoking json.dumps.
+        import runner
+
+        with mock.patch.object(
+            runner.json, "dumps", side_effect=AssertionError("json.dumps called on empty body")
+        ):
+            got_head = self.request("HEAD /api/hello")
+        self.assertEqual(got_head, self.model.response)
+        self.assertEqual(len(self.model.requests), 2)
+        self.assertTrue(self.model.requests[1].startswith(b"HEAD /api/hello HTTP/1.1\r\n"))
+        self.assertTrue(self.model.requests[1].endswith(b"\r\n\r\n"))
+        self.assertEqual(self.proxy.mismatched, [])
+        self.assertEqual(self.proxy.refused, [])
+
     def test_a_chunked_or_upgraded_request_is_refused(self):
         got = self.request("POST /v1/messages", b'{"model":"m"}', extra="Transfer-Encoding: chunked\r\n")
         self.assertTrue(got.startswith(b"HTTP/1.1 403 Forbidden\r\n"), got)
