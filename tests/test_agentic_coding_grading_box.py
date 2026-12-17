@@ -660,9 +660,10 @@ class TestGradingBox(unittest.TestCase):
                 task, agent="bash agent.sh", label="m", timeout=60, env={}, proxy=proxy
             )
 
-        self.assertEqual(len(run_calls), 3)
-        self.assertEqual(run_calls[0], ("base", ""))
-        self.assertEqual(set(run_calls[1:]), {("existing", ""), ("hidden", "hidden_test.py")})
+        self.assertEqual(
+            [run_calls[0], *sorted(run_calls[1:])],
+            [("base", ""), ("existing", ""), ("hidden", "hidden_test.py")],
+        )
         self.assertEqual(evidence["baseline"], {"passed": 1, "failed": 0, "skipped": 0, "parsed": True})
         self.assertTrue(outcome.qualifies, outcome.detail)
 
@@ -720,16 +721,15 @@ class TestGradingBox(unittest.TestCase):
                 rc = runner.sweep(args, [task_a, task_b], env={}, proxy=proxy, fingerprint="deadbeef01234567")
 
             self.assertEqual(rc, 0)
-            self.assertEqual([name for name, _, _, _ in captured], ["alpha", "beta"])
-            for _name, baseline, prove_grading, prove_agent in captured:
-                self.assertFalse(prove_grading)
-                self.assertFalse(prove_agent)
-                self.assertIsNotNone(baseline)
-                self.assertTrue(baseline.parsed)
-                self.assertTrue(baseline.green)
-                self.assertEqual(baseline.passed, 1)
-                self.assertEqual(baseline.failed, 0)
-                self.assertEqual(baseline.skipped, 0)
+            expected_baseline = PytestRun(passed=1, failed=0, parsed=True, skipped=0)
+            self.assertTrue(expected_baseline.green)
+            self.assertEqual(
+                captured,
+                [
+                    ("alpha", expected_baseline, False, False),
+                    ("beta", expected_baseline, False, False),
+                ],
+            )
 
             # Corpus drift mid-sweep must still abort with exit code 3.
             with (

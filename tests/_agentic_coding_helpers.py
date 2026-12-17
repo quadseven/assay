@@ -6,8 +6,10 @@ import this module so they avoid running capability probes at import time.
 
 from __future__ import annotations
 
+import errno
 import socket
 import sys
+import threading
 from pathlib import Path
 
 _SUITE_DIR = str(Path(__file__).resolve().parent.parent / "suites" / "agentic_coding")
@@ -25,6 +27,11 @@ import containment_probe  # noqa: E402
 # usable.
 SANDBOX_CAPABILITY = containment_probe.sandbox_capability()
 SOCKET_CAPABILITY = containment_probe.socket_capability()
+
+# Expected socket errors when a peer closes or resets its connection mid-stream.
+_PEER_DISCONNECT_ERRORS = (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)
+# Expected errnos when a listening socket is closed by close() during accept().
+_SHUTDOWN_ACCEPT_ERRNOS = (errno.EBADF, errno.EINVAL, errno.ECONNABORTED)
 
 
 def read_one_request(conn: socket.socket) -> bytes | None:
@@ -69,8 +76,9 @@ class StubModel:
         self.port = self.server.getsockname()[1]
         self.requests: list[bytes] = []
         self.abandoned = 0
+        self.errors: list[OSError] = []
         self.response = response
-        import threading
+        self._stop = threading.Event()
 
         threading.Thread(target=self._serve, daemon=True).start()
 
@@ -80,14 +88,20 @@ class StubModel:
         while True:
             try:
                 conn, _ = self.server.accept()
-            except OSError:
-                return
+            except OSError as exc:
+                if self._stop.is_set() and exc.errno in _SHUTDOWN_ACCEPT_ERRNOS:
+                    return
+                self.errors.append(exc)
+                raise
             with conn:
                 conn.settimeout(5)
                 try:
                     got = read_one_request(conn)
-                except OSError:
+                except _PEER_DISCONNECT_ERRORS:
                     got = None
+                except OSError as exc:
+                    self.errors.append(exc)
+                    raise
                 if got is None:
                     self.abandoned += 1
                     continue
@@ -99,10 +113,14 @@ class StubModel:
                     for piece in (self.response[:8], self.response[8:16], self.response[16:]):
                         conn.sendall(piece)
                         time.sleep(0.02)
-                except OSError:
+                except _PEER_DISCONNECT_ERRORS:
                     self.abandoned += 1
+                except OSError as exc:
+                    self.errors.append(exc)
+                    raise
 
     def close(self):
+        self._stop.set()
         self.server.close()
 
 
@@ -118,8 +136,10 @@ class StallingModel:
         self.server = socket.create_server(("127.0.0.1", 0))
         self.port = self.server.getsockname()[1]
         self.aborted: list[float] = []
+        self.timed_out: list[float] = []
+        self.errors: list[OSError] = []
         self.give_up_at = 10.0
-        import threading
+        self._stop = threading.Event()
 
         threading.Thread(target=self._serve, daemon=True).start()
 
@@ -129,15 +149,21 @@ class StallingModel:
         while True:
             try:
                 conn, _ = self.server.accept()
-            except OSError:
-                return
+            except OSError as exc:
+                if self._stop.is_set() and exc.errno in _SHUTDOWN_ACCEPT_ERRNOS:
+                    return
+                self.errors.append(exc)
+                raise
             with conn:
                 conn.settimeout(5)
                 try:
                     if read_one_request(conn) is None:
                         continue
-                except OSError:
+                except _PEER_DISCONNECT_ERRORS:
                     continue
+                except OSError as exc:
+                    self.errors.append(exc)
+                    raise
                 started = time.monotonic()
                 try:
                     conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n")
@@ -145,11 +171,17 @@ class StallingModel:
                     if not conn.recv(1):
                         self.aborted.append(time.monotonic() - started)
                 except TimeoutError:
-                    pass
-                except OSError:
+                    # Client stayed connected past give_up_at without hanging up
+                    # (an orphaned generation); record separately from aborted.
+                    self.timed_out.append(time.monotonic() - started)
+                except _PEER_DISCONNECT_ERRORS:
                     self.aborted.append(time.monotonic() - started)
+                except OSError as exc:
+                    self.errors.append(exc)
+                    raise
 
     def close(self):
+        self._stop.set()
         self.server.close()
 
 
@@ -172,8 +204,10 @@ def raw_http(port: int, request: bytes, *, timeout: float = 5) -> bytes:
         try:
             while chunk := c.recv(65536):
                 got += chunk
-        except OSError:
-            pass
+        except _PEER_DISCONNECT_ERRORS:
+            # Peer may RST after sending a 403 or closing a pipelined
+            # connection with unread bytes still in its receive buffer.
+            return got
         return got
 
 
@@ -207,8 +241,10 @@ def unix_http(path: str, request: bytes, *, refuse_ok: bool = False, timeout: fl
         try:
             while chunk := c.recv(65536):
                 got += chunk
-        except OSError:
-            pass
+        except _PEER_DISCONNECT_ERRORS:
+            if not got and not refuse_ok:
+                raise
+            return got
         return got
 
 
