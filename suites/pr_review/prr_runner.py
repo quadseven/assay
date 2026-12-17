@@ -54,6 +54,7 @@ if _TOOLS not in sys.path:
 
 import elder_verdict  # noqa: E402
 import gh_client  # noqa: E402
+import provenance  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
 RESULTS = HERE / "results"
@@ -260,7 +261,7 @@ def _make_historical_observer(*, no_cache: bool, gh_workers: int):
     return observe
 
 
-def main(argv: list[str] | None = None) -> int:
+def _parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     mode = ap.add_mutually_exclusive_group(required=True)
     mode.add_argument("--historical", action="store_true")
@@ -290,28 +291,90 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="allow missing cases in --findings mode without failing the run",
     )
+    provenance.add_decoding_args(ap)
+    return ap
+
+
+def _load_findings_observer(findings_path: Path):
+    findings_doc = json.loads(findings_path.read_text(encoding="utf-8"))
+    replay_cases = findings_doc["cases"]
+
+    def observe(raw: dict) -> dict:
+        got = replay_cases.get(raw["id"])
+        if got is None:
+            return {"status": "not-replayed", "findings": []}
+        return {"status": "scored", **got}
+
+    return observe, findings_doc
+
+
+def _build_run_provenance(
+    args: argparse.Namespace,
+    *,
+    mode: str,
+    corpus_digest: str,
+    params: dict[str, object],
+    decoding: provenance.DecodingConfig,
+    findings_doc: dict | None,
+) -> dict[str, object]:
+    src_prov = findings_doc.get("provenance") if isinstance(findings_doc, dict) else None
+    src_models = findings_doc.get("models") if isinstance(findings_doc, dict) else None
+    effective_decoding: provenance.DecodingConfig | dict[str, object] = (
+        src_prov["decoding"]
+        if isinstance(src_prov, dict) and isinstance(src_prov.get("decoding"), dict)
+        else decoding
+    )
+    endpoint_url = (
+        src_prov.get("endpoint")
+        if isinstance(src_prov, dict) and isinstance(src_prov.get("endpoint"), str)
+        else None
+    )
+    if isinstance(src_prov, dict) and isinstance(src_prov.get("model"), str) and src_prov["model"]:
+        model_name = src_prov["model"]
+    else:
+        model_name = "elder-historical" if mode == "historical" else "replay"
+    runner_params: dict[str, object] = {
+        "mode": mode,
+        "grug_sha": args.grug_sha,
+        "params": params,
+        "private": bool(args.private),
+        "allow_partial": bool(args.allow_partial),
+        "gh_workers": args.gh_workers,
+    }
+    if isinstance(src_models, dict):
+        runner_params["models"] = src_models
+    return provenance.build_provenance(
+        suite="pr_review",
+        model=model_name,
+        decoding=effective_decoding,
+        endpoint_url=endpoint_url,
+        corpus_sha256=corpus_digest,
+        runner_params=runner_params,
+    )
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = _parser()
     args = ap.parse_args(argv)
     if args.rescore:
         return rescore(args.rescore)
+    try:
+        decoding = provenance.decoding_config_from_args(args)
+    except ValueError as exc:
+        ap.error(str(exc))
     if args.gh_workers < 1:
         ap.error("--gh-workers must be >= 1")
     if not args.out or not args.grug_sha:
         ap.error("--out and --grug-sha are required to record a run")
     params = {"threshold": args.threshold, "pr_threshold": args.pr_threshold, "slack": args.slack}
 
+    findings_doc: dict | None = None
     if args.historical:
         corpus.verify()
         observe = _make_historical_observer(no_cache=args.no_cache, gh_workers=args.gh_workers)
         workers = args.gh_workers
     else:
-        replay = json.loads(args.findings.read_text(encoding="utf-8"))["cases"]
-
-        def observe(raw: dict) -> dict:
-            got = replay.get(raw["id"])
-            if got is None:
-                return {"status": "not-replayed", "findings": []}
-            return {"status": "scored", **got}
-
+        observe, findings_doc = _load_findings_observer(args.findings)
         workers = 1
 
     public_cases = corpus.load()
@@ -322,16 +385,28 @@ def main(argv: list[str] | None = None) -> int:
         workers=workers,
         allow_partial=args.allow_partial,
     )
-    out = {
+    mode_name = "historical" if args.historical else "replay"
+    corpus_digest = corpus.fingerprint()
+    out: dict[str, object] = {
         "suite": "pr_review",
-        "mode": "historical" if args.historical else "replay",
+        "mode": mode_name,
         "date": datetime.now(UTC).strftime("%Y-%m-%d"),
         "grug_sha": args.grug_sha,
-        "corpus_sha256": corpus.fingerprint(),
+        "corpus_sha256": corpus_digest,
         "params": params,
+        "provenance": _build_run_provenance(
+            args,
+            mode=mode_name,
+            corpus_digest=corpus_digest,
+            params=params,
+            decoding=decoding,
+            findings_doc=findings_doc,
+        ),
         "summary": {"public": summary_block(results)},
         "cases": records,
     }
+    if isinstance(findings_doc, dict) and isinstance(findings_doc.get("models"), dict):
+        out["models"] = findings_doc["models"]
     if args.private and corpus.PRIVATE_CASES.exists():
         p_records, p_results, p_errors = run(
             corpus.load(corpus.PRIVATE_CASES),

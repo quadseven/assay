@@ -34,6 +34,7 @@ if _TOOLS not in sys.path:
 
 import corpus_hash  # noqa: E402
 import lr_score  # noqa: E402
+import provenance  # noqa: E402
 
 CorpusDrift = corpus_hash.CorpusDrift
 
@@ -209,7 +210,12 @@ def _report(name: str, s: lr_score.Score) -> str:
     return "\n".join(lines)
 
 
-def _replay_checkout(grug: Path, corpus: list[dict]) -> tuple[list[lr_score.Verdict], str]:
+def _replay_checkout(
+    grug: Path,
+    corpus: list[dict],
+    *,
+    meta: dict | None = None,
+) -> tuple[list[lr_score.Verdict], str]:
     """Verdicts from a grug checkout, and a source name carrying its
     commit, never its local path (a path names a user)."""
     sys.path.insert(0, str(grug.resolve() / "services" / "_shared"))
@@ -220,28 +226,47 @@ def _replay_checkout(grug: Path, corpus: list[dict]) -> tuple[list[lr_score.Verd
         text=True,
         check=False,
     ).stdout.strip()
+    if meta is not None:
+        meta["grug_sha"] = sha or None
     return verdicts, f"deterministic replay of grug {sha or 'unknown'}"
 
 
-def _replay_pipeline(args, corpus: list[dict]) -> tuple[list[lr_score.Verdict], str]:
-    """Verdicts of the checkout's whole review; the source names the
-    commit and the models that answered, never a host or path."""
+def _call_replay_pipeline(args, corpus: list[dict], decoding: provenance.DecodingConfig):
     import lr_pipeline
 
-    verdicts, cache = lr_pipeline.replay_pipeline(
-        args.grug,
-        corpus,
-        gateway_url=os.environ["LR_GATEWAY_URL"],
-        cache_dir=args.cache or lr_pipeline.DEFAULT_CACHE,
-        workers=args.workers,
-        seed=args.seed,
-    )
+    kwargs: dict[str, object] = {
+        "gateway_url": os.environ["LR_GATEWAY_URL"],
+        "cache_dir": args.cache or lr_pipeline.DEFAULT_CACHE,
+        "workers": args.workers,
+        "seed": args.seed,
+    }
+    params = inspect.signature(lr_pipeline.replay_pipeline).parameters
+    if "decoding" in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        kwargs["decoding"] = decoding
+    return lr_pipeline.replay_pipeline(args.grug, corpus, **kwargs)
+
+
+def _replay_pipeline(
+    args,
+    corpus: list[dict],
+    *,
+    meta: dict | None = None,
+) -> tuple[list[lr_score.Verdict], str]:
+    """Verdicts of the checkout's whole review; the source names the
+    commit and the models that answered, never a host or path."""
+    decoding = provenance.decoding_config_from_args(args)
+    verdicts, cache = _call_replay_pipeline(args, corpus, decoding)
     sha = subprocess.run(
         ["git", "-C", str(args.grug), "rev-parse", "--short=8", "HEAD"],
         capture_output=True,
         text=True,
         check=False,
     ).stdout.strip()
+    model_counts = dict(sorted(cache.models.items())) if getattr(cache, "models", None) is not None else {}
+    if meta is not None:
+        meta["models"] = model_counts
+        meta["grug_sha"] = sha or None
+        meta["decoding"] = getattr(cache, "decoding", decoding)
     models = ", ".join(f"{m} {n}" for m, n in cache.models.most_common(4))
     print(f"model replies: {cache.hits} cached, {cache.misses} new; {models}")
     return verdicts, f"full pipeline replay of grug {sha or 'unknown'}"
@@ -262,6 +287,8 @@ def _write(
     verdicts: list[lr_score.Verdict],
     *,
     elder_live: dict[str, dict | None] | None = None,
+    models: dict[str, int] | None = None,
+    provenance_data: dict | None = None,
 ) -> None:
     """Persist aggregate score and full per-fixture verdict inputs for offline re-scoring."""
     rows = []
@@ -279,8 +306,13 @@ def _write(
         if elder_live is not None and v.fixture_id in elder_live:
             row["elder_live"] = elder_live[v.fixture_id]
         rows.append(row)
+    payload: dict[str, object] = {"source": name, "score": s.as_dict(), "verdicts": rows}
+    if models is not None:
+        payload["models"] = dict(models)
+    if provenance_data is not None:
+        payload["provenance"] = provenance_data
     out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(json.dumps({"source": name, "score": s.as_dict(), "verdicts": rows}, indent=1) + "\n")
+    out.write_text(json.dumps(payload, indent=1) + "\n")
 
 
 def _parse_findings(idx: int, raw: object) -> tuple[tuple[str, str], ...]:
@@ -426,7 +458,7 @@ def _parser() -> argparse.ArgumentParser:
         "--cache", type=Path, default=None, help="model reply cache dir (default .cache/lane_review)"
     )
     ap.add_argument("--workers", type=int, default=2, help="--pipeline: fixtures reviewed at once")
-    ap.add_argument("--seed", type=int, default=0, help="--pipeline: deterministic replay seed")
+    provenance.add_decoding_args(ap)
     ap.add_argument("--only", help="comma-separated fixture ids to replay")
     ap.add_argument("--sample", type=int, help="replay a fixed sample of N fixtures of each label")
     ap.add_argument(
@@ -457,6 +489,11 @@ def _check(ap: argparse.ArgumentParser, args: argparse.Namespace) -> None:
         ]
         if bad:
             ap.error(f"--rescore cannot be combined with {', '.join(bad)}")
+        return
+    try:
+        provenance.decoding_config_from_args(args)
+    except ValueError as exc:
+        ap.error(str(exc))
 
 
 def _selected(args: argparse.Namespace) -> list[dict]:
@@ -467,18 +504,63 @@ def _selected(args: argparse.Namespace) -> list[dict]:
     return sample(corpus, args.sample) if args.sample else corpus
 
 
-def _verdicts(args: argparse.Namespace, corpus: list[dict]) -> tuple[list[lr_score.Verdict], str]:
+def _verdicts(
+    args: argparse.Namespace,
+    corpus: list[dict],
+    *,
+    meta: dict | None = None,
+) -> tuple[list[lr_score.Verdict], str]:
     if args.live:
         verdicts, name = [lr_score.live_verdict(f) for f in corpus], "Elder at merge (recorded check run)"
     elif args.pipeline:
-        verdicts, name = _replay_pipeline(args, corpus)
+        verdicts, name = _replay_pipeline(args, corpus, meta=meta)
     else:
-        verdicts, name = _replay_checkout(args.grug, corpus)
+        verdicts, name = _replay_checkout(args.grug, corpus, meta=meta)
     if args.corpus.resolve() != CORPUS.resolve():
         name += f" on {args.corpus.name}"
     if args.sample:
         name += f", fixed sample of {args.sample} per label"
     return verdicts, name
+
+
+def _primary_model(args: argparse.Namespace, models: dict[str, int] | None) -> str:
+    if args.live:
+        return "elder-live"
+    if not args.pipeline:
+        return "deterministic"
+    if models:
+        return max(models.items(), key=lambda kv: (kv[1], kv[0]))[0]
+    return "pipeline"
+
+
+def _build_run_provenance(args: argparse.Namespace, meta: dict) -> dict[str, object]:
+    mode = "live" if args.live else ("pipeline" if args.pipeline else "deterministic")
+    models = meta.get("models")
+    decoding = meta.get("decoding") or provenance.decoding_config_from_args(args)
+    endpoint_url = os.environ.get("LR_GATEWAY_URL") if args.pipeline else None
+    corpus_digest = (
+        fingerprint(args.corpus.resolve().parent)
+        if args.corpus.resolve().parent.is_dir()
+        else provenance.sha256_file(args.corpus)
+    )
+    runner_params: dict[str, object] = {
+        "mode": mode,
+        "grug_sha": meta.get("grug_sha"),
+        "workers": args.workers,
+        "sample": args.sample,
+        "only": sorted(args.only.split(",")) if args.only else None,
+        "allow_unfrozen": bool(args.allow_unfrozen),
+    }
+    if models is not None:
+        runner_params["models"] = models
+    return provenance.build_provenance(
+        suite="lane_review",
+        model=_primary_model(args, models),
+        decoding=decoding,
+        endpoint_url=endpoint_url,
+        corpus_sha256=corpus_digest,
+        runner_params=runner_params,
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -493,14 +575,23 @@ def main(argv: list[str] | None = None) -> int:
         print(f"{exc} (pass --allow-unfrozen to run anyway)", file=sys.stderr)
         return 2
     selected = _selected(args)
-    verdicts, name = _verdicts(args, selected)
+    meta: dict = {}
+    verdicts, name = _verdicts(args, selected, meta=meta)
     s = lr_score.score(verdicts)
     print(_report(name, s))
     if args.show:
         _show(verdicts, args.show)
     if args.out:
         elder_live = {f["id"]: f.get("elder_live") for f in selected} if args.live else None
-        _write(args.out, name, s, verdicts, elder_live=elder_live)
+        _write(
+            args.out,
+            name,
+            s,
+            verdicts,
+            elder_live=elder_live,
+            models=meta.get("models"),
+            provenance_data=_build_run_provenance(args, meta),
+        )
     return 0
 
 

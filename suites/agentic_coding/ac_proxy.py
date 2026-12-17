@@ -6,8 +6,20 @@ import json
 import re
 import select
 import socket
+import sys
 import threading
 from pathlib import Path
+
+_TOOLS = str(Path(__file__).resolve().parents[2] / "tools")
+if _TOOLS not in sys.path:
+    sys.path.insert(0, _TOOLS)
+
+from provenance import (  # noqa: E402
+    DecodingConfig,
+    apply_openai_decoding,
+    degrade_decoding_config,
+    detect_unsupported_decoding_params,
+)
 
 # What a coding agent needs from a model server, and nothing else. Claude
 # Code sends `POST /v1/messages` (with `?beta=true`), `POST
@@ -25,6 +37,15 @@ ALLOWED_REQUESTS = frozenset(
         ("HEAD", "/api/hello"),
     }
 )
+_GENERATION_REQUESTS = frozenset(
+    {
+        ("POST", "/v1/messages"),
+        ("POST", "/v1/chat/completions"),
+    }
+)
+_FALLBACK_STATUS_CODES = frozenset({400, 422})
+_MAX_ERROR_BODY = 64 * 1024
+_MAX_DECODING_ATTEMPTS = 3
 MAX_HEAD = 64 * 1024
 MAX_BODY = 64 * 1024 * 1024
 # Inside a Linux network namespace the agent talks to a relay on this loopback
@@ -111,6 +132,51 @@ def _read_request_body(client: socket.socket, rest: bytes, length: int) -> bytea
     return body
 
 
+def _parse_response_status(raw_head: bytes) -> int | None:
+    """Extract the 3-digit HTTP status code from a response head, or None."""
+    status_line = raw_head.split(b"\r\n", 1)[0]
+    parts = status_line.split(b" ", 2)
+    if len(parts) < 2 or not parts[0].startswith(b"HTTP/"):
+        return None
+    if len(parts[1]) == 3 and parts[1].isdigit():
+        return int(parts[1])
+    return None
+
+
+def _read_upstream_head(upstream: socket.socket) -> tuple[bytes, bool]:
+    """Read upstream HTTP response bytes until `\\r\\n\\r\\n`, EOF, or MAX_HEAD."""
+    buf = b""
+    while b"\r\n\r\n" not in buf:
+        chunk = upstream.recv(65536)
+        if not chunk:
+            return buf, False
+        buf += chunk
+        if len(buf) > MAX_HEAD:
+            return buf, b"\r\n\r\n" in buf
+    return buf, True
+
+
+def _read_error_tail(upstream: socket.socket, initial: bytes) -> bytes:
+    """Read the rest of a short HTTP 400/422 error body up to _MAX_ERROR_BODY."""
+    body = bytearray(initial)
+    while len(body) < _MAX_ERROR_BODY:
+        chunk = upstream.recv(min(65536, _MAX_ERROR_BODY - len(body)))
+        if not chunk:
+            break
+        body.extend(chunk)
+    return bytes(body)
+
+
+def _is_generation_request(request_line: bytes) -> bool:
+    """Return True when the HTTP request line targets a text-generation endpoint."""
+    parts = request_line.split(b" ")
+    if len(parts) < 2:
+        return False
+    method = parts[0].decode(errors="replace")
+    path = parts[1].decode(errors="replace").partition("?")[0]
+    return (method, path) in _GENERATION_REQUESTS
+
+
 class ModelProxy:
     """The one way out of the box: an HTTP proxy to the model endpoint that
     forwards inference requests for the model under test and refuses
@@ -142,9 +208,17 @@ class ModelProxy:
     # still alive after it is stuck, not slow
     JOIN_S = 30.0
 
-    def __init__(self, host: str, port: int, *, model: str) -> None:
+    def __init__(
+        self,
+        host: str,
+        port: int,
+        *,
+        model: str,
+        decoding: DecodingConfig | None = None,
+    ) -> None:
         self.upstream = (host, port)
         self.model = model
+        self._decoding: DecodingConfig | None = decoding
         self.refused: list[str] = []
         self.mismatched: list[str] = []
         self.upstream_errors: list[str] = []
@@ -173,6 +247,33 @@ class ModelProxy:
         self.socket_path: str | None = None
         self.port: int = RELAY_PORT
         self._ports_used: set[int] = set()
+
+    @property
+    def decoding(self) -> DecodingConfig | None:
+        """Return the current effective decoding configuration for proxied calls."""
+        with self._lock:
+            return self._decoding
+
+    def _degrade_decoding(self, status_code: int, body_text: str) -> bool:
+        """Degrade active decoding settings when upstream rejects seed or temperature."""
+        rejected = detect_unsupported_decoding_params(status_code, body_text)
+        if not rejected:
+            return False
+        with self._lock:
+            current = self._decoding
+            if current is None:
+                return False
+            active = {
+                name
+                for name in rejected
+                if (name == "seed" and current.seed_applied)
+                or (name == "temperature" and current.temperature_applied)
+            }
+            if not active:
+                return False
+            summary = f"HTTP {status_code}: {body_text[:200]}"
+            self._decoding = degrade_decoding_config(current, unsupported_params=active, reason=summary)
+            return True
 
     def listen_tcp(self) -> None:
         """A loopback port this proxy has never listened on. The port is the
@@ -291,11 +392,13 @@ class ModelProxy:
         one has begun."""
         return not self._closed and self._attempt == attempt
 
-    def _read_and_validate_request(self, client: socket.socket) -> tuple[bytes, bytes, bytes] | None:
+    def _read_and_validate_request(
+        self, client: socket.socket
+    ) -> tuple[bytes, bytes, dict[str, object] | None, bool] | None:
         """Read and validate one HTTP request from `client`.
 
-        Returns `(request_line, headers, forward_body)` ready to send upstream,
-        or `None` if the request was incomplete or refused.
+        Returns `(request_line, headers, checked_model, is_generation)` ready
+        to send upstream, or `None` if the request was incomplete or refused.
         """
         head_parts = _read_request_head(client)
         if head_parts is None:
@@ -316,12 +419,27 @@ class ModelProxy:
         if isinstance(checked_model, str):
             self._refuse(client, checked_model, mismatch=True)
             return None
-        if checked_model is not None:
-            forward_body = json.dumps(checked_model, separators=(",", ":")).encode("utf-8")
-            headers = _replace_content_length(headers, len(forward_body))
-        else:
-            forward_body = b""
-        return request_line, headers, forward_body
+        return request_line, headers, checked_model, _is_generation_request(request_line)
+
+    def _open_upstream(self, client: socket.socket, attempt: int) -> socket.socket | None:
+        """Open and register an upstream TCP connection for `attempt`."""
+        with self._lock:
+            if not self._current(attempt):
+                return None
+        try:
+            upstream = socket.create_connection(self.upstream, timeout=30)
+        except OSError as exc:
+            self._bad_gateway(client, attempt, f"the model endpoint refused the connection: {exc}")
+            return None
+        with self._lock:
+            # the attempt may have closed during the connect, and
+            # the next one begun: the request is then never written,
+            # and the server sees a connection with nothing on it
+            if not self._current(attempt):
+                upstream.close()
+                return None
+            self._live.add(upstream)
+        return upstream
 
     def _forward_to_upstream(
         self,
@@ -333,22 +451,10 @@ class ModelProxy:
     ) -> None:
         """Open an upstream connection for `attempt`, send the validated request,
         and relay the response back to `client`."""
-        with self._lock:
-            if not self._current(attempt):
-                return
-        try:
-            upstream = socket.create_connection(self.upstream, timeout=30)
-        except OSError as exc:
-            self._bad_gateway(client, attempt, f"the model endpoint refused the connection: {exc}")
+        upstream = self._open_upstream(client, attempt)
+        if upstream is None:
             return
         with upstream:
-            with self._lock:
-                # the attempt may have closed during the connect, and
-                # the next one begun: the request is then never written,
-                # and the server sees a connection with nothing on it
-                if not self._current(attempt):
-                    return
-                self._live.add(upstream)
             try:
                 upstream.settimeout(None)
                 upstream.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
@@ -370,13 +476,67 @@ class ModelProxy:
                 with self._lock:
                     self._live.discard(upstream)
 
+    def _forward_generation_once(
+        self,
+        client: socket.socket,
+        attempt: int,
+        request_line: bytes,
+        headers: bytes,
+        body_obj: dict[str, object],
+        decoding: DecodingConfig,
+    ) -> bool:
+        """Send one decoding-pinned generation request; return True to retry after fallback."""
+        pinned = apply_openai_decoding(body_obj, decoding)
+        forward_body = json.dumps(pinned, separators=(",", ":")).encode("utf-8")
+        pinned_headers = _replace_content_length(headers, len(forward_body))
+        upstream = self._open_upstream(client, attempt)
+        if upstream is None:
+            return False
+        with upstream:
+            try:
+                upstream.settimeout(None)
+                upstream.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                client.settimeout(None)
+                upstream.sendall(request_line + b"\r\n" + pinned_headers + b"\r\n\r\n")
+                upstream.sendall(forward_body)
+                buf, has_sep = _read_upstream_head(upstream)
+                raw_head, _, remainder = buf.partition(b"\r\n\r\n")
+                status = _parse_response_status(raw_head) if has_sep else None
+                if status in _FALLBACK_STATUS_CODES:
+                    err_body = _read_error_tail(upstream, remainder)
+                    if self._degrade_decoding(status, err_body.decode("utf-8", errors="replace")):
+                        return True
+                    client.sendall(raw_head + b"\r\n\r\n" + err_body)
+                    return False
+                if buf:
+                    client.sendall(buf)
+                if has_sep:
+                    _relay(upstream, client)
+                return False
+            finally:
+                with self._lock:
+                    self._live.discard(upstream)
+
     def _handle(self, client: socket.socket, attempt: int) -> None:
         try:
             client.settimeout(120)
             validated = self._read_and_validate_request(client)
             if validated is None:
                 return
-            request_line, headers, forward_body = validated
+            request_line, headers, checked_model, is_generation = validated
+            if is_generation and checked_model is not None and self.decoding is not None:
+                for _ in range(_MAX_DECODING_ATTEMPTS):
+                    current = self.decoding
+                    if current is None or not self._forward_generation_once(
+                        client, attempt, request_line, headers, checked_model, current
+                    ):
+                        break
+                return
+            if checked_model is not None:
+                forward_body = json.dumps(checked_model, separators=(",", ":")).encode("utf-8")
+                headers = _replace_content_length(headers, len(forward_body))
+            else:
+                forward_body = b""
             self._forward_to_upstream(client, attempt, request_line, headers, forward_body)
         except OSError:
             pass

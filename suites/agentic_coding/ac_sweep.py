@@ -25,6 +25,7 @@ import grade as ac_grade  # noqa: E402
 from ac_proxy import ModelProxy, ProxyBusy  # noqa: E402
 from checkpoint import CheckpointError, RunCheckpoint  # noqa: E402
 from grade import Outcome, PytestRun  # noqa: E402
+from provenance import DecodingConfig, degrade_decoding_config  # noqa: E402
 
 _REQUIRED_RESULT_BOOL_KEYS = ("qualifies", "solved", "in_scope", "regressed", "contained")
 
@@ -69,12 +70,42 @@ def _validate_checkpoint_result(task_name: str, result: object, *, path: Path) -
 
 
 def _create_worker_proxy(
-    worker_id: int, *, host: str, port: int, model: str, proxy_dir: Path | None
+    worker_id: int,
+    *,
+    host: str,
+    port: int,
+    model: str,
+    proxy_dir: Path | None,
+    decoding: DecodingConfig | None = None,
 ) -> ModelProxy:
-    worker_proxy = ModelProxy(host, port, model=model)
+    worker_proxy = ModelProxy(host, port, model=model, decoding=decoding)
     if sys.platform != "darwin" and proxy_dir is not None:
         worker_proxy.listen_unix(proxy_dir / f"worker-{worker_id}.sock")
     return worker_proxy
+
+
+def _merge_effective_decoding(base: DecodingConfig, proxies: list[ModelProxy]) -> DecodingConfig:
+    """Combine any provider-fallback degradations observed across worker proxies."""
+    effective = base
+    for proxy in proxies:
+        observed = getattr(proxy, "decoding", None)
+        if observed is None:
+            continue
+        dropped = {
+            name
+            for name, applied in (
+                ("seed", observed.seed_applied),
+                ("temperature", observed.temperature_applied),
+            )
+            if not applied and getattr(effective, f"{name}_applied")
+        }
+        if dropped:
+            effective = degrade_decoding_config(
+                effective,
+                unsupported_params=dropped,
+                reason=observed.reason or "provider rejected decoding parameter",
+            )
+    return effective
 
 
 def _close_proxy_quietly(proxy: ModelProxy) -> None:
@@ -285,20 +316,21 @@ def _write_sweep_results(
     task_filter: list[str] | None,
     tasks: list[dict],
     results: list[dict],
+    provenance_data: dict | None = None,
 ) -> None:
     out_path = Path(out)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    payload = json.dumps(
-        {
-            "model": label,
-            "corpus": fingerprint,
-            "task_filter": list(task_filter) if task_filter else None,
-            "tasks_run": [t["name"] for t in tasks],
-            "summary": _build_sweep_summary(results),
-            "results": results,
-        },
-        indent=2,
-    )
+    record: dict[str, object] = {
+        "model": label,
+        "corpus": fingerprint,
+        "task_filter": list(task_filter) if task_filter else None,
+        "tasks_run": [t["name"] for t in tasks],
+        "summary": _build_sweep_summary(results),
+        "results": results,
+    }
+    if provenance_data is not None:
+        record["provenance"] = provenance_data
+    payload = json.dumps(record, indent=2)
     tmp_path: Path | None = None
     try:
         with tempfile.NamedTemporaryFile(
@@ -327,6 +359,7 @@ def _prepare_sweep_proxies(
     proxy: ModelProxy | None,
     proxy_factory: Callable[[int], ModelProxy] | None,
     proxy_dir: Path | None,
+    decoding: DecodingConfig | None = None,
 ) -> tuple[list[ModelProxy], list[ModelProxy]]:
     """Return `(worker_proxies, owned_proxies)` for the sweep."""
     if proxy_factory is not None:
@@ -337,8 +370,16 @@ def _prepare_sweep_proxies(
     if worker_count <= 1:
         return [proxy], []
     host, port = proxy.upstream
+    effective_decoding = decoding if decoding is not None else proxy.decoding
     created = [
-        _create_worker_proxy(worker_id, host=host, port=port, model=proxy.model, proxy_dir=proxy_dir)
+        _create_worker_proxy(
+            worker_id,
+            host=host,
+            port=port,
+            model=proxy.model,
+            proxy_dir=proxy_dir,
+            decoding=effective_decoding,
+        )
         for worker_id in range(worker_count)
     ]
     return created, created
