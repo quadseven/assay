@@ -68,6 +68,10 @@ def test_documented_base_command_replays_the_frozen_run(monkeypatch, tmp_path, c
     assert runner.main() == 0
 
     replay = json.loads(output.read_text(encoding="utf-8"))
+    provenance = replay.pop("provenance")
+    assert provenance["suite"] == "nutrition"
+    assert provenance["model"] == MODEL
+    assert provenance["corpus_sha256"] == recorded["corpus_sha256"]
     actual_responses = [row["response"] for row in replay.pop("responses")]
     expected_responses = [row["response"] for row in recorded.pop("responses")]
     assert replay == recorded

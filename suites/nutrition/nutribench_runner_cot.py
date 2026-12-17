@@ -59,6 +59,8 @@ from nutribench_core import (  # noqa: E402 -- must follow the sys.path insert a
 )
 from nutribench_runner import (  # noqa: E402 -- must follow the sys.path insert above
     SPLIT_PATHS,
+    _active_decoding_state,
+    _DecodingState,
     _extract_ollama_reasoning,
     _post_json,
     _run_rows_with_evidence,
@@ -67,6 +69,15 @@ from nutribench_runner import (  # noqa: E402 -- must follow the sys.path insert
     load_split,
     rescore_artifact,
     write_evidence_artifact,
+)
+from provenance import (  # noqa: E402 -- must follow the sys.path insert above
+    DecodingConfig,
+    add_decoding_args,
+    build_provenance,
+    call_with_decoding_fallback,
+    decoding_config_from_args,
+    make_decoding_config,
+    sha256_json,
 )
 
 log = logging.getLogger("assay.nutrition.nutribench_cot")
@@ -110,7 +121,17 @@ Be precise. Show the arithmetic in `reasoning`. Then write the four totals.
 """
 
 
-def ollama_generate_cot(*, model: str, meal_description: str) -> tuple[dict | None, float, str]:
+def ollama_generate_cot(
+    *,
+    model: str,
+    meal_description: str,
+    decoding: DecodingConfig | None = None,
+    decoding_state: _DecodingState | None = None,
+) -> tuple[dict | None, float, str]:
+    state = _active_decoding_state(decoding_state)
+    active_decoding = (
+        state.get() if state is not None else (decoding if decoding is not None else make_decoding_config())
+    )
     body = {
         "model": model,
         # no-dd-sa:python-security/prompt-injection -- offline benchmark; meal_description from frozen NutriBench parquet
@@ -118,7 +139,6 @@ def ollama_generate_cot(*, model: str, meal_description: str) -> tuple[dict | No
         "stream": False,
         "format": COT_RESPONSE_SCHEMA,
         "options": {
-            "temperature": 0,
             "num_ctx": 4096,
             # CoT scratchpad eats tokens. Bump from base 200 -> 800.
             "num_predict": 800,
@@ -128,10 +148,18 @@ def ollama_generate_cot(*, model: str, meal_description: str) -> tuple[dict | No
     _validate_http_url(url)
     t0 = time.time()
     try:
-        data = _post_json(url, body, timeout=OLLAMA_TIMEOUT)
+        data, effective_decoding = call_with_decoding_fallback(
+            lambda req: _post_json(url, req, timeout=OLLAMA_TIMEOUT),
+            body,
+            active_decoding,
+            api="ollama",
+        )
     except Exception as e:
         log.warning("CoT runner request failed: %s", e)
         return None, time.time() - t0, f"http_error: {e}"
+    if state is not None:
+        effective_decoding = state.update(effective_decoding)
+    _set_call_evidence("decoding", effective_decoding)
     elapsed = time.time() - t0
     text = data.get("response") or ""
     _set_call_evidence("reasoning", _extract_ollama_reasoning(data, text))
@@ -173,11 +201,16 @@ def _parse_args() -> argparse.Namespace:
         help="Maximum concurrent Ollama requests (default: 1)",
     )
     p.add_argument("--show-reasoning", action="store_true", help="Print first 200 chars of reasoning per row")
+    add_decoding_args(p)
     args = p.parse_args()
     if args.concurrency < 1:
         p.error("--concurrency must be >= 1")
     if args.rescore and args.output:
         p.error("--rescore cannot be combined with --output")
+    try:
+        decoding_config_from_args(args)
+    except ValueError as exc:
+        p.error(str(exc))
     return args
 
 
@@ -296,6 +329,8 @@ def main() -> int:
     if args.rescore is not None:
         return rescore_artifact(args.rescore, expected_runner="cot")
 
+    decoding_state = _DecodingState(decoding_config_from_args(args))
+    initial_decoding = decoding_state.get()
     rows = _load_cot_inputs(args)
     print(f"\n=== NutriBench CoT eval  --  model={args.model} split={args.split} rows={len(rows)} ===\n")
 
@@ -307,14 +342,20 @@ def main() -> int:
         "model": args.model,
         "split": args.split,
         "max_rows": args.max_rows,
+        "temperature": initial_decoding.temperature,
+        "seed": initial_decoding.seed,
         "rows": len(rows),
     }
     results_with_ev = _run_rows_with_evidence(
         rows,
-        lambda _idx, row: ollama_generate_cot(model=args.model, meal_description=row["meal_description"]),
+        lambda _idx, row: ollama_generate_cot(
+            model=args.model,
+            meal_description=row["meal_description"],
+        ),
         concurrency=args.concurrency,
         checkpoint_path=args.checkpoint,
         checkpoint_metadata=checkpoint_metadata,
+        decoding_state=decoding_state,
     )
     for i, (row, (result, ev)) in enumerate(zip(rows, results_with_ev, strict=True), start=1):
         _record_and_print_cot_row(
@@ -331,6 +372,24 @@ def main() -> int:
 
     _print_cot_summary(args.model, args.split, metrics, reasoning_tokens)
     if args.output and evidence_rows is not None:
+        provenance = build_provenance(
+            suite="nutrition",
+            model=args.model,
+            decoding=decoding_state.get(),
+            endpoint_url=f"{OLLAMA_BASE_URL}/api/generate",
+            corpus_sha256=sha256_json(rows),
+            prompt_sha256=sha256_json({"system_prompt": COT_SYSTEM_PROMPT, "schema": COT_RESPONSE_SCHEMA}),
+            runner_params={
+                "runner": "cot",
+                "split": args.split,
+                "max_rows": args.max_rows,
+                "concurrency": args.concurrency,
+                "show_reasoning": args.show_reasoning,
+                "tolerance": TOLERANCE,
+                "num_ctx": 4096,
+                "num_predict": 800,
+            },
+        )
         write_evidence_artifact(
             args.output,
             runner_name="cot",
@@ -343,6 +402,7 @@ def main() -> int:
             },
             rows=evidence_rows,
             summary=build_run_summary(metrics, reasoning_words=reasoning_tokens),
+            provenance=provenance,
         )
     return 1 if metrics.error_rows > 0 else 0
 
