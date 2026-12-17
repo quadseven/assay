@@ -67,6 +67,27 @@ def test_run_checkpoint_rejects_metadata_mismatch(tmp_path):
         checkpoint.RunCheckpoint(path, metadata={"model": "m1", "split": "v2", "extra": 1})
 
 
+def test_run_checkpoint_rejects_bool_vs_int_metadata_mismatch(tmp_path):
+    """Verify RunCheckpoint rejects bool-vs-int metadata mismatches (True vs 1, False vs 0)."""
+    for ckpt_val, run_val in ((True, 1), (False, 0), (1, True), (0, False)):
+        path = tmp_path / f"bool_int_{type(ckpt_val).__name__}_{ckpt_val}.checkpoint.jsonl"
+        with checkpoint.RunCheckpoint(path, metadata={"timeout": ckpt_val}) as ckpt:
+            ckpt.record("row-0", {"ok": True})
+
+        with pytest.raises(checkpoint.CheckpointError, match="metadata mismatch for 'timeout'"):
+            checkpoint.RunCheckpoint(path, metadata={"timeout": run_val})
+
+    nested_path = tmp_path / "nested_bool_int.checkpoint.jsonl"
+    with checkpoint.RunCheckpoint(nested_path, metadata={"env": {"flag": True}, "flags": [False]}) as ckpt:
+        ckpt.record("row-0", {"ok": True})
+
+    with pytest.raises(checkpoint.CheckpointError, match="metadata mismatch for 'env'"):
+        checkpoint.RunCheckpoint(nested_path, metadata={"env": {"flag": 1}, "flags": [False]})
+
+    with pytest.raises(checkpoint.CheckpointError, match="metadata mismatch for 'flags'"):
+        checkpoint.RunCheckpoint(nested_path, metadata={"env": {"flag": True}, "flags": [0]})
+
+
 def test_run_checkpoint_recovers_truncated_trailing_line_and_appends_cleanly(tmp_path):
     """Verify a crash-truncated final line is recovered and truncated before further appends."""
     path = tmp_path / "run.checkpoint.jsonl"

@@ -180,6 +180,23 @@ def _load_jsonl_records(path: Path, *, truncate_corrupt_tail: bool = True) -> li
     return records
 
 
+def _metadata_values_equal(left: Any, right: Any) -> bool:
+    """Compare metadata values while rejecting bool-vs-number coercion (True != 1, False != 0)."""
+    if left is _MISSING or right is _MISSING:
+        return left is right
+    if isinstance(left, bool) != isinstance(right, bool):
+        return False
+    if isinstance(left, dict) and isinstance(right, dict):
+        if left.keys() != right.keys():
+            return False
+        return all(_metadata_values_equal(left[k], right[k]) for k in left)
+    if isinstance(left, list) and isinstance(right, list):
+        if len(left) != len(right):
+            return False
+        return all(_metadata_values_equal(a, b) for a, b in zip(left, right, strict=True))
+    return bool(left == right)
+
+
 def _validate_metadata(
     expected: Mapping[str, Any],
     actual: Any,
@@ -192,7 +209,7 @@ def _validate_metadata(
     expected_dict = dict(expected)
     all_keys = sorted(set(expected_dict) | set(actual))
     for key in all_keys:
-        if actual.get(key, _MISSING) != expected_dict.get(key, _MISSING):
+        if not _metadata_values_equal(actual.get(key, _MISSING), expected_dict.get(key, _MISSING)):
             raise CheckpointError(
                 f"checkpoint {path} metadata mismatch for {key!r}: "
                 f"checkpoint has {actual.get(key)!r}, current run has {expected_dict.get(key)!r}; "
