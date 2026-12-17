@@ -48,6 +48,7 @@ from nutribench_core import (  # noqa: E402 -- must follow the sys.path insert a
     format_axis_value,
     grade_row,
     is_transport_error,
+    map_bounded_ordered,
     parse_json,
 )
 from nutribench_runner import (  # noqa: E402 -- must follow the sys.path insert above
@@ -350,7 +351,16 @@ def main() -> int:
     p.add_argument("--model", default="nemotron-3-nano:30b-a3b-q4_K_M")
     p.add_argument("--split", default="v2", choices=list(SPLIT_PATHS))
     p.add_argument("--max-rows", type=int, default=20)
+    p.add_argument(
+        "--concurrency",
+        type=int,
+        default=1,
+        help="Maximum concurrent Ollama requests (default: 1)",
+    )
     args = p.parse_args()
+
+    if args.concurrency < 1:
+        p.error("--concurrency must be >= 1")
 
     rows = load_split(args.split, args.max_rows)
     print(f"\n=== NutriBench RAG eval  --  model={args.model} split={args.split} rows={len(rows)} ===\n")
@@ -363,13 +373,20 @@ def main() -> int:
     metrics = RunMetrics()
     candidate_counts: list[int] = []
 
-    for i, (row, (candidates, keywords)) in enumerate(zip(rows, retrieved, strict=True)):
-        candidate_counts.append(len(candidates))
-        parsed, elapsed, raw = ollama_generate_rag(
+    row_pairs = list(zip(rows, retrieved, strict=True))
+    results = map_bounded_ordered(
+        lambda pair: ollama_generate_rag(
             model=args.model,
-            meal_description=row["meal_description"],
-            candidates=candidates,
-        )
+            meal_description=pair[0]["meal_description"],
+            candidates=pair[1][0],
+        ),
+        row_pairs,
+        concurrency=args.concurrency,
+    )
+    for i, ((row, (candidates, keywords)), (parsed, elapsed, raw)) in enumerate(
+        zip(row_pairs, results, strict=True)
+    ):
+        candidate_counts.append(len(candidates))
         kw_str = "+".join(keywords[:3])[:30]
         if parsed is None:
             if is_transport_error(raw):

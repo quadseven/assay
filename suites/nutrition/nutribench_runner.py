@@ -52,6 +52,8 @@ import time
 import urllib.parse
 from pathlib import Path
 
+import httpx
+
 # Sibling modules in this suite are imported by bare name, so the
 # suite directory has to be importable when run as a script.
 _HERE = Path(__file__).resolve().parent
@@ -69,12 +71,14 @@ from nutribench_core import (  # noqa: E402 -- must follow the sys.path insert a
     format_axis_value,
     grade_row,
     is_transport_error,
+    map_bounded_ordered,
     parse_json,
     run_with_retry,
 )
 from nutribench_core import (  # noqa: E402 -- re-exported for backward compatibility
     within_tolerance as within_tolerance,
 )
+from nutribench_http import get_http_client  # noqa: E402 -- must follow the sys.path insert above
 
 log = logging.getLogger("assay.nutrition.nutribench")
 
@@ -178,7 +182,23 @@ def _is_retryable_http_client_error(
         if policy.is_retryable_status(exc.status_code):
             return True, exc.retry_after
         return False, None
-    if isinstance(exc, (TimeoutError, ConnectionError, OSError, http.client.HTTPException)):
+    if isinstance(exc, httpx.HTTPStatusError):
+        resp = exc.response
+        status_code = getattr(resp, "status_code", None)
+        if policy.is_retryable_status(status_code):
+            return True, _extract_retry_after(resp)
+        return False, None
+    if isinstance(
+        exc,
+        (
+            httpx.TimeoutException,
+            httpx.TransportError,
+            TimeoutError,
+            ConnectionError,
+            OSError,
+            http.client.HTTPException,
+        ),
+    ):
         return True, None
     return False, None
 
@@ -191,7 +211,7 @@ def _post_json(
     timeout: float,
     retry_policy: RetryPolicy = DEFAULT_RETRY_POLICY,
 ) -> dict:
-    """POST JSON to a validated http(s) URL using stdlib http.client with bounded retry."""
+    """POST JSON to a validated http(s) URL via the shared pooled httpx.Client with bounded retry."""
     parsed = _validate_http_url(url)
     target = parsed.path or "/"
     if parsed.params:
@@ -201,30 +221,23 @@ def _post_json(
     req_headers = {"Content-Type": "application/json"}
     if headers:
         req_headers.update(headers)
-    body = json.dumps(payload).encode("utf-8")
-    conn_cls = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
+    client = get_http_client()
 
-    def _attempt() -> bytes:
-        conn = conn_cls(parsed.hostname, parsed.port, timeout=timeout)
-        try:
-            conn.request("POST", target, body=body, headers=req_headers)
-            resp = conn.getresponse()
-            raw_body = resp.read()
-            if not (200 <= resp.status < 300):
-                detail = raw_body.decode("utf-8", errors="replace").strip()
-                msg = f"HTTP {resp.status} {resp.reason}".strip()
-                if detail:
-                    msg = f"{msg}: {detail[:200]}"
-                raise _HTTPStatusError(
-                    msg,
-                    status_code=resp.status,
-                    retry_after=_extract_retry_after(resp),
-                )
-            return raw_body
-        finally:
-            conn.close()
+    def _attempt() -> dict:
+        resp = client.post(url, json=payload, headers=req_headers, timeout=timeout)
+        if not (200 <= resp.status_code < 300):
+            detail = resp.content.decode("utf-8", errors="replace").strip()
+            msg = f"HTTP {resp.status_code} {resp.reason_phrase}".strip()
+            if detail:
+                msg = f"{msg}: {detail[:200]}"
+            raise _HTTPStatusError(
+                msg,
+                status_code=resp.status_code,
+                retry_after=_extract_retry_after(resp),
+            )
+        return resp.json()
 
-    raw_body = run_with_retry(
+    return run_with_retry(
         _attempt,
         is_retryable=lambda exc: _is_retryable_http_client_error(exc, retry_policy),
         policy=retry_policy,
@@ -237,7 +250,6 @@ def _post_json(
             delay,
         ),
     )
-    return json.loads(raw_body.decode("utf-8"))
 
 
 def ollama_generate_nb(
@@ -350,10 +362,18 @@ def main() -> int:
     p.add_argument("--slice-file", type=Path, help="score all rows of a frozen NutriBench CSV")
     p.add_argument("--output", type=Path, help="write the raw responses for --slice-file to JSON")
     p.add_argument(
+        "--concurrency",
+        type=int,
+        default=1,
+        help="Maximum concurrent Ollama requests (default: 1)",
+    )
+    p.add_argument(
         "--no-think", dest="think", action="store_false", default=None, help="disable native thinking"
     )
     args = p.parse_args()
 
+    if args.concurrency < 1:
+        p.error("--concurrency must be >= 1")
     if args.output and not args.slice_file:
         p.error("--output requires --slice-file")
     corpus = b""
@@ -368,10 +388,14 @@ def main() -> int:
     metrics = RunMetrics()
     responses = []
 
-    for i, row in enumerate(rows):
-        parsed, elapsed, raw = ollama_generate_nb(
+    results = map_bounded_ordered(
+        lambda row: ollama_generate_nb(
             model=args.model, meal_description=row["meal_description"], think=args.think
-        )
+        ),
+        rows,
+        concurrency=args.concurrency,
+    )
+    for i, (row, (parsed, elapsed, raw)) in enumerate(zip(rows, results, strict=True)):
         if parsed is None:
             if is_transport_error(raw):
                 metrics.record_error()

@@ -48,6 +48,7 @@ from nutribench_core import (  # noqa: E402 -- must follow the sys.path insert a
     format_axis_value,
     grade_row,
     is_transport_error,
+    map_bounded_ordered,
     parse_json,
 )
 from nutribench_runner import (  # noqa: E402 -- must follow the sys.path insert above
@@ -132,8 +133,17 @@ def main() -> int:
     p.add_argument("--model", default="nemotron-3-nano:30b-a3b-q4_K_M")
     p.add_argument("--split", default="v2", choices=list(SPLIT_PATHS))
     p.add_argument("--max-rows", type=int, default=20)
+    p.add_argument(
+        "--concurrency",
+        type=int,
+        default=1,
+        help="Maximum concurrent Ollama requests (default: 1)",
+    )
     p.add_argument("--show-reasoning", action="store_true", help="Print first 200 chars of reasoning per row")
     args = p.parse_args()
+
+    if args.concurrency < 1:
+        p.error("--concurrency must be >= 1")
 
     rows = load_split(args.split, args.max_rows)
     print(f"\n=== NutriBench CoT eval  --  model={args.model} split={args.split} rows={len(rows)} ===\n")
@@ -141,8 +151,12 @@ def main() -> int:
     metrics = RunMetrics()
     reasoning_tokens: list[int] = []
 
-    for i, row in enumerate(rows):
-        parsed, elapsed, raw = ollama_generate_cot(model=args.model, meal_description=row["meal_description"])
+    results = map_bounded_ordered(
+        lambda row: ollama_generate_cot(model=args.model, meal_description=row["meal_description"]),
+        rows,
+        concurrency=args.concurrency,
+    )
+    for i, (row, (parsed, elapsed, raw)) in enumerate(zip(rows, results, strict=True)):
         if parsed is None:
             if is_transport_error(raw):
                 metrics.record_error()
