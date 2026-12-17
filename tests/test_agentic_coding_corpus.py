@@ -46,7 +46,8 @@ class TestCorpusInvariant(unittest.TestCase):
 
     def _run(self, cwd, target=""):
         proc = subprocess.run(
-            [sys.executable, "-m", "pytest", "-p", "no:cacheprovider", "-q"] + ([target] if target else []),
+            [sys.executable, "-B", "-m", "pytest", "-p", "no:cacheprovider", "-q"]
+            + ([target] if target else []),
             cwd=cwd,
             capture_output=True,
             text=True,
@@ -173,7 +174,7 @@ class TestCorpusInvariant(unittest.TestCase):
                 rel = src.relative_to(solution_dir)
                 dst = work / rel
                 dst.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(src, dst)
+                shutil.copyfile(src, dst)
 
             after_tree = {
                 p.relative_to(work).as_posix(): p.read_text(encoding="utf-8")
