@@ -1459,11 +1459,51 @@ def test_summary_counts_recall_and_false_positives():
     assert s["classes"]["wrong-target"]["missed"] == ["d2"]
 
 
+def _assert_active_results_match_corpus_fingerprint(results_dir: Path, expected_fingerprint: str) -> None:
+    """Assert every active committed result JSON in `results_dir` matches `expected_fingerprint`."""
+    for path in sorted(results_dir.glob("*.json")):
+        report = json.loads(path.read_text(encoding="utf-8"))
+        recorded = report.get("meta", {}).get("fingerprint")
+        assert recorded == expected_fingerprint, (
+            f"{path.name}: meta.fingerprint {recorded!r} does not match "
+            f"corpus.sha256 {expected_fingerprint!r}; re-run or move to results/archive/"
+        )
+
+
 def test_committed_results_regrade_to_their_recorded_summary():
-    # A stored result must be re-gradable without re-running any gate.
-    for path in sorted((ROOT / "suites" / "loom_gates" / "results").glob("*.json")):
+    # A stored result (active or archived) must be re-gradable without re-running any gate.
+    results_dir = ROOT / "suites" / "loom_gates" / "results"
+    archive_dir = results_dir / "archive"
+    active_files = sorted(results_dir.glob("*.json"))
+    archived_files = sorted(archive_dir.glob("*.json"))
+    assert archived_files, "expected archived historical results under suites/loom_gates/results/archive/"
+    for path in active_files + archived_files:
         report = json.loads(path.read_text(encoding="utf-8"))
         assert grade.summarize(CASES, report["results"]) == report["summary"], path.name
+
+
+def test_active_committed_results_match_current_corpus_fingerprint(tmp_path):
+    """Active committed results must match corpus.sha256; stale fingerprints must fail."""
+    results_dir = ROOT / "suites" / "loom_gates" / "results"
+    expected = corpus.recorded_fingerprint()
+    assert expected == corpus.fingerprint()
+    _assert_active_results_match_corpus_fingerprint(results_dir, expected)
+
+    # Archived historical results remain valid JSON with well-formed 64-char hex fingerprints.
+    archive_files = sorted((results_dir / "archive").glob("*.json"))
+    assert archive_files
+    for path in archive_files:
+        report = json.loads(path.read_text(encoding="utf-8"))
+        fp = report.get("meta", {}).get("fingerprint")
+        assert isinstance(fp, str) and len(fp) == 64 and all(c in "0123456789abcdef" for c in fp), path.name
+
+    # Stale meta.fingerprint in an active result directory fails the guard.
+    stale_dir = tmp_path / "results"
+    stale_dir.mkdir()
+    stale_report = {"meta": {"fingerprint": "0" * 64, "frozen": True}, "summary": {}, "results": []}
+    (stale_dir / "2026-10-22-stale.json").write_text(json.dumps(stale_report), encoding="utf-8")
+    with pytest.raises(AssertionError, match="does not match corpus.sha256"):
+        _assert_active_results_match_corpus_fingerprint(stale_dir, expected)
 
 
 def test_readme_documents_current_replay_image_tag():
