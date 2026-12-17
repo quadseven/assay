@@ -233,6 +233,135 @@ def _is_retryable_httpx_error(
     return False, None
 
 
+def _has_all_axes(parsed: dict | None) -> bool:
+    """Return True when parsed JSON contains all four required nutrition axes."""
+    return parsed is not None and all(k in parsed for k in AXES)
+
+
+def _execute_cloud_call(
+    *,
+    http_client: httpx.Client,
+    provider: CloudProvider,
+    model: str,
+    api_key: str,
+    system_prompt: str,
+    safe_meal: str,
+    enable_thinking: bool,
+    retry_policy: RetryPolicy,
+) -> tuple[str, float]:
+    """Build and send one cloud chat-completion request with bounded transient retries."""
+    url, headers, body, timeout_s = build_cloud_request(
+        provider=provider,
+        model=model,
+        api_key=api_key,
+        system_prompt=system_prompt,
+        meal_description=safe_meal,
+        enable_thinking=enable_thinking,
+    )
+    t0 = time.time()
+
+    def _attempt() -> str:
+        resp = http_client.post(url, headers=headers, json=body, timeout=timeout_s)
+        resp.raise_for_status()
+        return extract_cloud_text(resp.json(), is_reasoning_model=provider.is_reasoning_model)
+
+    text = run_with_retry(
+        _attempt,
+        is_retryable=lambda exc: _is_retryable_httpx_error(exc, retry_policy),
+        policy=retry_policy,
+        on_retry=lambda attempt, exc, delay: log.warning(
+            "Cloud transient error (%s/%s) on attempt %d/%d: %s; retrying in %.2fs",
+            provider.name,
+            model,
+            attempt,
+            retry_policy.max_attempts,
+            exc,
+            delay,
+        ),
+    )
+    return text, time.time() - t0
+
+
+def _annotate_cloud_span(
+    annotate_span: Callable[..., None],
+    *,
+    safe_meal: str,
+    provider: CloudProvider,
+    max_tokens: int,
+    is_thinking: bool,
+    ok: bool,
+    raw_text: str,
+    elapsed: float,
+) -> None:
+    """Attach standard NutriBench input, output, metadata, and tags to an LLMObs span."""
+    annotate_span(
+        input_data=[
+            {"role": "system", "content": SYSTEM_PROMPT[:200] + "..."},
+            {"role": "user", "content": safe_meal},
+        ],
+        output_data=[{"role": "assistant", "content": raw_text[:500]}],
+        metadata={
+            "temperature": 0,
+            "max_tokens": max_tokens,
+            "thinking_enabled": is_thinking,
+            "is_reasoning_model": provider.is_reasoning_model,
+        },
+        tags={
+            "eval": "nutribench",
+            "split": "v2",
+            "parse_ok": "true" if ok else "false",
+            "elapsed_s_bucket": f"{int(elapsed)}-{int(elapsed) + 1}",
+        },
+    )
+
+
+def _retry_cloud_generate(
+    *,
+    call_fn: Callable[[str], tuple[str, float]],
+    annotate_fn: Callable[..., None],
+    provider: CloudProvider,
+    model: str,
+    first_parsed: dict | None,
+    first_text: str,
+    first_elapsed: float,
+) -> tuple[dict | None, float, str]:
+    """Retry a failed or incomplete parse once with STRICT_RETRY_PROMPT."""
+    t_retry = time.time()
+    try:
+        text2, elapsed2 = call_fn(STRICT_RETRY_PROMPT)
+    except Exception as e:
+        elapsed2 = max(0.0, time.time() - t_retry)
+        if first_parsed is not None:
+            log.warning(
+                "Cloud retry request failed (%s/%s): %s; preserving partial first-attempt JSON",
+                provider.name,
+                model,
+                e,
+            )
+            annotate_fn(ok=False, raw_text=first_text, elapsed=first_elapsed)
+            return first_parsed, first_elapsed, first_text
+        log.warning("Cloud retry request failed (%s/%s): %s", provider.name, model, e)
+        total_elapsed = first_elapsed + elapsed2
+        annotate_fn(ok=False, raw_text=f"retry_http_error: {e}", elapsed=total_elapsed)
+        return None, total_elapsed, f"retry_http_error: {e} | first: {first_text[:80]}"
+
+    total_elapsed = first_elapsed + elapsed2
+    parsed2 = parse_json(text2)
+    if parsed2 is not None:
+        ok = _has_all_axes(parsed2)
+        if not ok:
+            log.debug("retry JSON missing required axes (raw=%r)", text2[:120])
+        annotate_fn(ok=ok, raw_text=text2, elapsed=total_elapsed)
+        return parsed2, total_elapsed, text2
+    if first_parsed is not None:
+        annotate_fn(ok=False, raw_text=first_text, elapsed=total_elapsed)
+        return first_parsed, total_elapsed, first_text
+    log.debug("retry JSON parse also failed (raw=%r)", text2[:120])
+    fail_raw = f"parse_fail_after_retry: {text2[:80]}"
+    annotate_fn(ok=False, raw_text=fail_raw, elapsed=total_elapsed)
+    return None, total_elapsed, fail_raw
+
+
 def cloud_generate(
     *,
     provider: CloudProvider,
@@ -254,43 +383,20 @@ def cloud_generate(
     """
     safe_meal = sanitize_meal_description(meal_description)
     http_client = client if client is not None else get_http_client()
-
     is_thinking = provider.is_reasoning_model and enable_thinking
     max_tokens = select_cloud_max_tokens(provider, enable_thinking=enable_thinking)
 
     def _call(system: str) -> tuple[str, float]:
-        url, headers, body, timeout_s = build_cloud_request(
+        return _execute_cloud_call(
+            http_client=http_client,
             provider=provider,
             model=model,
             api_key=api_key,
             system_prompt=system,
-            meal_description=safe_meal,
+            safe_meal=safe_meal,
             enable_thinking=enable_thinking,
+            retry_policy=retry_policy,
         )
-        t0 = time.time()
-
-        def _attempt() -> str:
-            resp = http_client.post(url, headers=headers, json=body, timeout=timeout_s)
-            resp.raise_for_status()
-            data = resp.json()
-            return extract_cloud_text(data, is_reasoning_model=provider.is_reasoning_model)
-
-        text = run_with_retry(
-            _attempt,
-            is_retryable=lambda exc: _is_retryable_httpx_error(exc, retry_policy),
-            policy=retry_policy,
-            on_retry=lambda attempt, exc, delay: log.warning(
-                "Cloud transient error (%s/%s) on attempt %d/%d: %s; retrying in %.2fs",
-                provider.name,
-                model,
-                attempt,
-                retry_policy.max_attempts,
-                exc,
-                delay,
-            ),
-        )
-        elapsed = time.time() - t0
-        return text, elapsed
 
     with llmobs_span(
         model_name=model,
@@ -299,24 +405,15 @@ def cloud_generate(
     ) as annotate_span:
 
         def _annotate(*, ok: bool, raw_text: str, elapsed: float) -> None:
-            annotate_span(
-                input_data=[
-                    {"role": "system", "content": SYSTEM_PROMPT[:200] + "..."},
-                    {"role": "user", "content": safe_meal},
-                ],
-                output_data=[{"role": "assistant", "content": raw_text[:500]}],
-                metadata={
-                    "temperature": 0,
-                    "max_tokens": max_tokens,
-                    "thinking_enabled": is_thinking,
-                    "is_reasoning_model": provider.is_reasoning_model,
-                },
-                tags={
-                    "eval": "nutribench",
-                    "split": "v2",
-                    "parse_ok": "true" if ok else "false",
-                    "elapsed_s_bucket": f"{int(elapsed)}-{int(elapsed) + 1}",
-                },
+            _annotate_cloud_span(
+                annotate_span,
+                safe_meal=safe_meal,
+                provider=provider,
+                max_tokens=max_tokens,
+                is_thinking=is_thinking,
+                ok=ok,
+                raw_text=raw_text,
+                elapsed=elapsed,
             )
 
         t0 = time.time()
@@ -329,47 +426,21 @@ def cloud_generate(
             return None, elapsed, f"http_error: {e}"
 
         parsed = parse_json(text)
-        if parsed is not None and all(k in parsed for k in AXES):
+        if _has_all_axes(parsed):
             _annotate(ok=True, raw_text=text, elapsed=elapsed)
             return parsed, elapsed, text
         log.debug("first-attempt JSON parse failed or incomplete (raw=%r)", text[:120])
 
-        # Retry once with stricter prompt
         if retry:
-            t_retry = time.time()
-            try:
-                text2, elapsed2 = _call(STRICT_RETRY_PROMPT)
-            except Exception as e:
-                elapsed2 = max(0.0, time.time() - t_retry)
-                if parsed is not None:
-                    log.warning(
-                        "Cloud retry request failed (%s/%s): %s; preserving partial first-attempt JSON",
-                        provider.name,
-                        model,
-                        e,
-                    )
-                    _annotate(ok=False, raw_text=text, elapsed=elapsed)
-                    return parsed, elapsed, text
-                log.warning("Cloud retry request failed (%s/%s): %s", provider.name, model, e)
-                _annotate(ok=False, raw_text=f"retry_http_error: {e}", elapsed=elapsed + elapsed2)
-                return None, elapsed + elapsed2, f"retry_http_error: {e} | first: {text[:80]}"
-            parsed2 = parse_json(text2)
-            if parsed2 is not None:
-                ok = all(k in parsed2 for k in AXES)
-                if not ok:
-                    log.debug("retry JSON missing required axes (raw=%r)", text2[:120])
-                _annotate(ok=ok, raw_text=text2, elapsed=elapsed + elapsed2)
-                return parsed2, elapsed + elapsed2, text2
-            if parsed is not None:
-                _annotate(ok=False, raw_text=text, elapsed=elapsed + elapsed2)
-                return parsed, elapsed + elapsed2, text
-            log.debug("retry JSON parse also failed (raw=%r)", text2[:120])
-            _annotate(
-                ok=False,
-                raw_text=f"parse_fail_after_retry: {text2[:80]}",
-                elapsed=elapsed + elapsed2,
+            return _retry_cloud_generate(
+                call_fn=_call,
+                annotate_fn=_annotate,
+                provider=provider,
+                model=model,
+                first_parsed=parsed,
+                first_text=text,
+                first_elapsed=elapsed,
             )
-            return None, elapsed + elapsed2, f"parse_fail_after_retry: {text2[:80]}"
 
         _annotate(ok=False, raw_text=text, elapsed=elapsed)
         return parsed, elapsed, text
@@ -444,7 +515,8 @@ def _record_and_print_row(
     )
 
 
-def main() -> int:
+def _parse_args() -> argparse.Namespace:
+    """Parse and validate CLI arguments for the cloud NutriBench runner."""
     p = argparse.ArgumentParser()
     p.add_argument("--provider", required=True, choices=list(PROVIDERS))
     p.add_argument("--model", default=None, help="Override provider default model")
@@ -470,6 +542,40 @@ def main() -> int:
     args = p.parse_args()
     if args.concurrency < 1:
         p.error("--concurrency must be >= 1")
+    return args
+
+
+def _format_think_label(provider: CloudProvider, *, enable_thinking: bool) -> str:
+    """Return display label for the provider's reasoning mode."""
+    if not provider.is_reasoning_model:
+        return "n/a"
+    return "thinking" if enable_thinking else "direct"
+
+
+def _print_cloud_summary(
+    provider_name: str,
+    model: str,
+    split: str,
+    metrics: RunMetrics,
+) -> None:
+    """Print the formatted summary banner, pass rates, and latency stats."""
+    print()
+    print("=" * 60)
+    print(f"  RESULTS  --  {provider_name}/{model} on {split}")
+    print("=" * 60)
+    print(f"  parse rate: {100 * metrics.parse_rate():.1f}%  ({metrics.parsed_rows}/{metrics.total_rows})")
+    for summary_line in format_axis_summary_lines(metrics, tol=TOLERANCE):
+        print(summary_line)
+    p95 = metrics.p95_latency()
+    mean_lat = metrics.mean_latency()
+    if p95 is not None and mean_lat is not None:
+        print(f"  p95 latency: {p95:.1f}s")
+        print(f"  mean latency: {mean_lat:.1f}s")
+    print()
+
+
+def main() -> int:
+    args = _parse_args()
     enable_thinking = not args.no_thinking
 
     provider = PROVIDERS[args.provider]
@@ -484,11 +590,7 @@ def main() -> int:
         return 2
 
     rows = load_split(args.split, args.max_rows)
-    think_label = (
-        "thinking"
-        if (provider.is_reasoning_model and enable_thinking)
-        else ("direct" if provider.is_reasoning_model else "n/a")
-    )
+    think_label = _format_think_label(provider, enable_thinking=enable_thinking)
     print(
         f"\n=== NutriBench cloud eval  --  provider={provider.name} model={model} mode={think_label} split={args.split} rows={len(rows)} ===\n"
     )
@@ -527,19 +629,7 @@ def main() -> int:
         for i, (row, result) in enumerate(zip(rows, results, strict=True), start=1):
             _record_and_print_row(i, len(rows), row, result, metrics)
 
-    print()
-    print("=" * 60)
-    print(f"  RESULTS  --  {provider.name}/{model} on {args.split}")
-    print("=" * 60)
-    print(f"  parse rate: {100 * metrics.parse_rate():.1f}%  ({metrics.parsed_rows}/{metrics.total_rows})")
-    for summary_line in format_axis_summary_lines(metrics, tol=TOLERANCE):
-        print(summary_line)
-    p95 = metrics.p95_latency()
-    mean_lat = metrics.mean_latency()
-    if p95 is not None and mean_lat is not None:
-        print(f"  p95 latency: {p95:.1f}s")
-        print(f"  mean latency: {mean_lat:.1f}s")
-    print()
+    _print_cloud_summary(provider.name, model, args.split, metrics)
     return 1 if metrics.error_rows > 0 else 0
 
 

@@ -936,3 +936,109 @@ def test_local_nutrition_runners_support_checkpoint_resume_and_skip_transport_er
     )
     with pytest.raises(checkpoint_mod.CheckpointError, match="metadata mismatch"):
         mod.main()
+
+
+def test_base_runner_load_inputs_supports_slice_file_and_split(monkeypatch, tmp_path):
+    """Verify _load_inputs loads frozen CSV slices and delegates split mode to load_split."""
+    import argparse
+
+    csv_path = tmp_path / "slice.csv"
+    csv_path.write_text(
+        "meal_description,expected_energy,expected_protein,expected_carb,expected_fat\n"
+        "oatmeal bowl,350,12,55,7\n",
+        encoding="utf-8",
+    )
+    parser = argparse.ArgumentParser()
+    slice_args = argparse.Namespace(slice_file=csv_path, split="v2", max_rows=5)
+    rows, corpus, source = runner._load_inputs(slice_args, parser)
+    assert len(rows) == 1
+    assert rows[0]["meal_description"] == "oatmeal bowl"
+    assert corpus == csv_path.read_bytes()
+    assert source == f"slice-file={csv_path}"
+
+    stub_rows = [{"meal_description": "salad", "energy": 200.0, "protein": 15.0, "carb": 10.0, "fat": 8.0}]
+    monkeypatch.setattr(runner, "load_split", lambda split, max_rows: stub_rows)
+    split_args = argparse.Namespace(slice_file=None, split="v2", max_rows=1)
+    rows2, corpus2, source2 = runner._load_inputs(split_args, parser)
+    assert rows2 == stub_rows
+    assert corpus2 == b""
+    assert source2 == "split=v2"
+
+
+def test_base_runner_record_and_print_row_and_summary_helpers(capsys, tmp_path):
+    """Verify base runner row recording, summary formatting, and slice output helpers."""
+    row = {"meal_description": "chicken bowl", "energy": 400.0, "protein": 30.0, "carb": 40.0, "fat": 10.0}
+    metrics = RunMetrics()
+    responses: list[dict] = []
+
+    runner._record_and_print_row(1, 3, row, (None, 0.5, "http_error: timeout"), metrics, responses=responses)
+    runner._record_and_print_row(2, 3, row, (None, 0.4, "not json"), metrics, responses=responses)
+    runner._record_and_print_row(
+        3,
+        3,
+        row,
+        ({"energy": 400, "protein": 30, "carb": 40, "fat": 10}, 1.2, '{"energy": 400}'),
+        metrics,
+        responses=responses,
+    )
+    runner._print_summary("local-model", "v2", metrics)
+
+    out = capsys.readouterr().out
+    assert "HTTP-ERROR" in out
+    assert "PARSE-FAIL" in out
+    assert "e=ok p=ok c=ok f=ok" in out
+    assert "RESULTS  --  local-model on v2" in out
+    assert "parse rate: 50.0%  (1/2)" in out
+    assert len(responses) == 2
+
+    out_path = tmp_path / "out.json"
+    runner._finalize_slice_output(
+        out_path, model="local-model", corpus=b"csv", responses=responses, think=False, error_rows=1
+    )
+    assert not out_path.exists()
+    assert "refusing to write --output" in capsys.readouterr().err
+
+    runner._finalize_slice_output(
+        out_path, model="local-model", corpus=b"csv", responses=responses, think=False, error_rows=0
+    )
+    written = json.loads(out_path.read_text(encoding="utf-8"))
+    assert written["model"] == "local-model"
+    assert written["think"] is False
+    assert len(written["responses"]) == 2
+
+
+def test_cot_runner_row_and_summary_helpers(capsys):
+    """Verify CoT row scoring, reasoning display/word counting, and summary helpers."""
+    row = {"meal_description": "turkey wrap", "energy": 450.0, "protein": 32.0, "carb": 42.0, "fat": 14.0}
+    metrics = RunMetrics()
+    reasoning_tokens: list[int] = []
+
+    cot_runner._record_and_print_cot_row(
+        1, 3, row, (None, 0.3, "http_error: 503"), metrics, reasoning_tokens, show_reasoning=True
+    )
+    cot_runner._record_and_print_cot_row(
+        2, 3, row, (None, 0.4, "bad json"), metrics, reasoning_tokens, show_reasoning=True
+    )
+    cot_runner._record_and_print_cot_row(
+        3,
+        3,
+        row,
+        (
+            {"reasoning": "wrap plus turkey equals 450", "energy": 450, "protein": 32, "carb": 42, "fat": 14},
+            1.5,
+            "{}",
+        ),
+        metrics,
+        reasoning_tokens,
+        show_reasoning=True,
+    )
+    cot_runner._print_cot_summary("local-model", "v2", metrics, reasoning_tokens)
+
+    out = capsys.readouterr().out
+    assert "HTTP-ERROR" in out
+    assert "PARSE-FAIL" in out
+    assert "rsn=  5w" in out
+    assert "+- wrap plus turkey equals 450" in out
+    assert "RESULTS  --  local-model on v2 (CoT)" in out
+    assert "reasoning length (words): mean=5, max=5" in out
+    assert reasoning_tokens == [5]

@@ -134,7 +134,8 @@ def ollama_generate_cot(*, model: str, meal_description: str) -> tuple[dict | No
     return None, elapsed, text
 
 
-def main() -> int:
+def _parse_args() -> argparse.Namespace:
+    """Parse and validate CLI arguments for the CoT NutriBench runner."""
     p = argparse.ArgumentParser()
     p.add_argument("--model", default="nemotron-3-nano:30b-a3b-q4_K_M")
     p.add_argument("--split", default="v2", choices=list(SPLIT_PATHS))
@@ -153,56 +154,63 @@ def main() -> int:
     )
     p.add_argument("--show-reasoning", action="store_true", help="Print first 200 chars of reasoning per row")
     args = p.parse_args()
-
     if args.concurrency < 1:
         p.error("--concurrency must be >= 1")
+    return args
 
-    rows = load_split(args.split, args.max_rows)
-    print(f"\n=== NutriBench CoT eval  --  model={args.model} split={args.split} rows={len(rows)} ===\n")
 
-    metrics = RunMetrics()
-    reasoning_tokens: list[int] = []
+def _load_cot_inputs(args: argparse.Namespace) -> list[dict]:
+    """Load NutriBench split rows for CoT evaluation."""
+    return load_split(args.split, args.max_rows)
 
-    checkpoint_metadata = {
-        "runner": "cot",
-        "model": args.model,
-        "split": args.split,
-        "max_rows": args.max_rows,
-        "rows": len(rows),
-    }
-    results = _run_rows_bounded(
-        rows,
-        lambda _idx, row: ollama_generate_cot(model=args.model, meal_description=row["meal_description"]),
-        concurrency=args.concurrency,
-        checkpoint_path=args.checkpoint,
-        checkpoint_metadata=checkpoint_metadata,
+
+def _record_and_print_cot_row(
+    index: int,
+    total: int,
+    row: dict,
+    result: tuple[dict | None, float, str],
+    metrics: RunMetrics,
+    reasoning_tokens: list[int],
+    *,
+    show_reasoning: bool = False,
+) -> None:
+    """Record one CoT row's metrics and print its formatted progress line."""
+    parsed, elapsed, raw = result
+    if parsed is None:
+        if is_transport_error(raw):
+            metrics.record_error()
+            print(f"  {index:3d}/{total} HTTP-ERROR  {elapsed:5.1f}s  {raw[:80]}")
+            return
+        metrics.record_parse_failure(elapsed)
+        print(f"  {index:3d}/{total} PARSE-FAIL  {elapsed:5.1f}s  {raw[:80]}")
+        return
+
+    reasoning_raw = parsed.get("reasoning")
+    reasoning = reasoning_raw if isinstance(reasoning_raw, str) else ""
+    word_count = len(reasoning.split())
+    reasoning_tokens.append(word_count)
+    row_grade = grade_row(row, parsed, tol=TOLERANCE)
+    metrics.record_row(row_grade, elapsed)
+    line = [f"{axis[0]}={'ok' if row_grade.axes[axis].passed else 'X'}" for axis in AXES]
+    pred_energy = format_axis_value(row_grade.axes["energy"].predicted, ".0f")
+    print(
+        f"  {index:3d}/{total} {' '.join(line)}  {elapsed:5.1f}s  rsn={word_count:3d}w  "
+        f"| g={row['energy']:.0f} pred={pred_energy}"
     )
-    for i, (row, (parsed, elapsed, raw)) in enumerate(zip(rows, results, strict=True)):
-        if parsed is None:
-            if is_transport_error(raw):
-                metrics.record_error()
-                print(f"  {i + 1:3d}/{len(rows)} HTTP-ERROR  {elapsed:5.1f}s  {raw[:80]}")
-            else:
-                metrics.record_parse_failure(elapsed)
-                print(f"  {i + 1:3d}/{len(rows)} PARSE-FAIL  {elapsed:5.1f}s  {raw[:80]}")
-            continue
-        reasoning_raw = parsed.get("reasoning")
-        reasoning = reasoning_raw if isinstance(reasoning_raw, str) else ""
-        reasoning_tokens.append(len(reasoning.split()))
-        row_grade = grade_row(row, parsed, tol=TOLERANCE)
-        metrics.record_row(row_grade, elapsed)
-        line = [f"{axis[0]}={'ok' if row_grade.axes[axis].passed else 'X'}" for axis in AXES]
-        pred_energy = format_axis_value(row_grade.axes["energy"].predicted, ".0f")
-        print(
-            f"  {i + 1:3d}/{len(rows)} {' '.join(line)}  {elapsed:5.1f}s  rsn={len(reasoning.split()):3d}w  "
-            f"| g={row['energy']:.0f} pred={pred_energy}"
-        )
-        if args.show_reasoning:
-            print(f"    +- {reasoning[:200]}")
+    if show_reasoning:
+        print(f"    +- {reasoning[:200]}")
 
+
+def _print_cot_summary(
+    model: str,
+    split: str,
+    metrics: RunMetrics,
+    reasoning_tokens: list[int],
+) -> None:
+    """Print the formatted CoT results banner, reasoning stats, pass rates, and latencies."""
     print()
     print("=" * 60)
-    print(f"  RESULTS  --  {args.model} on {args.split} (CoT)")
+    print(f"  RESULTS  --  {model} on {split} (CoT)")
     print("=" * 60)
     print(f"  parse rate: {100 * metrics.parse_rate():.1f}%  ({metrics.parsed_rows}/{metrics.total_rows})")
     if reasoning_tokens:
@@ -217,6 +225,41 @@ def main() -> int:
         print(f"  p95 latency: {p95:.1f}s")
         print(f"  mean latency: {mean_lat:.1f}s")
     print()
+
+
+def main() -> int:
+    args = _parse_args()
+    rows = _load_cot_inputs(args)
+    print(f"\n=== NutriBench CoT eval  --  model={args.model} split={args.split} rows={len(rows)} ===\n")
+
+    metrics = RunMetrics()
+    reasoning_tokens: list[int] = []
+    checkpoint_metadata = {
+        "runner": "cot",
+        "model": args.model,
+        "split": args.split,
+        "max_rows": args.max_rows,
+        "rows": len(rows),
+    }
+    results = _run_rows_bounded(
+        rows,
+        lambda _idx, row: ollama_generate_cot(model=args.model, meal_description=row["meal_description"]),
+        concurrency=args.concurrency,
+        checkpoint_path=args.checkpoint,
+        checkpoint_metadata=checkpoint_metadata,
+    )
+    for i, (row, result) in enumerate(zip(rows, results, strict=True), start=1):
+        _record_and_print_cot_row(
+            i,
+            len(rows),
+            row,
+            result,
+            metrics,
+            reasoning_tokens,
+            show_reasoning=args.show_reasoning,
+        )
+
+    _print_cot_summary(args.model, args.split, metrics, reasoning_tokens)
     return 1 if metrics.error_rows > 0 else 0
 
 
