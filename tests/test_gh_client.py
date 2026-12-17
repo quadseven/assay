@@ -304,6 +304,19 @@ def test_disk_cache_write_cleans_up_temp_file_on_failure(tmp_path, monkeypatch):
     assert cache.read(key) == (True, {"v": "original"})
 
 
+def test_disk_cache_recovers_from_invalid_utf8_entry(tmp_path):
+    cache = gh_client.DiskCache(tmp_path)
+    key = ("diff", "example/widgets", "invalid-utf8")
+    path = cache.path_for(key)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"\xff\xfe")
+
+    # Invalid UTF-8 bytes are treated as a miss and atomically replaced.
+    assert cache.read(key) == (False, None)
+    assert cache.get_or_fetch(key, lambda: {"recovered": True}) == {"recovered": True}
+    assert cache.read(key) == (True, {"recovered": True})
+
+
 # --- gh_client: transient retry & rate-limit backoff -------------------------
 
 

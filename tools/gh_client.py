@@ -315,7 +315,7 @@ class DiskCache:
         path = self.path_for(parts)
         try:
             raw = path.read_text(encoding="utf-8")
-        except OSError:
+        except (OSError, UnicodeDecodeError):
             return False, None
         try:
             return True, json.loads(raw)
