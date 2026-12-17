@@ -1133,7 +1133,7 @@ def test_probe_and_cli_reject_invalid_contracts_and_wire_flags(monkeypatch, caps
         ]
     )
     assert rc == 0
-    assert captured == {"fail_fast": False, "contracts": ("json_object", "vision"), "seed": None}
+    assert captured == {"fail_fast": False, "contracts": ("json_object", "vision"), "seed": 0}
     assert json.loads(capsys.readouterr().out)["qualifies"] is False
 
 
