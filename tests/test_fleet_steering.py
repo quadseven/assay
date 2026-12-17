@@ -1324,3 +1324,107 @@ def test_run_live_checkpoint_metadata_mismatch_and_truncated_tail(tmp_path):
         assert calls == ["prompt-02"]
         assert list(resumed.keys()) == [c["id"] for c in cases]
         assert all(check.ok for checks in resumed.values() for check in checks)
+
+
+def _valid_static_case() -> dict:
+    return {
+        "id": "synthetic-case",
+        "title": "Synthetic case",
+        "prompt": "Synthetic prompt.",
+        "source": {"note": "A synthetic incident.", "ref": "quadseven/assay#1"},
+        "checks": [{"kind": "exists", "path": "RULES.md"}],
+    }
+
+
+@pytest.mark.parametrize(
+    ("patch", "message"),
+    [
+        ({"id": "Bad_ID"}, "lowercase kebab-case"),
+        ({"id": 123}, "lowercase kebab-case"),
+        ({"checks": []}, "non-empty list"),
+        ({"checks": [{"kind": "bogus"}]}, "unknown kind"),
+        ({"checks": [{"kind": "any_of", "any_of": []}]}, "non-empty list"),
+        ({"checks": [{"kind": "exists"}]}, "exists needs a path"),
+        ({"checks": [{"kind": "order", "path": "RULES.md", "patterns": ["only-one"]}]}, "two or more"),
+        ({"checks": [{"kind": "order", "path": "RULES.md", "patterns": ["ok", "("]}]}, "bad pattern"),
+        ({"checks": [{"kind": "require", "path": "RULES.md", "pattern": ""}]}, "needs a pattern"),
+        ({"checks": [{"kind": "require", "path": "RULES.md", "pattern": "["}]}, "bad pattern"),
+        ({"source": "not-a-dict"}, "must be an object"),
+        ({"source": {"note": "x", "ref": "not-a-ref"}}, "source.ref"),
+        ({"source": {"ref": "quadseven/assay#1"}}, "needs a note"),
+        ({"answer": {"require": ["("]}}, "bad pattern"),
+        ({"answer": {"forbid": [""]}}, "non-empty regex"),
+    ],
+)
+def test_fs_corpus_validate_helpers_reject_malformed_cases(patch, message):
+    case = {**_valid_static_case(), **patch}
+    with pytest.raises(fs_corpus.CorpusError, match=message):
+        fs_corpus.validate(case)
+
+
+def test_fs_corpus_shared_case_id_and_pattern_helpers():
+    assert fs_corpus.validate_case_id("bot-identity") == "bot-identity"
+    fs_corpus.compile_pattern("bot-identity", r"gh\s+auth")
+    with pytest.raises(fs_corpus.CorpusError, match="non-empty regex"):
+        fs_corpus.compile_pattern("bot-identity", None)
+
+
+def test_fs_runner_main_helpers_cover_fingerprint_list_only_unfrozen_and_outputs(tmp_path, capsys):
+    cases_dir = tmp_path / "cases"
+    cases_dir.mkdir()
+    case = _valid_static_case()
+    (cases_dir / f"{case['id']}.json").write_text(json.dumps(case), encoding="utf-8")
+    sidecar = tmp_path / "corpus.sha256"
+
+    # --fingerprint prints the digest and exits 0.
+    assert fs_runner.main(["--cases", str(cases_dir), "--fingerprint"]) == 0
+    digest = capsys.readouterr().out.strip()
+    assert digest == fs_corpus.fingerprint(cases_dir)
+
+    # Mismatched sidecar fails with exit 2 unless --allow-unfrozen or --update-corpus.
+    sidecar.write_text("0" * 64 + "\n", encoding="utf-8")
+    assert fs_runner.main(["--cases", str(cases_dir), "--min-cases", "1"]) == 2
+    assert "corpus.sha256 does not match" in capsys.readouterr().err
+
+    # --update-corpus without --root records the fingerprint and exits 0.
+    assert fs_runner.main(["--cases", str(cases_dir), "--min-cases", "1", "--update-corpus"]) == 0
+    assert sidecar.read_text(encoding="utf-8").strip() == digest
+    assert "recorded corpus fingerprint" in capsys.readouterr().out
+
+    # --list prints matching cases and exits 0; unknown --only exits 2.
+    assert fs_runner.main(["--cases", str(cases_dir), "--list"]) == 0
+    assert "synthetic-case: Synthetic case" in capsys.readouterr().out
+    assert fs_runner.main(["--cases", str(cases_dir), "--only", "missing-id"]) == 2
+    assert "unknown case ids" in capsys.readouterr().err
+
+    # Missing --root without --update-corpus exits 2.
+    assert fs_runner.main(["--cases", str(cases_dir), "--min-cases", "1"]) == 2
+    assert "at least one --root is required" in capsys.readouterr().err
+
+    # Full run with --out and --md writes both artifacts and exits 0.
+    root = tmp_path / "fleet"
+    root.mkdir()
+    (root / "RULES.md").write_text("rule\n", encoding="utf-8")
+    out_json = tmp_path / "artifacts" / "out.json"
+    out_md = tmp_path / "artifacts" / "out.md"
+    code = fs_runner.main(
+        [
+            "--cases",
+            str(cases_dir),
+            "--root",
+            str(root),
+            "--no-baseline",
+            "--min-cases",
+            "1",
+            "--check",
+            "--out",
+            str(out_json),
+            "--md",
+            str(out_md),
+        ]
+    )
+    assert code == 0
+    payload = json.loads(out_json.read_text(encoding="utf-8"))
+    assert payload["pass_rate"] == 1.0
+    assert payload["cases"][0]["id"] == "synthetic-case"
+    assert "1/1 cases pass" in out_md.read_text(encoding="utf-8")

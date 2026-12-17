@@ -296,54 +296,51 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return ap.parse_args(argv)
 
 
-def main(argv: list[str] | None = None) -> int:
-    args = parse_args(argv)
-    if args.fingerprint:
-        print(fs_corpus.fingerprint(args.cases))
-        return 0
+def _check_corpus_fingerprint(args: argparse.Namespace) -> tuple[str, int | None]:
+    """Verify or update the corpus fingerprint sidecar; return (fingerprint, error_code)."""
     sidecar = args.cases.parent / "corpus.sha256"
     current = fs_corpus.fingerprint(args.cases)
     if args.update_corpus:
         sidecar.write_text(current + "\n", encoding="utf-8")
-    elif not args.allow_unfrozen:
-        recorded = sidecar.read_text(encoding="utf-8").split()[0] if sidecar.exists() else ""
-        if recorded and recorded != current:
-            print(
-                "corpus.sha256 does not match the cases; update it in the same change as the case "
-                "(`--update-corpus`) or pass --allow-unfrozen",
-                file=sys.stderr,
-            )
-            return 2
+        return current, None
+    if args.allow_unfrozen:
+        return current, None
+    recorded = sidecar.read_text(encoding="utf-8").split()[0] if sidecar.exists() else ""
+    if recorded and recorded != current:
+        print(
+            "corpus.sha256 does not match the cases; update it in the same change as the case "
+            "(`--update-corpus`) or pass --allow-unfrozen",
+            file=sys.stderr,
+        )
+        return current, 2
+    return current, None
+
+
+def _select_cases(args: argparse.Namespace) -> tuple[list[dict] | None, int | None]:
+    """Load and filter cases for the run; return (cases, early_exit_code)."""
     cases = fs_corpus.load(args.cases)
     if args.only:
         known = {case["id"] for case in cases}
         unknown = sorted(set(args.only) - known)
         if unknown:
             print(f"unknown case ids: {unknown}", file=sys.stderr)
-            return 2
-        cases = [case for case in cases if case["id"] in set(args.only)]
+            return None, 2
+        selected = set(args.only)
+        cases = [case for case in cases if case["id"] in selected]
     if args.list:
         for case in cases:
             print(f"{case['id']}: {case['title']}")
-        return 0
+        return None, 0
     if len(cases) < args.min_cases:
         print(f"corpus has {len(cases)} cases, fewer than --min-cases {args.min_cases}", file=sys.stderr)
-        return 2
-    if not args.root:
-        if args.update_corpus:
-            print(f"recorded corpus fingerprint {current}")
-            return 0
-        print("at least one --root is required to grade the steering tree", file=sys.stderr)
-        return 2
-    globs = fs_grade.cases_globs(cases)
-    index = fs_grade.FileIndex(collect_roots(args.root, globs=globs))
-    results = fs_grade.grade_cases(cases, index)
+        return None, 2
+    return cases, None
 
-    if args.engine_url:
-        live = run_live(cases, index, args)
-        for result in results:
-            result.live = live.get(result.id, [])
 
+def _evaluate_baseline(
+    args: argparse.Namespace, cases: list[dict], results: list[fs_grade.CaseResult]
+) -> list[str]:
+    """Compare results against the baseline or update it when requested."""
     regressions: list[str] = []
     if not args.no_baseline and args.baseline.exists() and not args.update_baseline:
         prev = load_baseline(args.baseline)
@@ -352,7 +349,11 @@ def main(argv: list[str] | None = None) -> int:
         regressions += baseline_gate(prev, results, subset=bool(args.only))
     if args.update_baseline:
         write_baseline(args.baseline, cases, results, args.min_cases)
+    return regressions
 
+
+def _report_results(results: list[fs_grade.CaseResult], regressions: list[str]) -> None:
+    """Print pass summary to stdout and failing checks / regressions to stderr."""
     passed = sum(1 for r in results if r.ok)
     print(f"{passed}/{len(results)} cases pass")
     for result in results:
@@ -364,6 +365,11 @@ def main(argv: list[str] | None = None) -> int:
     for item in regressions:
         print(f"REGRESSION {item}", file=sys.stderr)
 
+
+def _write_outputs(
+    args: argparse.Namespace, results: list[fs_grade.CaseResult], regressions: list[str]
+) -> None:
+    """Write optional JSON, markdown, and journal outputs."""
     if args.out:
         args.out.parent.mkdir(parents=True, exist_ok=True)
         args.out.write_text(
@@ -393,10 +399,39 @@ def main(argv: list[str] | None = None) -> int:
     if args.journal:
         journal(args, results)
 
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    if args.fingerprint:
+        print(fs_corpus.fingerprint(args.cases))
+        return 0
+    current, fp_exit = _check_corpus_fingerprint(args)
+    if fp_exit is not None:
+        return fp_exit
+    cases, select_exit = _select_cases(args)
+    if select_exit is not None or cases is None:
+        return 0 if select_exit is None else select_exit
+    if not args.root:
+        if args.update_corpus:
+            print(f"recorded corpus fingerprint {current}")
+            return 0
+        print("at least one --root is required to grade the steering tree", file=sys.stderr)
+        return 2
+    globs = fs_grade.cases_globs(cases)
+    index = fs_grade.FileIndex(collect_roots(args.root, globs=globs))
+    results = fs_grade.grade_cases(cases, index)
+
+    if args.engine_url:
+        live = run_live(cases, index, args)
+        for result in results:
+            result.live = live.get(result.id, [])
+
+    regressions = _evaluate_baseline(args, cases, results)
+    _report_results(results, regressions)
+    _write_outputs(args, results, regressions)
+
     failed = any(not r.ok for r in results)
-    if args.check and (failed or regressions):
-        return 1
-    return 0
+    return 1 if args.check and (failed or regressions) else 0
 
 
 if __name__ == "__main__":

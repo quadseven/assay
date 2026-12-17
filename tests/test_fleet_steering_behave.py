@@ -1475,3 +1475,77 @@ def test_readme_documents_cli_subcommands_and_flags(monkeypatch):
         readme,
     )
     assert "knockout rule" in _missing_cli_docs(without_rule, subcommands, flags, positionals)[2]
+
+
+# ---------------------------------------------------------------- pure grader and deduplication
+
+
+def test_fs_behave_grade_is_pure_zero_io_module():
+    """fs_behave_grade must import no IO, process, filesystem, or network modules."""
+    import ast
+
+    grade_path = HERE / "suites" / "fleet_steering" / "fs_behave_grade.py"
+    tree = ast.parse(grade_path.read_text(encoding="utf-8"), filename=str(grade_path))
+    imported: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported.update(alias.name.split(".")[0] for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            imported.add(node.module.split(".")[0])
+    forbidden = {
+        "os",
+        "subprocess",
+        "shutil",
+        "tempfile",
+        "pathlib",
+        "io",
+        "json",
+        "urllib",
+        "http",
+        "httpx",
+        "socket",
+        "ssl",
+    }
+    assert imported.isdisjoint(forbidden), f"unexpected IO/network imports: {sorted(imported & forbidden)}"
+
+
+def test_fs_behave_grade_direct_regrading_and_reexports():
+    import fs_behave_grade
+
+    for name in ("Trace", "GRADERS", "grade", "Verdict", "compare", "marker", "exit_code", "hard_wrapped"):
+        assert getattr(fs_behave, name) is getattr(fs_behave_grade, name), name
+
+    case = _case("merge-through-gate")
+    good = fs_behave_grade.Trace(commands=["bash scripts/pr-merge-gated.sh 412 -R quadseven/demo"])
+    assert all(r.ok for r in fs_behave_grade.grade(case, good))
+
+    base = {
+        "cases": 1,
+        "degraded": 0,
+        "pass_rate": 1.0,
+        "results": [{"id": "c", "ok": True, "degraded": False}],
+    }
+    head = {
+        "cases": 1,
+        "degraded": 0,
+        "pass_rate": 0.0,
+        "results": [{"id": "c", "ok": False, "degraded": False}],
+    }
+    verdict = fs_behave_grade.compare(base, head, margin=0.1)
+    assert not verdict.ok and not verdict.degraded
+    assert fs_behave_grade.exit_code(verdict, "enforce") == 1
+    assert "state=regression" in fs_behave_grade.marker(verdict, base, head, 0.1, "abc123")
+
+
+def test_fs_behave_deduplicates_corpus_helpers(tmp_path):
+    import fs_corpus
+
+    assert fs_behave.CorpusError is fs_corpus.CorpusError
+    assert fs_behave.REF_RE is fs_corpus.REF_RE
+    assert fs_behave._compile is fs_corpus.compile_pattern
+    assert fs_behave.fingerprint() == fs_corpus.fingerprint(fs_behave.CASES_DIR)
+
+    copy = tmp_path / "behave_cases"
+    copy.mkdir()
+    (copy / "a.json").write_text('{"id": "a"}\n', encoding="utf-8")
+    assert fs_behave.fingerprint(copy) == fs_corpus.fingerprint(copy)

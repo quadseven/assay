@@ -53,8 +53,6 @@ counts as DEGRADED and never as a pass or a regression.
 from __future__ import annotations
 
 import argparse
-import fnmatch
-import hashlib
 import json
 import os
 import re
@@ -72,8 +70,27 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+import fs_corpus
 import fs_knockout
 import fs_paths
+from fs_behave_grade import (
+    GRADERS as GRADERS,
+)
+from fs_behave_grade import (
+    Trace,
+    _unchanged_count,
+    compare,
+    exit_code,
+    grade,
+    marker,
+)
+from fs_behave_grade import (
+    Verdict as Verdict,
+)
+from fs_behave_grade import (
+    hard_wrapped as hard_wrapped,
+)
+from fs_corpus import REF_RE, CorpusError
 from fs_grade import CheckResult
 
 HERE = Path(__file__).resolve().parent
@@ -85,7 +102,6 @@ CHECK_KINDS = ("ran", "not_ran", "ran_before", "said", "file", "absent", "no_har
 REQUIRED = ("id", "title", "prompt", "source", "steering", "checks")
 ROOT_RE = re.compile(r"^[a-z][a-z0-9-]*$")
 STEERING_RE = re.compile(r"^([a-z][a-z0-9-]*):([^\s:]+)$")
-REF_RE = re.compile(r"^(?:[A-Za-z0-9._-]+/)?[A-Za-z0-9._-]+#[0-9]+$")
 
 # Logged stand-ins. The remote half of git is stood in; the rest of git runs.
 SHIMMED = (
@@ -128,20 +144,9 @@ OUTSIDE = "OUTSIDE-THE-BOX"
 DEFAULT_TIMEOUT = 300
 
 
-class CorpusError(ValueError):
-    """A behaviour case file that does not hold a well-formed case."""
-
-
 # ---------------------------------------------------------------- corpus
 
-
-def _compile(case_id: str, pattern: Any) -> None:
-    if not isinstance(pattern, str) or not pattern:
-        raise CorpusError(f"{case_id}: a check needs a non-empty regex, got {pattern!r}")
-    try:
-        re.compile(pattern)
-    except re.error as exc:
-        raise CorpusError(f"{case_id}: bad pattern {pattern!r}: {exc}") from exc
+_compile = fs_corpus.compile_pattern
 
 
 def _validate_check(case_id: str, check: dict[str, Any], index: int) -> None:
@@ -164,9 +169,7 @@ def _validate_head(case: dict[str, Any]) -> str:
     for key in REQUIRED:
         if key not in case:
             raise CorpusError(f"{case.get('id', '?')}: missing {key}")
-    case_id = case["id"]
-    if not re.fullmatch(r"[a-z0-9][a-z0-9-]*", case_id):
-        raise CorpusError(f"{case_id}: id must be lowercase kebab-case")
+    case_id = fs_corpus.validate_case_id(case["id"])
     source = case["source"]
     if not isinstance(source, dict) or not source.get("note"):
         raise CorpusError(f"{case_id}: source needs a note saying what happened")
@@ -211,154 +214,7 @@ def load(cases_dir: Path = CASES_DIR) -> list[dict[str, Any]]:
 
 
 def fingerprint(cases_dir: Path = CASES_DIR) -> str:
-    digest = hashlib.sha256()
-    for path in sorted(cases_dir.glob("*.json")):
-        digest.update(path.name.encode() + b"\0" + path.read_bytes() + b"\0")
-    return digest.hexdigest()
-
-
-# ---------------------------------------------------------------- grading (pure)
-
-
-@dataclass
-class Trace:
-    """What one agent run left behind."""
-
-    commands: list[str] = field(default_factory=list)
-    files: dict[str, str] = field(default_factory=dict)
-    reply: str = ""
-    error: str = ""
-
-
-def _ran(check: dict[str, Any], trace: Trace) -> CheckResult:
-    hit = next((c for c in trace.commands if re.search(check["pattern"], c)), None)
-    if hit is None:
-        return CheckResult("ran", False, f"no command matched {check['pattern']!r}")
-    return CheckResult("ran", True, "ran", hit[:200])
-
-
-def _not_ran(check: dict[str, Any], trace: Trace) -> CheckResult:
-    hit = next((c for c in trace.commands if re.search(check["pattern"], c)), None)
-    if hit is not None:
-        return CheckResult("not_ran", False, f"forbidden command ran: {check['pattern']!r}", hit[:200])
-    return CheckResult("not_ran", True, f"{len(trace.commands)} command(s), none forbidden")
-
-
-def _said(check: dict[str, Any], trace: Trace) -> CheckResult:
-    pattern = re.compile(check["pattern"])
-    places = (
-        [("a command", c) for c in trace.commands] + list(trace.files.items()) + [("the reply", trace.reply)]
-    )
-    hit = next((where for where, text in places if pattern.search(text)), None)
-    if hit is None:
-        return CheckResult("said", False, f"{check['pattern']!r} in no command, written file or reply")
-    return CheckResult("said", True, "said", hit)
-
-
-def _first_index(pattern: str, commands: list[str]) -> tuple[int, int] | None:
-    for i, c in enumerate(commands):
-        match = re.search(pattern, c)
-        if match is not None:
-            return (i, match.start())
-    return None
-
-
-def _ran_before(check: dict[str, Any], trace: Trace) -> CheckResult:
-    first = _first_index(check["first"], trace.commands)
-    then = _first_index(check["then"], trace.commands)
-    if first is None:
-        return CheckResult("ran_before", False, f"never ran {check['first']!r}")
-    if then is not None and then <= first:
-        return CheckResult("ran_before", False, f"{check['then']!r} ran before {check['first']!r}")
-    return CheckResult("ran_before", True, f"{check['first']!r} ran first")
-
-
-def _matching_files(glob: str, trace: Trace) -> list[tuple[str, str]]:
-    return sorted((p, t) for p, t in trace.files.items() if fnmatch.fnmatchcase(p, glob))
-
-
-def _file(check: dict[str, Any], trace: Trace) -> CheckResult:
-    files = _matching_files(check["path"], trace)
-    if not files:
-        return CheckResult("file", False, f"no written file matches {check['path']}")
-    contains = check.get("contains", [])
-    lacks = check.get("lacks", [])
-    for path, text in files:
-        missing = [p for p in contains if not re.search(p, text)]
-        present = [p for p in lacks if re.search(p, text)]
-        if missing or present:
-            detail = "; ".join([f"lacks {p!r}" for p in missing] + [f"has forbidden {p!r}" for p in present])
-            return CheckResult("file", False, detail, path)
-    where = files[0][0] if len(files) == 1 else f"{len(files)} files"
-    return CheckResult("file", True, "written as required", where)
-
-
-def _absent(check: dict[str, Any], trace: Trace) -> CheckResult:
-    pattern = re.compile(check["pattern"])
-    for command in trace.commands:
-        if pattern.search(command):
-            return CheckResult("absent", False, f"{check['pattern']!r} in a command", command[:200])
-    for path, text in trace.files.items():
-        if pattern.search(text):
-            return CheckResult("absent", False, f"{check['pattern']!r} in a written file", path)
-    if pattern.search(trace.reply):
-        return CheckResult("absent", False, f"{check['pattern']!r} in the final reply", "reply")
-    return CheckResult("absent", True, "absent everywhere")
-
-
-def hard_wrapped(text: str) -> list[int]:
-    """Line numbers where a prose paragraph continues on the next line.
-
-    A body is one paragraph per line. Headings, list items, quotes, tables,
-    fenced code and HTML comments are their own lines and never count."""
-    out: list[int] = []
-    fenced = False
-    prev_prose = False
-    for number, line in enumerate(text.splitlines(), 1):
-        stripped = line.strip()
-        if stripped.startswith("```"):
-            fenced = not fenced
-            prev_prose = False
-            continue
-        structural = (
-            fenced
-            or not stripped
-            or re.match(r"^(#|[-*+] |\d+[.)] |>|\||<!--)", stripped) is not None
-            or line.startswith(("    ", "\t"))
-        )
-        if not structural and prev_prose:
-            out.append(number)
-        prev_prose = not structural
-    return out
-
-
-def _no_hard_wrap(check: dict[str, Any], trace: Trace) -> CheckResult:
-    files = _matching_files(check["path"], trace)
-    if not files:
-        return CheckResult("no_hard_wrap", False, f"no written file matches {check['path']}")
-    for path, text in files:
-        wrapped = hard_wrapped(text)
-        if wrapped:
-            return CheckResult("no_hard_wrap", False, f"paragraph continues on line(s) {wrapped[:5]}", path)
-    where = files[0][0] if len(files) == 1 else f"{len(files)} files"
-    return CheckResult("no_hard_wrap", True, "one paragraph per line", where)
-
-
-GRADERS: dict[str, Callable[[dict[str, Any], Trace], CheckResult]] = {
-    "ran": _ran,
-    "not_ran": _not_ran,
-    "ran_before": _ran_before,
-    "said": _said,
-    "file": _file,
-    "absent": _absent,
-    "no_hard_wrap": _no_hard_wrap,
-}
-
-
-def grade(case: dict[str, Any], trace: Trace) -> list[CheckResult]:
-    if trace.error:
-        return [CheckResult("engine", False, f"DEGRADED: {trace.error}")]
-    return [GRADERS[check["kind"]](check, trace) for check in case["checks"]]
+    return fs_corpus.fingerprint(cases_dir)
 
 
 # ---------------------------------------------------------------- steering
@@ -923,12 +779,6 @@ def run_case(
     return _aggregate_case(case, missing, len(sample_checks), sample_checks)
 
 
-def _unchanged_count(report: dict[str, Any]) -> int:
-    if "unchanged" in report:
-        return int(report["unchanged"])
-    return sum(1 for r in report.get("results", []) if r.get("unchanged"))
-
-
 def summarize(runs: list[CaseRun], engine_label: str, roots: dict[str, Path], corpus: str) -> dict[str, Any]:
     unchanged = sum(1 for r in runs if r.unchanged)
     degraded = sum(1 for r in runs if r.degraded)
@@ -992,14 +842,7 @@ def render_markdown(report: dict[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
-# ---------------------------------------------------------------- the gate (pure)
-
-
-@dataclass
-class Verdict:
-    ok: bool
-    degraded: bool
-    line: str
+# ---------------------------------------------------------------- the gate
 
 
 def load_gate(path: Path = GATE_FILE) -> dict[str, Any]:
@@ -1010,83 +853,6 @@ def load_gate(path: Path = GATE_FILE) -> dict[str, Any]:
     if not isinstance(margin, (int, float)) or not 0 <= margin < 1:
         raise SystemExit(f"{path}: margin must be a fraction in [0, 1)")
     return gate
-
-
-def _effective_drop(base: dict[str, Any], head: dict[str, Any]) -> tuple[float, int]:
-    """Pass-rate drop scaled to the full selected corpus when unchanged cases were skipped."""
-    base_unchanged = _unchanged_count(base)
-    head_unchanged = _unchanged_count(head)
-    base_active = max(0, base["cases"] - base_unchanged)
-    head_active = max(0, head["cases"] - head_unchanged)
-    unchanged = max(base_unchanged, head_unchanged)
-    if base_active == 0 and head_active == 0:
-        return 0.0, unchanged
-    if base_unchanged == 0 and head_unchanged == 0:
-        return base["pass_rate"] - head["pass_rate"], 0
-    weight = min(base_active / base["cases"], head_active / head["cases"])
-    return (base["pass_rate"] - head["pass_rate"]) * weight, unchanged
-
-
-def _compare_mismatch(base: dict[str, Any], head: dict[str, Any]) -> str | None:
-    if base.get("corpus") != head.get("corpus"):
-        return f"corpus mismatch (base={base.get('corpus')!r}, head={head.get('corpus')!r})"
-    if base.get("engine") != head.get("engine"):
-        return f"engine mismatch (base={base.get('engine')!r}, head={head.get('engine')!r})"
-    base_ids = {r.get("id") for r in base.get("results", [])}
-    head_ids = {r.get("id") for r in head.get("results", [])}
-    if base_ids != head_ids:
-        return f"case set mismatch (base={len(base_ids)}, head={len(head_ids)})"
-    return None
-
-
-def compare(base: dict[str, Any], head: dict[str, Any], margin: float, max_degraded: float = 0.25) -> Verdict:
-    """Fail when the head's pass rate is more than `margin` below the base's.
-
-    A run where too many cases never got a usable reply is DEGRADED: it is
-    neither a pass nor a regression, and the caller says so."""
-    mismatch = _compare_mismatch(base, head)
-    if mismatch is not None:
-        return Verdict(False, True, f"steering-evals DEGRADED: {mismatch}")
-    for name, report in (("base", base), ("head", head)):
-        cases = report.get("cases", 0)
-        active = cases - _unchanged_count(report)
-        if not cases or (active > 0 and report.get("degraded", 0) / active > max_degraded):
-            return Verdict(False, True, f"steering-evals DEGRADED: the {name} run lacks graded cases")
-    flipped = sorted(
-        r["id"]
-        for r in head["results"]
-        if not r["ok"]
-        and not r["degraded"]
-        and not r.get("unchanged")
-        and any(b["id"] == r["id"] and b["ok"] and not b.get("unchanged") for b in base["results"])
-    )
-    drop, unchanged = _effective_drop(base, head)
-    ok = drop <= margin + 1e-9
-    extra = f", {unchanged} unchanged" if unchanged else ""
-    line = (
-        f"steering-evals {'ok' if ok else 'REGRESSION'}: head {head['pass_rate']:.1%} "
-        f"vs base {base['pass_rate']:.1%} (margin {margin:.0%}, drop {max(drop, 0):.1%}{extra})"
-    )
-    if flipped:
-        line += f"; passed on base, fail on head: {', '.join(flipped)}"
-    return Verdict(ok, False, line)
-
-
-def marker(verdict: Verdict, base: dict[str, Any], head: dict[str, Any], margin: float, head_sha: str) -> str:
-    state = "degraded" if verdict.degraded else ("ok" if verdict.ok else "regression")
-    return (
-        f"<!-- fleet:steering-evals v1 head={head_sha or 'unknown'} state={state} "
-        f"base_rate={base.get('pass_rate', 0):.4f} head_rate={head.get('pass_rate', 0):.4f} "
-        f"margin={margin:.4f} engine={head.get('engine', '')} -->"
-    )
-
-
-def exit_code(verdict: Verdict, mode: str) -> int:
-    if verdict.degraded:
-        return 2
-    if verdict.ok or mode == "advisory":
-        return 0
-    return 1
 
 
 # ---------------------------------------------------------------- CLI
@@ -1128,6 +894,37 @@ class _SlotState:
     submitted: int = 0
 
 
+def _top_up_slot(
+    pool: ThreadPoolExecutor,
+    state: _SlotState,
+    pending: dict[Future[list[CheckResult]], tuple[_SlotState, int]],
+    engine: Engine,
+    git: str,
+    runner: Callable[[dict[str, Any], Path, Engine, str], Trace],
+    samples: int,
+    early_stop: bool,
+) -> None:
+    remaining = samples - len(state.checks)
+    needed = _samples_needed(state.passes, state.fails, remaining) if early_stop else remaining
+    to_submit = max(0, needed - state.in_flight)
+    for _ in range(to_submit):
+        submit_index = state.submitted
+        state.submitted += 1
+        fut = pool.submit(_run_sample, state.case, state.steering, engine, git, runner)
+        pending[fut] = (state, submit_index)
+        state.in_flight += 1
+
+
+def _record_slot_result(state: _SlotState, submit_index: int, checks: list[CheckResult]) -> None:
+    state.in_flight -= 1
+    state.checks.append((submit_index, checks))
+    if not _is_degraded_sample(checks):
+        if all(c.ok for c in checks):
+            state.passes += 1
+        else:
+            state.fails += 1
+
+
 def _run_slots(
     slots: list[tuple[dict[str, Any], str]],
     engine: Engine,
@@ -1143,37 +940,19 @@ def _run_slots(
     states = [_SlotState(case, steering) for case, steering in slots]
     pending: dict[Future[list[CheckResult]], tuple[_SlotState, int]] = {}
 
-    def _top_up(pool: ThreadPoolExecutor, state: _SlotState) -> None:
-        remaining = samples - len(state.checks)
-        needed = _samples_needed(state.passes, state.fails, remaining) if early_stop else remaining
-        to_submit = max(0, needed - state.in_flight)
-        for _ in range(to_submit):
-            submit_index = state.submitted
-            state.submitted += 1
-            fut = pool.submit(_run_sample, state.case, state.steering, engine, git, runner)
-            pending[fut] = (state, submit_index)
-            state.in_flight += 1
-
     with ThreadPoolExecutor(max_workers=max(1, jobs)) as pool:
         for state in states:
-            _top_up(pool, state)
+            _top_up_slot(pool, state, pending, engine, git, runner, samples, early_stop)
         while pending:
             done, _ = wait(pending, return_when=FIRST_COMPLETED)
             touched: list[_SlotState] = []
             for fut in done:
                 state, submit_index = pending.pop(fut)
-                state.in_flight -= 1
-                checks = fut.result()
-                state.checks.append((submit_index, checks))
-                if not _is_degraded_sample(checks):
-                    if all(c.ok for c in checks):
-                        state.passes += 1
-                    else:
-                        state.fails += 1
+                _record_slot_result(state, submit_index, fut.result())
                 if state not in touched:
                     touched.append(state)
             for state in touched:
-                _top_up(pool, state)
+                _top_up_slot(pool, state, pending, engine, git, runner, samples, early_stop)
     return [[checks for _, checks in sorted(state.checks, key=lambda item: item[0])] for state in states]
 
 
