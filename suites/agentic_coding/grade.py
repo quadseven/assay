@@ -133,12 +133,13 @@ def _is_nonneg_int(value: object) -> bool:
 
 
 def _read_structured_verdict(verdict: object, exit_code: int) -> PytestRun:
-    """Validate a structured verdict emitted by the grader-owned pytest plugin.
+    """Validate a structured verdict aggregated by the trusted grader parent.
 
     Requires the verdict dict to exist, carry integer counts and exit_code,
-    and agree with the subprocess exit code. A run is green only when
-    `exit_code == 0`, `failed == 0`, `skipped == 0`, `collected > 0`, and
-    `passed == collected`.
+    and agree with the aggregated exit code. When `expected` is provided, it
+    must be a positive integer and `collected >= expected`. A run is green
+    only when `exit_code == 0`, `failed == 0`, `skipped == 0`, `collected > 0`,
+    and `passed == collected`.
     """
     if not isinstance(verdict, dict):
         return PytestRun(passed=0, failed=0, parsed=False)
@@ -156,6 +157,10 @@ def _read_structured_verdict(verdict: object, exit_code: int) -> PytestRun:
         and not isinstance(verdict_exit_code, bool)
     ):
         return PytestRun(passed=0, failed=0, parsed=False)
+    if "expected" in verdict:
+        expected = verdict["expected"]
+        if not _is_nonneg_int(expected) or expected <= 0 or collected < expected:
+            return PytestRun(passed=0, failed=0, parsed=False)
     if verdict_exit_code != exit_code:
         return PytestRun(passed=0, failed=0, parsed=False)
     if failed == 0 and skipped == 0:
@@ -190,10 +195,10 @@ def read_pytest_run(
 ) -> PytestRun:
     """The verdict of one pytest run, from its structured verdict or report stream.
 
-    When `verdict` is supplied (including `None`, indicating the grader plugin
-    did not emit a valid JSON verdict over the dedicated pipe FD), the verdict
-    is authoritative and must exist, agree with `exit_code`, and account for
-    every collected test before the run can be green.
+    When `verdict` is supplied (including `None`, indicating the isolated test
+    run did not produce a valid structured verdict), the verdict is
+    authoritative and must exist, agree with `exit_code`, and account for
+    every expected/collected test before the run can be green.
 
     Legacy two-argument callers (`verdict` omitted) fall back to parsing stdout
     against `exit_code`, rejecting a trailing green summary when `exit_code != 0`
