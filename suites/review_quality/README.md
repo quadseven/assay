@@ -16,17 +16,31 @@ deadline (`--timeout`, default `45.0` s).
 
 `--historical` adds real pull requests: every case of the frozen
 `suites/pr_review/cases.json` (30 merged pull requests later reverted or
-hotfixed, 20 clean controls), its diff read with `gh` at run time. Use
+hotfixed, 20 clean controls), its unified diff read with `gh` at run time via
+immutable `repos/{repo}/compare/{base_sha}...{head_sha}` calls. Use
 `--gh-workers N` (default `6`, validated `>= 1`) to bound concurrent GitHub
 reads and `--no-cache` to bypass GitHub disk cache reads and refresh cached
-entries. `rq_history.py` converts them and refuses a `cases.json` that no longer
-matches its `corpus.sha256`. A historical defect is caught by a finding within
-6 lines of a range pr_review located. A reverted change (`whole_pr`) has no
-narrower location, so any high or critical finding on it counts as a catch,
-except findings whose `rule` starts with `lint-`
+entries. `rq_history.py` converts them, refuses a `cases.json` that no longer
+matches its `corpus.sha256`, and verifies every case fail-closed against
+`suites/pr_review/replay_digests.json`: missing, malformed, or mismatched
+`diff_sha256` entries raise `ReplayDigestError`. `rq_runner.py --historical`
+does not expose `--allow-unverified`, so runner historical runs always enforce
+digest verification. A historical defect is caught by a finding within 6 lines
+of a range pr_review located. A reverted change (`whole_pr`) has no narrower
+location, so any high or critical finding on it counts as a catch, except
+findings whose `rule` starts with `lint-`
 (`PR_SCOPE_IGNORED_RULE_PREFIXES = ("lint-",)` in `rq_grade.py`). These diffs
 change 16 to 5,303 lines (median 301), so they report as their own size, `hist`,
 beside the 10k and 40k synthetic sizes.
+
+To load and verify the historical cases directly without calling models, run
+the standalone `rq_history.py` CLI (`--gh-workers`, default `6`, validated
+`>= 1`; `--no-cache`; and `--allow-unverified` to skip SHA-256 diff digest
+verification for unpinned local experiments only):
+
+```
+uv run python suites/review_quality/rq_history.py [--gh-workers 6] [--no-cache] [--allow-unverified]
+```
 
 ```
 OPENCODE_GO_API_KEY=... uv run python suites/review_quality/rq_runner.py --reps 2 --out /tmp/run
@@ -68,8 +82,12 @@ about 90 minutes. The runner prints the planned share first and refuses above
 
 ## Self-hosted endpoints
 
-`--base-url` points the runner at any OpenAI-compatible chat-completions URL and `--models` then names
-served model ids. Use `--sizes 10k`, `--concurrency 1` and `--warmup` on shared GPUs, and watch
+`--base-url` points the runner at any OpenAI-compatible chat-completions URL and
+`--models` then names served model ids. `--concurrency` sets concurrent
+in-flight requests (default `4`, validated `>= 1`), and `--warmup` sends one
+unscored probe per model before the main run while sharing a single
+`httpx.AsyncClient` and concurrency semaphore with the main run. Use
+`--sizes 10k`, `--concurrency 1` and `--warmup` on shared GPUs, and watch
 temperatures: long prefills are sustained load.
 
 ## Labeled review-comment slice
