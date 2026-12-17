@@ -31,6 +31,7 @@ llmobs = ["ddtrace>=4.15.6"]
 [dependency-groups]
 dev = [
     "pytest>=8.0",
+    "pytest-xdist>=3.6",
     "ruff==0.15.10",
 ]
 
@@ -42,7 +43,7 @@ dev = [
 # than the modules being repackaged.
 pythonpath = ["suites/nutrition", "suites/nutrition/scripts", "suites/spark_serving", "suites/agentic_coding", "suites/review_quality", "suites/persona_chat", "suites/loom_lanes", "suites/lane_review", "suites/loom_gates", "suites/pr_review", "suites/fleet_steering", "tools"]
 testpaths = ["tests"]
-addopts = "-q"
+addopts = "-q -n auto --dist worksteal"
 markers = ["integration: subprocess, socket, or sandbox integration tests"]
 
 [tool.ruff]
