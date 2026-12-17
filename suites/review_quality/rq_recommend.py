@@ -5,10 +5,11 @@ model is eligible only when it was measured at both 10k and 40k tokens and, at
 each size, stays within the policy's limits below.
 
 Policies:
-- `policy="v1"` (default, unchanged): enforces `error`, `timeout`,
-  `empty_on_bug`, `catch`, and finite `cost`, and orders eligible models by
-  worst-size catch rate, then worst-size timeout, then 40k cost per review,
-  then name.
+- `policy="v1"` (default, unchanged): enforces `bad_json` and `transport_error`
+  (falling back to legacy `error` when neither split field is present),
+  `timeout`, `empty_on_bug`, `catch`, and finite `cost`, and orders eligible
+  models by worst-size catch rate, then worst-size timeout, then 40k cost per
+  review, then name.
 - `policy="v2"`: adds `fp_clean <= 25%` (`MAX_FP_CLEAN_V2 = 0.25`, matching
   `MAX_EMPTY_ON_BUG`) across required sizes (rejecting non-finite values or
   `> 25%`), and orders eligible models by worst-size catch rate, then
@@ -33,13 +34,17 @@ MAX_ERROR = 0.10
 MAX_EMPTY_ON_BUG = 0.25
 MAX_FP_CLEAN_V2 = 0.25
 
-_UPPER_LIMITS_V1 = (
-    ("error", "error", MAX_ERROR),
+_SPLIT_ERROR_LIMITS = (
+    ("bad_json", "bad_json", MAX_ERROR),
+    ("transport_error", "transport_error", MAX_ERROR),
+)
+_LEGACY_ERROR_LIMITS = (("error", "error", MAX_ERROR),)
+_BASE_UPPER_LIMITS_V1 = (
     ("timeout", "timeout", MAX_TIMEOUT),
     ("empty_on_bug", "empty on bug", MAX_EMPTY_ON_BUG),
 )
-_UPPER_LIMITS_V2 = (
-    *_UPPER_LIMITS_V1,
+_BASE_UPPER_LIMITS_V2 = (
+    *_BASE_UPPER_LIMITS_V1,
     ("fp_clean", "FP on clean", MAX_FP_CLEAN_V2),
 )
 
@@ -105,6 +110,13 @@ def _catch_fault(sizes: dict[str, dict], rows: list[dict]) -> list[str]:
     return []
 
 
+def _error_limits(rows: list[dict]) -> tuple[tuple[str, str, float], ...]:
+    """Select split bad_json/transport_error limits when present, else legacy error."""
+    if any("bad_json" in r or "transport_error" in r for r in rows):
+        return _SPLIT_ERROR_LIMITS
+    return _LEGACY_ERROR_LIMITS
+
+
 def _faults(sizes: dict[str, dict], policy: str = "v1") -> list[str]:
     """Every limit the model breaks, worst size first; empty when eligible."""
     _validate_policy(policy)
@@ -112,7 +124,8 @@ def _faults(sizes: dict[str, dict], policy: str = "v1") -> list[str]:
     if missing:
         return [f"not measured at {', '.join(missing)}"]
     rows = [sizes[s] for s in REQUIRED_SIZES]
-    limits = _UPPER_LIMITS_V2 if policy == "v2" else _UPPER_LIMITS_V1
+    base_limits = _BASE_UPPER_LIMITS_V2 if policy == "v2" else _BASE_UPPER_LIMITS_V1
+    limits = (*_error_limits(rows), *base_limits)
     faults = _upper_limit_faults(sizes, rows, limits)
     faults.extend(_catch_fault(sizes, rows))
     bad_cost = _non_finite_sizes(sizes, "cost")
