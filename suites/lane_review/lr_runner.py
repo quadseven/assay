@@ -3,6 +3,7 @@
     python suites/lane_review/lr_runner.py --grug ../grug            # this checkout
     python suites/lane_review/lr_runner.py --live                    # Elder at merge
     python suites/lane_review/lr_runner.py --grug ../grug --out results/x.json
+    python suites/lane_review/lr_runner.py --rescore results/x.json  # offline re-grade
 
 The corpus is fixtures/corpus.jsonl: anonymized lane pull requests, each
 labelled DAMAGING or GOOD by a person, with failure classes. No model runs
@@ -18,6 +19,7 @@ the PR closes.
 from __future__ import annotations
 
 import argparse
+import difflib
 import inspect
 import json
 import os
@@ -214,11 +216,153 @@ def _show(verdicts: list[lr_score.Verdict], which: str) -> None:
             print(f"{v.fixture_id} {v.label} {','.join(v.classes)} -> {v.findings} {v.error}")
 
 
-def _write(out: Path, name: str, s: lr_score.Score, verdicts: list[lr_score.Verdict]) -> None:
-    rows = [
-        {"id": v.fixture_id, "label": v.label, "findings": v.findings, "error": v.error} for v in verdicts
-    ]
+def _write(
+    out: Path,
+    name: str,
+    s: lr_score.Score,
+    verdicts: list[lr_score.Verdict],
+    *,
+    elder_live: dict[str, dict | None] | None = None,
+) -> None:
+    """Persist aggregate score and full per-fixture verdict inputs for offline re-scoring."""
+    rows = []
+    for v in verdicts:
+        row: dict = {
+            "id": v.fixture_id,
+            "label": v.label,
+            "classes": list(v.classes),
+            "findings": [
+                [rule, sev if isinstance(sev, str) else lr_score.normalize_severity(sev)]
+                for rule, sev in v.findings
+            ],
+            "error": v.error,
+        }
+        if elder_live is not None and v.fixture_id in elder_live:
+            row["elder_live"] = elder_live[v.fixture_id]
+        rows.append(row)
+    out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps({"source": name, "score": s.as_dict(), "verdicts": rows}, indent=1) + "\n")
+
+
+def _parse_findings(idx: int, raw: object) -> tuple[tuple[str, str], ...]:
+    """Validate and convert a stored findings list to (rule, severity) tuples."""
+    if not isinstance(raw, list):
+        raise ValueError(f"verdict[{idx}] is missing list 'findings'")
+    parsed: list[tuple[str, str]] = []
+    for item in raw:
+        if (
+            not isinstance(item, (list, tuple))
+            or len(item) != 2
+            or not isinstance(item[0], str)
+            or not isinstance(item[1], str)
+        ):
+            raise ValueError(f"verdict[{idx}] has invalid finding entry {item!r}")
+        parsed.append((item[0], item[1]))
+    return tuple(parsed)
+
+
+def _verdict_to_comparable(v: lr_score.Verdict) -> dict:
+    """Serialize a Verdict into a canonical dict for stored-vs-recomputed comparison."""
+    return {
+        "id": v.fixture_id,
+        "label": v.label,
+        "classes": list(v.classes),
+        "findings": [[rule, sev] for rule, sev in v.findings],
+        "error": v.error,
+    }
+
+
+def _parse_verdict_row(idx: int, row: object) -> tuple[lr_score.Verdict, dict]:
+    """Parse one stored verdict row and recompute its Verdict offline."""
+    if not isinstance(row, dict):
+        raise ValueError(f"verdict[{idx}] must be an object")
+    fixture_id = row.get("id")
+    label = row.get("label")
+    classes = row.get("classes")
+    error = row.get("error", "")
+    if not isinstance(fixture_id, str) or not fixture_id:
+        raise ValueError(f"verdict[{idx}] is missing string 'id'")
+    if not isinstance(label, str) or label not in lr_score.LABELS:
+        raise ValueError(f"verdict[{idx}] ({fixture_id}) has invalid 'label': {label!r}")
+    if not isinstance(classes, list) or not all(isinstance(c, str) for c in classes):
+        raise ValueError(f"verdict[{idx}] ({fixture_id}) is missing list[str] 'classes'")
+    if not isinstance(error, str):
+        raise ValueError(f"verdict[{idx}] ({fixture_id}) has non-string 'error'")
+    stored_findings = _parse_findings(idx, row.get("findings"))
+    stored_comparable = {
+        "id": fixture_id,
+        "label": label,
+        "classes": list(classes),
+        "findings": [[rule, sev] for rule, sev in stored_findings],
+        "error": error,
+    }
+    if "elder_live" in row:
+        live_raw = row["elder_live"]
+        if live_raw is not None and not isinstance(live_raw, dict):
+            raise ValueError(f"verdict[{idx}] ({fixture_id}) has non-object 'elder_live'")
+        recomputed = lr_score.live_verdict(
+            {"id": fixture_id, "label": label, "classes": classes, "elder_live": live_raw}
+        )
+        return recomputed, stored_comparable
+    return lr_score.Verdict(
+        fixture_id, label, tuple(classes), stored_findings, error=error
+    ), stored_comparable
+
+
+def rescore_data(stored: object) -> tuple[dict, dict, list[lr_score.Verdict], lr_score.Score, str]:
+    """Re-grade a stored lane_review result dict offline without network or corpus IO."""
+    if not isinstance(stored, dict):
+        raise ValueError("stored result must be a JSON object")
+    stored_score = stored.get("score")
+    if not isinstance(stored_score, dict):
+        raise ValueError("stored result is missing object 'score'")
+    raw_verdicts = stored.get("verdicts")
+    if not isinstance(raw_verdicts, list):
+        raise ValueError("stored result is missing list 'verdicts'")
+    source = stored.get("source")
+    source_name = source if isinstance(source, str) and source else "stored run"
+
+    recomputed_verdicts: list[lr_score.Verdict] = []
+    recomputed_rows: list[dict] = []
+    stored_rows: list[dict] = []
+    for idx, row in enumerate(raw_verdicts):
+        verdict, stored_row = _parse_verdict_row(idx, row)
+        recomputed_verdicts.append(verdict)
+        recomputed_rows.append(_verdict_to_comparable(verdict))
+        stored_rows.append(stored_row)
+
+    recomputed_score = lr_score.score(recomputed_verdicts)
+    recomputed = {"score": recomputed_score.as_dict(), "verdicts": recomputed_rows}
+    stored_comparable = {"score": dict(stored_score), "verdicts": stored_rows}
+    return recomputed, stored_comparable, recomputed_verdicts, recomputed_score, source_name
+
+
+def rescore(path: Path | str, *, show: str | None = None) -> int:
+    """Load a stored lane_review JSON file, re-grade offline, and verify exact match."""
+    evidence_path = Path(path)
+    try:
+        stored = json.loads(evidence_path.read_text(encoding="utf-8"))
+        recomputed, stored_comparable, verdicts, recomputed_score, source_name = rescore_data(stored)
+    except (OSError, json.JSONDecodeError, ValueError, KeyError, TypeError) as exc:
+        print(f"failed to rescore {evidence_path}: {exc}", file=sys.stderr)
+        return 1
+
+    if recomputed != stored_comparable:
+        diff = "".join(
+            difflib.unified_diff(
+                json.dumps(stored_comparable, indent=2, sort_keys=True).splitlines(keepends=True),
+                json.dumps(recomputed, indent=2, sort_keys=True).splitlines(keepends=True),
+                fromfile="stored",
+                tofile="recomputed",
+            )
+        )
+        print(f"stored summary does not match offline re-grade:\n{diff}", file=sys.stderr)
+        return 1
+
+    print(_report(source_name, recomputed_score))
+    if show:
+        _show(verdicts, show)
+    return 0
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -226,6 +370,11 @@ def _parser() -> argparse.ArgumentParser:
     src = ap.add_mutually_exclusive_group(required=True)
     src.add_argument("--grug", type=Path, help="a grug checkout to replay")
     src.add_argument("--live", action="store_true", help="Elder's recorded verdict at merge")
+    src.add_argument(
+        "--rescore",
+        type=Path,
+        help="re-grade a stored result JSON file offline and exit non-zero on mismatch",
+    )
     ap.add_argument("--corpus", type=Path, default=CORPUS)
     ap.add_argument("--out", type=Path, help="write the score and per-fixture verdicts as JSON")
     ap.add_argument("--show", choices=["missed", "fp", "all"], help="list fixtures")
@@ -251,6 +400,19 @@ def _check(ap: argparse.ArgumentParser, args: argparse.Namespace) -> None:
         ap.error("--pipeline replays a grug checkout: pass --grug")
     if args.pipeline and not os.environ.get("LR_GATEWAY_URL"):
         ap.error("--pipeline needs LR_GATEWAY_URL, the inference gateway's base URL")
+    if args.rescore is not None:
+        bad = [
+            flag
+            for flag, val in (
+                ("--out", args.out),
+                ("--only", args.only),
+                ("--sample", args.sample),
+                ("--cache", args.cache),
+            )
+            if val is not None
+        ]
+        if bad:
+            ap.error(f"--rescore cannot be combined with {', '.join(bad)}")
 
 
 def _selected(args: argparse.Namespace) -> list[dict]:
@@ -279,13 +441,17 @@ def main(argv: list[str] | None = None) -> int:
     ap = _parser()
     args = ap.parse_args(argv)
     _check(ap, args)
-    verdicts, name = _verdicts(args, _selected(args))
+    if args.rescore is not None:
+        return rescore(args.rescore, show=args.show)
+    selected = _selected(args)
+    verdicts, name = _verdicts(args, selected)
     s = lr_score.score(verdicts)
     print(_report(name, s))
     if args.show:
         _show(verdicts, args.show)
     if args.out:
-        _write(args.out, name, s, verdicts)
+        elder_live = {f["id"]: f.get("elder_live") for f in selected} if args.live else None
+        _write(args.out, name, s, verdicts, elder_live=elder_live)
     return 0
 
 
