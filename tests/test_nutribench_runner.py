@@ -857,3 +857,82 @@ def test_all_nutribench_runners_and_provider_embed_canonical_protocol(monkeypatc
         meal_description="1 apple (95 cal), ate half",
     )
     assert protocol in cloud_body["messages"][0]["content"]
+
+
+def test_nutribench_core_has_no_tools_imports():
+    """Verify nutribench_core.py stays pure stdlib with zero imports from tools/."""
+    tools_modules = {p.stem for p in (Path(core.__file__).resolve().parents[2] / "tools").glob("*.py")}
+    tree = ast.parse(Path(core.__file__).read_text(encoding="utf-8"))
+    imported: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported.update(alias.name.split(".")[0] for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            imported.add(node.module.split(".")[0])
+    assert imported.isdisjoint(tools_modules)
+
+
+@pytest.mark.parametrize("mod", [runner, cot_runner, rag_runner], ids=["base", "cot", "rag"])
+def test_local_nutrition_runners_support_checkpoint_resume_and_skip_transport_errors(
+    monkeypatch, tmp_path, capsys, mod
+):
+    """Verify --checkpoint persists non-error rows, skips them on resume, and retries transport errors."""
+    import checkpoint as checkpoint_mod
+
+    rows = [
+        {"meal_description": f"meal {i}", "energy": 400.0, "protein": 20.0, "carb": 50.0, "fat": 10.0}
+        for i in range(3)
+    ]
+    ckpt_path = tmp_path / f"{mod.__name__}.checkpoint.jsonl"
+    ok_payload = (
+        '{"reasoning": "ok", "energy": 400, "protein": 20, "carb": 50, "fat": 10}'
+        if mod is cot_runner
+        else '{"energy": 400, "protein": 20, "carb": 50, "fat": 10}'
+    )
+    first_calls: list[str] = []
+
+    def fail_on_second(url, payload, *, headers=None, timeout):
+        first_calls.append(payload["prompt"])
+        if "meal 1" in payload["prompt"]:
+            raise RuntimeError("transient network drop")
+        return {"response": ok_payload}
+
+    monkeypatch.setattr(mod, "_post_json", fail_on_second)
+    monkeypatch.setattr(mod, "load_split", lambda split, max_rows: rows)
+    if mod is rag_runner:
+        monkeypatch.setattr(mod, "retrieve_for_row", lambda desc: ([], ["meal"]))
+    argv = [
+        f"{mod.__name__}.py",
+        "--model",
+        "local-model",
+        "--max-rows",
+        "3",
+        "--concurrency",
+        "2",
+        "--checkpoint",
+        str(ckpt_path),
+    ]
+    monkeypatch.setattr(sys, "argv", argv)
+    assert mod.main() == 1
+    assert len(first_calls) == 3
+
+    resume_calls: list[str] = []
+
+    def succeed_remaining(url, payload, *, headers=None, timeout):
+        resume_calls.append(payload["prompt"])
+        return {"response": ok_payload}
+
+    monkeypatch.setattr(mod, "_post_json", succeed_remaining)
+    assert mod.main() == 0
+    assert len(resume_calls) == 1
+    assert "meal 1" in resume_calls[0]
+    assert "parse rate: 100.0%  (3/3)" in capsys.readouterr().out
+
+    # Mismatched model metadata must fail cleanly with CheckpointError.
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [f"{mod.__name__}.py", "--model", "other-model", "--max-rows", "3", "--checkpoint", str(ckpt_path)],
+    )
+    with pytest.raises(checkpoint_mod.CheckpointError, match="metadata mismatch"):
+        mod.main()

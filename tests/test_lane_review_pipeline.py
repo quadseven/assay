@@ -968,3 +968,10 @@ def test_fetch_diff_prefers_current_run_and_falls_back_to_run_of(grug, tmp_path)
             del lr_pipeline._CURRENT.run
 
         assert cr.fetch_pr_diff("t", "o", "r", 1) == "diff-a"
+
+
+def test_reply_cache_is_shared_from_tools_checkpoint():
+    """Verify lr_pipeline uses the shared tools/checkpoint.py ReplyCache implementation."""
+    import checkpoint
+
+    assert lr_pipeline.ReplyCache is checkpoint.ReplyCache

@@ -8,9 +8,11 @@ Ten suites are implemented today, and there is still no shared framework here:
 they answer different enough questions (coding tasks, serving contracts, macro
 extraction, persona voice, PR review replay, fleet steering) that forcing a
 shared base class or identical CLI flags would cost more than it saves. What
-they DO share is a convention, not code -- the grading rule is a pure module
-with no IO, corpora are frozen and pinned, and results are published whether or
-not they flatter.
+they DO share is a convention -- the grading rule is a pure module with no IO,
+corpora are frozen and pinned, and results are published whether or not they
+flatter -- plus narrow, opt-in execution primitives under `tools/`
+(`tools/http_client.py`, `tools/exec_pool.py`, `tools/checkpoint.py`) that
+suites may import without coupling to a framework.
 
 ## Suites
 
@@ -131,7 +133,21 @@ or `fixtures/` in `lane_review/` and `loom_lanes/`).
 
 ## What is deliberately not shared
 
-Two suites currently call hosted cloud models via `httpx`:
+Narrow, opt-in execution primitives live under `tools/` so suites do not need
+to re-implement boilerplate transport, concurrency, or crash-safe persistence:
+
+- `tools/http_client.py` -- pooled synchronous `httpx` transport with URL
+  scheme validation and bounded transient retries.
+- `tools/exec_pool.py` -- stdlib-only bounded worker pool (`map_bounded`) with
+  deterministic input-order results, fail-fast cancellation, and cooperative
+  stop checks.
+- `tools/checkpoint.py` -- stdlib-only thread-safe JSONL persistence with
+  `fsync` durability, run-metadata validation (`RunCheckpoint`), and
+  content-addressed reply caching (`ReplyCache`).
+
+Suite graders (pure modules with no IO and no `tools/` imports), CLI flags,
+prompt builders, and cloud provider dispatch stay suite-local. In particular,
+two suites currently call hosted cloud models via `httpx`:
 
 - `suites/nutrition/nutribench_runner_cloud.py` uses a synchronous
   `httpx.Client` with a `PROVIDERS` registry of OpenAI-compatible endpoints and

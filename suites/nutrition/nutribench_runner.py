@@ -48,6 +48,7 @@ import logging
 import os
 import sys
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 # Sibling modules in this suite are imported by bare name, so the
@@ -59,6 +60,8 @@ _TOOLS = str(Path(__file__).resolve().parents[2] / "tools")
 if _TOOLS not in sys.path:
     sys.path.insert(0, _TOOLS)
 
+from checkpoint import RunCheckpoint  # noqa: E402 -- must follow the sys.path insert above
+from exec_pool import map_bounded  # noqa: E402 -- must follow the sys.path insert above
 from http_client import post_json, validate_http_url  # noqa: E402 -- must follow the sys.path insert above
 from nutribench_core import (  # noqa: E402 -- must follow the sys.path insert above
     AXES,
@@ -71,7 +74,6 @@ from nutribench_core import (  # noqa: E402 -- must follow the sys.path insert a
     format_axis_value,
     grade_row,
     is_transport_error,
-    map_bounded_ordered,
     parse_json,
 )
 from nutribench_core import (  # noqa: E402 -- re-exported for backward compatibility
@@ -266,6 +268,36 @@ def _write_slice_output(
     output.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
 
 
+def _run_rows_bounded(
+    rows: list[dict],
+    eval_fn: Callable[[int, dict], tuple[dict | None, float, str]],
+    *,
+    concurrency: int,
+    checkpoint_path: Path | None = None,
+    checkpoint_metadata: dict[str, object] | None = None,
+) -> list[tuple[dict | None, float, str]]:
+    """Run ``eval_fn(idx, row)`` with ``exec_pool.map_bounded`` and optional checkpoint resume."""
+    indexed = list(enumerate(rows))
+    if checkpoint_path is None:
+        return map_bounded(indexed, lambda pair: eval_fn(pair[0], pair[1]), max_workers=concurrency)
+
+    with RunCheckpoint(checkpoint_path, metadata=checkpoint_metadata) as ckpt:
+
+        def _eval_or_resume(pair: tuple[int, dict]) -> tuple[dict | None, float, str]:
+            idx, row = pair
+            key = str(idx)
+            cached = ckpt.get(key)
+            if isinstance(cached, dict) and "raw" in cached and "elapsed" in cached:
+                raw = str(cached["raw"])
+                return parse_json(raw), float(cached["elapsed"]), raw
+            parsed, elapsed, raw = eval_fn(idx, row)
+            if not is_transport_error(raw):
+                ckpt.record(key, {"raw": raw, "elapsed": elapsed})
+            return parsed, elapsed, raw
+
+        return map_bounded(indexed, _eval_or_resume, max_workers=concurrency)
+
+
 def main() -> int:
     p = argparse.ArgumentParser()
     p.add_argument("--model", default="llama3.2:3b")
@@ -273,6 +305,12 @@ def main() -> int:
     p.add_argument("--max-rows", type=int, default=20)
     p.add_argument("--slice-file", type=Path, help="score all rows of a frozen NutriBench CSV")
     p.add_argument("--output", type=Path, help="write the raw responses for --slice-file to JSON")
+    p.add_argument(
+        "--checkpoint",
+        type=Path,
+        default=None,
+        help="JSONL checkpoint file for resuming interrupted runs",
+    )
     p.add_argument(
         "--concurrency",
         type=int,
@@ -300,12 +338,22 @@ def main() -> int:
     metrics = RunMetrics()
     responses = []
 
-    results = map_bounded_ordered(
-        lambda row: ollama_generate_nb(
+    checkpoint_metadata = {
+        "runner": "base",
+        "model": args.model,
+        "source": source,
+        "think": args.think,
+        "rows": len(rows),
+        "corpus_sha256": hashlib.sha256(corpus).hexdigest() if args.slice_file else None,
+    }
+    results = _run_rows_bounded(
+        rows,
+        lambda _idx, row: ollama_generate_nb(
             model=args.model, meal_description=row["meal_description"], think=args.think
         ),
-        rows,
         concurrency=args.concurrency,
+        checkpoint_path=args.checkpoint,
+        checkpoint_metadata=checkpoint_metadata,
     )
     for i, (row, (parsed, elapsed, raw)) in enumerate(zip(rows, results, strict=True)):
         if parsed is None:

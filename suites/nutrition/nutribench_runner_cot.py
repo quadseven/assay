@@ -39,6 +39,9 @@ from pathlib import Path
 _HERE = Path(__file__).resolve().parent
 if str(_HERE) not in sys.path:
     sys.path.insert(0, str(_HERE))
+_TOOLS = str(Path(__file__).resolve().parents[2] / "tools")
+if _TOOLS not in sys.path:
+    sys.path.insert(0, _TOOLS)
 
 from nutribench_core import (  # noqa: E402 -- must follow the sys.path insert above
     AXES,
@@ -49,12 +52,12 @@ from nutribench_core import (  # noqa: E402 -- must follow the sys.path insert a
     format_axis_value,
     grade_row,
     is_transport_error,
-    map_bounded_ordered,
     parse_json,
 )
 from nutribench_runner import (  # noqa: E402 -- must follow the sys.path insert above
     SPLIT_PATHS,
     _post_json,
+    _run_rows_bounded,
     _validate_http_url,
     load_split,
 )
@@ -137,6 +140,12 @@ def main() -> int:
     p.add_argument("--split", default="v2", choices=list(SPLIT_PATHS))
     p.add_argument("--max-rows", type=int, default=20)
     p.add_argument(
+        "--checkpoint",
+        type=Path,
+        default=None,
+        help="JSONL checkpoint file for resuming interrupted runs",
+    )
+    p.add_argument(
         "--concurrency",
         type=int,
         default=1,
@@ -154,10 +163,19 @@ def main() -> int:
     metrics = RunMetrics()
     reasoning_tokens: list[int] = []
 
-    results = map_bounded_ordered(
-        lambda row: ollama_generate_cot(model=args.model, meal_description=row["meal_description"]),
+    checkpoint_metadata = {
+        "runner": "cot",
+        "model": args.model,
+        "split": args.split,
+        "max_rows": args.max_rows,
+        "rows": len(rows),
+    }
+    results = _run_rows_bounded(
         rows,
+        lambda _idx, row: ollama_generate_cot(model=args.model, meal_description=row["meal_description"]),
         concurrency=args.concurrency,
+        checkpoint_path=args.checkpoint,
+        checkpoint_metadata=checkpoint_metadata,
     )
     for i, (row, (parsed, elapsed, raw)) in enumerate(zip(rows, results, strict=True)):
         if parsed is None:

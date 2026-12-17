@@ -53,6 +53,7 @@ from __future__ import annotations
 
 import argparse
 import functools
+import importlib.util
 import json
 import os
 import queue
@@ -63,6 +64,7 @@ import threading
 from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from types import ModuleType
 
 import prr_corpus as corpus
 
@@ -74,7 +76,6 @@ import gh_client  # noqa: E402
 import replay_digests  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
-LANE_REVIEW = HERE.parent / "lane_review"
 DEFAULT_CACHE = HERE.parents[1] / ".cache" / "pr_review"
 _HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+\d+(?:,\d+)? @@", re.M)
 
@@ -443,9 +444,23 @@ def grug_sha(grug: Path) -> str:
     return done.stdout.strip()
 
 
+def _load_lr_pipeline() -> ModuleType:
+    """Load `lr_pipeline` without adding `suites/lane_review` onto `sys.path`."""
+    existing = sys.modules.get("lr_pipeline")
+    if existing is not None:
+        return existing
+    module_path = HERE.parent / "lane_review" / "lr_pipeline.py"
+    spec = importlib.util.spec_from_file_location("lr_pipeline", module_path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"cannot load lr_pipeline from {module_path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["lr_pipeline"] = module
+    spec.loader.exec_module(module)
+    return module
+
+
 def _pipeline_review(args: argparse.Namespace) -> _StreamingReview:
-    sys.path.insert(0, str(LANE_REVIEW))
-    import lr_pipeline
+    lr_pipeline = _load_lr_pipeline()
 
     def review(fixtures: Iterable[dict]) -> list:
         reviews, cache = lr_pipeline.replay_reviews(

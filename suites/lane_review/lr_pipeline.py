@@ -46,22 +46,30 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import hashlib
-import json
 import os
 import random
 import re
 import sys
 import threading
 import time
-import weakref
-from collections import Counter
+from collections import Counter  # noqa: F401 - re-exported for replay tests
 from collections.abc import Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import TextIO
+from typing import TYPE_CHECKING
 from urllib.parse import urlparse
 
-import lr_score
+_TOOLS = str(Path(__file__).resolve().parents[2] / "tools")
+if _TOOLS not in sys.path:
+    sys.path.insert(0, _TOOLS)
+
+from checkpoint import (  # noqa: E402
+    _DEFAULT_SCOPE,
+    ReplyCache,
+)
+
+if TYPE_CHECKING:
+    import lr_score
 
 HERE = Path(__file__).resolve().parent
 DEFAULT_CACHE = HERE.parents[1] / ".cache" / "lane_review"
@@ -82,29 +90,6 @@ _ROUTING_NAMES = frozenset(
 _BATCH_HEADERS = {"X-Spark-Priority": "batch", "X-Spark-Caller": "assay-lane-review"}
 _HEAD = "f" * 40
 _BASE = "b" * 40
-_CACHE_SCHEMA_VERSION = 2
-_DEFAULT_SCOPE = "__default__"
-_CONFIG_SAMPLING_ATTRS = (
-    "temperature",
-    "top_p",
-    "top_k",
-    "max_tokens",
-    "max_completion_tokens",
-    "max_output_tokens",
-    "seed",
-    "presence_penalty",
-    "frequency_penalty",
-    "repetition_penalty",
-    "stop",
-    "reasoning_effort",
-    "thinking",
-    "thinking_budget",
-    "response_format",
-    "extra_body",
-    "sampling_params",
-    "params",
-    "options",
-)
 _RANDOM_METHODS = (
     "random",
     "uniform",
@@ -115,47 +100,6 @@ _RANDOM_METHODS = (
     "sample",
     "shuffle",
 )
-
-
-def _canonicalize(value: object) -> object:
-    if value is None or isinstance(value, (bool, int, float, str)):
-        return value
-    enum_val = getattr(value, "value", _MISSING)
-    if enum_val is not _MISSING and not isinstance(value, type):
-        return _canonicalize(enum_val)
-    if dataclasses.is_dataclass(value) and not isinstance(value, type):
-        return _canonicalize(dataclasses.asdict(value))
-    if isinstance(value, dict):
-        return {str(k): _canonicalize(v) for k, v in sorted(value.items(), key=lambda kv: str(kv[0]))}
-    if isinstance(value, (list, tuple)):
-        return [_canonicalize(v) for v in value]
-    if isinstance(value, (set, frozenset)):
-        items = [_canonicalize(v) for v in value]
-        return sorted(items, key=lambda x: json.dumps(x, sort_keys=True, separators=(",", ":")))
-    return str(value)
-
-
-def _config_fingerprint(config: object) -> dict[str, object]:
-    if config is None:
-        return {}
-    fp: dict[str, object] = {}
-    if isinstance(config, dict):
-        model = config.get("model", _MISSING)
-        if model is not _MISSING and model is not None:
-            fp["model"] = _canonicalize(model)
-        for attr in _CONFIG_SAMPLING_ATTRS:
-            val = config.get(attr, _MISSING)
-            if val is not _MISSING and val is not None:
-                fp[attr] = _canonicalize(val)
-        return fp
-    model = getattr(config, "model", _MISSING)
-    if model is not _MISSING and model is not None:
-        fp["model"] = _canonicalize(model)
-    for attr in _CONFIG_SAMPLING_ATTRS:
-        val = getattr(config, attr, _MISSING)
-        if val is not _MISSING and val is not None:
-            fp[attr] = _canonicalize(val)
-    return fp
 
 
 def _fixture_seed(seed: int, fixture_id: str) -> int:
@@ -178,111 +122,6 @@ def production_env(grug: Path, gateway_url: str) -> dict[str, str]:
     }
     env["GRUG_CAVE_GATEWAY_URL"] = gateway_url.rstrip("/")
     return env
-
-
-class ReplyCache:
-    """Model call outcomes keyed by (scope, tier, config, messages, occurrence).
-
-    A tier is the backend and route a call went to, scoped to the active
-    fixture so concurrent workers never share or race on occurrence counters.
-    Every outcome is kept, failures too (a status, or the transport error's
-    name), so a rerun walks the review chain exactly as the first run did: a
-    tier that answered 429 answers 429 again and the next tier's stored reply
-    is used. Thread-safe; appends one JSON line per new outcome, so an
-    interrupted run keeps what it paid for."""
-
-    def __init__(self, path: Path) -> None:
-        self.path = path
-        self._lock = threading.Lock()
-        self._rows: dict[str, dict] = {}
-        self._seen: Counter[tuple[str, str]] = Counter()
-        self._file: TextIO | None = None
-        self._finalizer: weakref.finalize | None = None
-        self.hits = 0
-        self.misses = 0
-        self.models: Counter = Counter()
-        if path.exists():
-            for line in path.read_text().splitlines():
-                if line.strip():
-                    row = json.loads(line)
-                    self._rows[row["key"]] = row
-        path.parent.mkdir(parents=True, exist_ok=True)
-
-    @staticmethod
-    def digest(tier: str, messages: list[dict], config: object = None) -> str:
-        payload = {
-            "v": _CACHE_SCHEMA_VERSION,
-            "tier": tier,
-            "config": _config_fingerprint(config),
-            "messages": messages,
-        }
-        raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
-        return hashlib.sha256(raw).hexdigest()
-
-    def _record_model(self, row: dict) -> None:
-        if "body" in row:
-            self.models[row.get("model") or "?"] += 1
-
-    def next_key(self, digest: str, scope: str = _DEFAULT_SCOPE) -> str:
-        with self._lock:
-            slot = (scope, digest)
-            idx = self._seen[slot]
-            self._seen[slot] = idx + 1
-            return f"{scope}:{digest}:{idx}"
-
-    def reserve(self, digest: str, *, scope: str = _DEFAULT_SCOPE) -> tuple[str, dict | None]:
-        """Atomically allocate the next occurrence key for `(scope, digest)`
-        and return `(key, cached_row_or_None)`."""
-        with self._lock:
-            slot = (scope, digest)
-            idx = self._seen[slot]
-            self._seen[slot] = idx + 1
-            key = f"{scope}:{digest}:{idx}"
-            row = self._rows.get(key)
-            if row is not None:
-                self._record_model(row)
-                self.hits += 1
-            return key, row
-
-    def get(self, key: str) -> dict | None:
-        with self._lock:
-            row = self._rows.get(key)
-            if row is not None:
-                self._record_model(row)
-                self.hits += 1
-            return row
-
-    def put(self, key: str, row: dict) -> None:
-        row = {"key": key, **row}
-        line = json.dumps(row) + "\n"
-        with self._lock:
-            self._rows[key] = row
-            self._record_model(row)
-            self.misses += 1
-            if self._file is None or self._file.closed:
-                if self._finalizer is not None:
-                    self._finalizer.detach()
-                self._file = self.path.open("a", encoding="utf-8")
-                self._finalizer = weakref.finalize(self, self._file.close)
-            self._file.write(line)
-            self._file.flush()
-
-    def close(self) -> None:
-        with self._lock:
-            finalizer = self._finalizer
-            self._finalizer = None
-            handle = self._file
-            self._file = None
-            if finalizer is not None:
-                finalizer()
-            elif handle is not None:
-                handle.close()
-
-    def __enter__(self) -> ReplyCache:
-        return self
-
-    def __exit__(self, exc_type, exc, tb) -> None:
-        self.close()
 
 
 def _outcome(resp, config) -> dict:
@@ -605,6 +444,8 @@ def _review_detail(run: _Run) -> Review:
 
 
 def _review(run: _Run) -> lr_score.Verdict:
+    import lr_score
+
     review = _review_detail(run)
     fixture = run.fixture
     return lr_score.Verdict(
