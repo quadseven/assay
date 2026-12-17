@@ -17,12 +17,15 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import contextvars
+import difflib
 import json
 import math
 import sys
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
+from typing import Any
 
 import httpx
 import persona_contracts as contracts
@@ -37,6 +40,11 @@ from checkpoint import RunCheckpoint  # noqa: E402
 from http_client import validate_http_url  # noqa: E402
 
 _DEFAULT_WORKERS = 1
+_DEFAULT_MAX_CHARS = 320
+_EVIDENCE_SCHEMA_VERSION = 1
+_RAW_EVIDENCE_SINK: contextvars.ContextVar[dict[str, Any] | None] = contextvars.ContextVar(
+    "_persona_chat_raw_evidence_sink", default=None
+)
 
 
 class ProbeResponseError(RuntimeError):
@@ -73,6 +81,53 @@ def _http_endpoint(url: str) -> str:
     from reading local files or speaking something other than HTTP."""
     validate_http_url(url)
     return url.rstrip("/")
+
+
+def _parse_completion_payload(payload: Any) -> tuple[str, str, dict[str, Any]]:
+    """Validate an OpenAI chat completion payload and return (content, reasoning, diagnosis)."""
+    if not isinstance(payload, dict):
+        raise ProbeResponseError(f"endpoint returned non-object JSON payload: {type(payload).__name__}")
+    error = payload.get("error")
+    if error:
+        if isinstance(error, dict):
+            detail = error.get("message") or json.dumps(error, sort_keys=True)
+        else:
+            detail = str(error)
+        raise ProbeResponseError(f"endpoint returned error payload: {detail}")
+    choices = payload.get("choices")
+    if not isinstance(choices, list) or not choices:
+        raise ProbeResponseError(
+            f"endpoint response missing non-empty choices list (got {type(choices).__name__})"
+        )
+    choice = choices[0]
+    if not isinstance(choice, dict):
+        raise ProbeResponseError(
+            f"endpoint response choices[0] must be a JSON object, got {type(choice).__name__}"
+        )
+    msg = choice.get("message")
+    if not isinstance(msg, dict):
+        raise ProbeResponseError(
+            f"endpoint response choices[0].message must be a JSON object, got {type(msg).__name__}"
+        )
+    raw_content = msg.get("content")
+    if raw_content is not None and not isinstance(raw_content, str):
+        raise ProbeResponseError(
+            "endpoint response choices[0].message.content must be a string or null, "
+            f"got {type(raw_content).__name__}"
+        )
+    content = raw_content or ""
+    reasoning = msg.get("reasoning") or msg.get("reasoning_content") or ""
+    raw_usage = payload.get("usage")
+    usage = raw_usage if isinstance(raw_usage, dict) else {}
+    diagnosis: dict[str, Any] = {
+        "finish_reason": choice.get("finish_reason"),
+        "completion_tokens": usage.get("completion_tokens"),
+        "reasoning_chars": len(reasoning),
+        "thinking_overrun": bool(
+            not content.strip() and reasoning and choice.get("finish_reason") == "length"
+        ),
+    }
+    return content, reasoning, diagnosis
 
 
 def ask(
@@ -124,48 +179,11 @@ def ask(
         payload = json.loads(raw)
     except (json.JSONDecodeError, UnicodeDecodeError) as exc:
         raise ProbeResponseError(f"endpoint returned non-JSON response: {exc}") from exc
-    if not isinstance(payload, dict):
-        raise ProbeResponseError(f"endpoint returned non-object JSON payload: {type(payload).__name__}")
-    error = payload.get("error")
-    if error:
-        if isinstance(error, dict):
-            detail = error.get("message") or json.dumps(error, sort_keys=True)
-        else:
-            detail = str(error)
-        raise ProbeResponseError(f"endpoint returned error payload: {detail}")
-    choices = payload.get("choices")
-    if not isinstance(choices, list) or not choices:
-        raise ProbeResponseError(
-            f"endpoint response missing non-empty choices list (got {type(choices).__name__})"
-        )
-    choice = choices[0]
-    if not isinstance(choice, dict):
-        raise ProbeResponseError(
-            f"endpoint response choices[0] must be a JSON object, got {type(choice).__name__}"
-        )
-    msg = choice.get("message")
-    if not isinstance(msg, dict):
-        raise ProbeResponseError(
-            f"endpoint response choices[0].message must be a JSON object, got {type(msg).__name__}"
-        )
-    raw_content = msg.get("content")
-    if raw_content is not None and not isinstance(raw_content, str):
-        raise ProbeResponseError(
-            "endpoint response choices[0].message.content must be a string or null, "
-            f"got {type(raw_content).__name__}"
-        )
-    content = raw_content or ""
-    reasoning = msg.get("reasoning") or msg.get("reasoning_content") or ""
-    raw_usage = payload.get("usage")
-    usage = raw_usage if isinstance(raw_usage, dict) else {}
-    diagnosis = {
-        "finish_reason": choice.get("finish_reason"),
-        "completion_tokens": usage.get("completion_tokens"),
-        "reasoning_chars": len(reasoning),
-        "thinking_overrun": bool(
-            not content.strip() and reasoning and choice.get("finish_reason") == "length"
-        ),
-    }
+    content, reasoning, diagnosis = _parse_completion_payload(payload)
+    sink = _RAW_EVIDENCE_SINK.get()
+    if sink is not None:
+        sink["payload"] = payload
+        sink["reasoning"] = reasoning
     return content, elapsed, diagnosis
 
 
@@ -209,6 +227,8 @@ def _run_prompt(
     client: httpx.Client,
 ) -> dict:
     """Send one persona prompt and grade the reply or record a probe/transport error."""
+    raw_evidence: dict[str, Any] = {}
+    token = _RAW_EVIDENCE_SINK.set(raw_evidence)
     try:
         reply, elapsed, diagnosis = ask(
             url,
@@ -220,6 +240,8 @@ def _run_prompt(
         )
     except (ProbeResponseError, httpx.HTTPError, TimeoutError, OSError) as e:
         return {"name": name, "qualifies": None, "error": f"{type(e).__name__}: {e}"}
+    finally:
+        _RAW_EVIDENCE_SINK.reset(token)
     verdicts = contracts.grade(reply, max_chars=max_chars)
     ok = contracts.qualifies(verdicts)
     return {
@@ -227,9 +249,189 @@ def _run_prompt(
         "qualifies": ok,
         "seconds": round(elapsed, 2),
         "diagnosis": diagnosis,
-        "reply": reply.strip()[:400],
+        "reply": reply,
+        "reasoning": raw_evidence.get("reasoning", ""),
+        "payload": raw_evidence.get("payload"),
         "verdicts": [{"name": v.name, "held": v.held, "detail": v.detail} for v in verdicts],
     }
+
+
+def _stdout_prompt_entry(entry: Mapping[str, Any]) -> dict[str, Any]:
+    """Return the compact stdout representation of one prompt result without raw payload blobs."""
+    if "error" in entry:
+        return {"name": entry["name"], "qualifies": entry["qualifies"], "error": entry["error"]}
+    return {
+        "name": entry["name"],
+        "qualifies": entry["qualifies"],
+        "seconds": entry["seconds"],
+        "diagnosis": entry["diagnosis"],
+        "reply": str(entry["reply"]).strip(),
+        "verdicts": entry["verdicts"],
+    }
+
+
+def _write_evidence(
+    out_path: Path | str,
+    *,
+    model: str,
+    url: str,
+    prompt_results: Sequence[Mapping[str, Any]],
+    summary: Mapping[str, Any],
+    selected_prompts: Sequence[str],
+    max_chars: int,
+    max_tokens: int,
+    fail_fast: bool,
+) -> None:
+    """Persist complete untruncated raw evidence and run summary to JSON."""
+    target = Path(out_path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    document = {
+        "schema_version": _EVIDENCE_SCHEMA_VERSION,
+        "suite": "persona_chat",
+        "model": model,
+        "url": url,
+        "run_config": {
+            "max_chars": max_chars,
+            "max_tokens": max_tokens,
+            "selected_prompts": list(selected_prompts),
+            "fail_fast": fail_fast,
+        },
+        "prompts": [dict(entry) for entry in prompt_results],
+        "summary": dict(summary),
+    }
+    target.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
+
+
+def rescore_data(stored: Mapping[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Offline re-grade a parsed raw evidence document using ``persona_contracts.py``.
+
+    Returns ``(recomputed, stored_comparable)`` dicts suitable for equality
+    checking and diff reporting.
+    """
+    if not isinstance(stored, Mapping):
+        raise ValueError("stored evidence must be a JSON object")
+    stored_summary = stored.get("summary")
+    if not isinstance(stored_summary, Mapping):
+        raise ValueError("stored evidence is missing 'summary' object")
+    raw_prompts = stored.get("prompts")
+    if not isinstance(raw_prompts, list):
+        raise ValueError("stored evidence is missing 'prompts' list")
+
+    run_config = stored.get("run_config")
+    max_chars = _DEFAULT_MAX_CHARS
+    selected_prompts: tuple[str, ...] | None = None
+    if isinstance(run_config, Mapping):
+        raw_max_chars = run_config.get("max_chars")
+        if raw_max_chars is not None:
+            if isinstance(raw_max_chars, bool) or not isinstance(raw_max_chars, int) or raw_max_chars < 1:
+                raise ValueError(f"invalid run_config.max_chars: {raw_max_chars!r}")
+            max_chars = raw_max_chars
+        raw_selected = run_config.get("selected_prompts")
+        if raw_selected is not None:
+            if not isinstance(raw_selected, list):
+                raise ValueError("run_config.selected_prompts must be a list")
+            selected_prompts = _resolve_prompts(raw_selected)
+
+    recomputed_for_summary: list[dict[str, Any]] = []
+    recomputed_prompts: list[dict[str, Any]] = []
+    stored_prompts: list[dict[str, Any]] = []
+    seen_names: list[str] = []
+
+    for idx, entry in enumerate(raw_prompts):
+        if not isinstance(entry, Mapping):
+            raise ValueError(f"prompt entry {idx} must be an object")
+        name = entry.get("name")
+        if not isinstance(name, str) or name not in prompts.PROMPTS:
+            raise ValueError(f"prompt entry {idx} has invalid prompt name {name!r}")
+        seen_names.append(name)
+
+        if "error" in entry:
+            err_entry = {"name": name, "qualifies": None, "error": entry["error"]}
+            recomputed_for_summary.append(err_entry)
+            recomputed_prompts.append(err_entry)
+            stored_prompts.append(
+                {
+                    "name": name,
+                    "qualifies": entry.get("qualifies"),
+                    "error": entry.get("error"),
+                }
+            )
+            continue
+
+        raw_payload = entry.get("payload")
+        recomputed_diagnosis: dict[str, Any] | None = None
+        if raw_payload is not None:
+            if not isinstance(raw_payload, dict):
+                raise ValueError(f"prompt entry {name!r} has non-object 'payload'")
+            reply, _reasoning, recomputed_diagnosis = _parse_completion_payload(raw_payload)
+        else:
+            raw_reply = entry.get("reply")
+            if not isinstance(raw_reply, str):
+                raise ValueError(f"prompt entry {name!r} is missing string 'reply'")
+            reply = raw_reply
+
+        verdicts = contracts.grade(reply, max_chars=max_chars)
+        ok = contracts.qualifies(verdicts)
+        summary_entry: dict[str, Any] = {"name": name, "qualifies": ok}
+        seconds = entry.get("seconds")
+        if seconds is not None and not isinstance(seconds, bool) and isinstance(seconds, (int, float)):
+            summary_entry["seconds"] = seconds
+        recomputed_for_summary.append(summary_entry)
+
+        recomputed_item: dict[str, Any] = {
+            "name": name,
+            "qualifies": ok,
+            "verdicts": [{"name": v.name, "held": v.held, "detail": v.detail} for v in verdicts],
+        }
+        stored_item: dict[str, Any] = {
+            "name": name,
+            "qualifies": entry.get("qualifies"),
+            "verdicts": entry.get("verdicts"),
+        }
+        if recomputed_diagnosis is not None:
+            recomputed_item["diagnosis"] = recomputed_diagnosis
+            stored_item["diagnosis"] = entry.get("diagnosis")
+        recomputed_prompts.append(recomputed_item)
+        stored_prompts.append(stored_item)
+
+    if selected_prompts is None:
+        selected_prompts = _resolve_prompts(seen_names) if seen_names else ()
+
+    recomputed = {
+        "summary": _build_summary(recomputed_for_summary, selected_prompts),
+        "prompts": recomputed_prompts,
+    }
+    stored_comparable = {
+        "summary": dict(stored_summary),
+        "prompts": stored_prompts,
+    }
+    return recomputed, stored_comparable
+
+
+def rescore(path: Path | str) -> int:
+    """Load a raw evidence JSON file, re-grade every prompt offline, and compare summaries."""
+    evidence_path = Path(path)
+    try:
+        stored = json.loads(evidence_path.read_text(encoding="utf-8"))
+        recomputed, stored_comparable = rescore_data(stored)
+    except (OSError, json.JSONDecodeError, ProbeResponseError, ValueError, KeyError, TypeError) as exc:
+        print(f"failed to rescore {evidence_path}: {exc}", file=sys.stderr)
+        return 1
+
+    if recomputed != stored_comparable:
+        diff = "".join(
+            difflib.unified_diff(
+                json.dumps(stored_comparable, indent=2, sort_keys=True).splitlines(keepends=True),
+                json.dumps(recomputed, indent=2, sort_keys=True).splitlines(keepends=True),
+                fromfile="stored",
+                tofile="recomputed",
+            )
+        )
+        print(f"stored summary does not match offline re-grade:\n{diff}", file=sys.stderr)
+        return 1
+
+    print(json.dumps(recomputed, indent=2))
+    return 0
 
 
 def _run_prompts(
@@ -296,9 +498,9 @@ def _run_prompts(
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--url", required=True)
-    ap.add_argument("--model", required=True)
-    ap.add_argument("--max-chars", type=int, default=320)
+    ap.add_argument("--url", default=None)
+    ap.add_argument("--model", default=None)
+    ap.add_argument("--max-chars", type=int, default=_DEFAULT_MAX_CHARS)
     ap.add_argument(
         "--max-tokens",
         type=int,
@@ -336,7 +538,31 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="JSONL checkpoint file for resuming interrupted runs.",
     )
+    ap.add_argument(
+        "--out",
+        type=Path,
+        default=None,
+        help="Write complete raw evidence (untruncated reply, reasoning, payload, and summary) JSON to this path.",
+    )
+    ap.add_argument(
+        "--rescore",
+        type=Path,
+        default=None,
+        help="Re-grade a stored raw evidence JSON file offline and exit non-zero on summary mismatch.",
+    )
     args = ap.parse_args(argv)
+    if args.rescore is not None:
+        if args.out is not None:
+            ap.error("--out cannot be used with --rescore")
+        if args.url is not None or args.model is not None:
+            ap.error("--url and --model cannot be used with --rescore")
+        if args.checkpoint is not None:
+            ap.error("--checkpoint cannot be used with --rescore")
+        if args.prompts is not None:
+            ap.error("--prompts cannot be used with --rescore")
+        return rescore(args.rescore)
+    if not args.url or not args.model:
+        ap.error("--url and --model are required unless --rescore is specified")
     if not math.isfinite(args.timeout) or args.timeout <= 0:
         ap.error("--timeout must be a finite number > 0")
     if args.workers < 1:
@@ -360,8 +586,25 @@ def main(argv: list[str] | None = None) -> int:
         checkpoint_path=args.checkpoint,
     )
 
-    report: dict = {"model": args.model, "url": args.url, "prompts": prompt_results}
-    report["summary"] = _build_summary(report["prompts"], selected_prompts)
+    summary = _build_summary(prompt_results, selected_prompts)
+    if args.out is not None:
+        _write_evidence(
+            args.out,
+            model=args.model,
+            url=args.url,
+            prompt_results=prompt_results,
+            summary=summary,
+            selected_prompts=selected_prompts,
+            max_chars=args.max_chars,
+            max_tokens=args.max_tokens,
+            fail_fast=args.fail_fast,
+        )
+    report: dict = {
+        "model": args.model,
+        "url": args.url,
+        "prompts": [_stdout_prompt_entry(p) for p in prompt_results],
+        "summary": summary,
+    }
     print(json.dumps(report, indent=2))
     return 1 if report["summary"]["errors"] else 0
 
