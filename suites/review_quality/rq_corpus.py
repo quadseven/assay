@@ -14,7 +14,10 @@ import hashlib
 import random
 from collections.abc import Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TypeVar
+
+import rq_plants_v2
 
 CHARS_PER_TOKEN = 3.6
 SIZES = {"10k": 10_000, "40k": 40_000}
@@ -321,3 +324,66 @@ def build_clean_items_v2(
     if isinstance(clean_variants, bool) or clean_variants <= 0:
         raise ValueError("clean_variants must be a positive integer")
     return [build_clean_case_v2(size, seed=seed, variant=v) for size in sizes for v in range(clean_variants)]
+
+
+CORPUS_V2_DIGEST_PATH = Path(__file__).resolve().parent / "corpus_v2.sha256"
+
+
+class CorpusDrift(RuntimeError):
+    """Generated v2 corpus no longer matches the recorded sha256 sidecar."""
+
+
+def _build_planted_case_v2(plant: rq_plants_v2.Plant, size: str, seed: int = V2_SEED) -> Case:
+    """Build one deterministic v2 planted-defect diff scaled to the requested target size."""
+    if size not in SIZES:
+        raise ValueError(f"unknown size: {size!r}")
+    rng = random.Random(f"v2:{seed}:{plant.kind}:{size}")  # noqa: S311 - seeded corpus layout, not security
+    plant_chunk = _as_new_file(plant.path, plant.source)
+    target = SIZES[size] * CHARS_PER_TOKEN
+    chunks = [plant_chunk]
+    total, index = len(plant_chunk), 0
+    while total < target:
+        fpath, source = build_filler_module_v2(rng, index)
+        chunk = _as_new_file(fpath, source)
+        chunks.append(chunk)
+        total += len(chunk)
+        index += 1
+    rng.shuffle(chunks)
+    return Case(
+        f"v2-{plant.kind}-{size}", plant.kind, size, "".join(chunks), plant.path, plant.line, plant.keywords
+    )
+
+
+def build_corpus_v2(
+    clean_variants: int = DEFAULT_CLEAN_VARIANTS_V2,
+    seed: int = V2_SEED,
+    sizes: tuple[str, ...] = tuple(SIZES),
+) -> list[Case]:
+    """Build the deterministic v2 synthetic corpus of planted-defect and clean diffs."""
+    if not sizes:
+        raise ValueError("sizes must not be empty")
+    plants = rq_plants_v2.load_plants_v2()
+    planted = [_build_planted_case_v2(plant, size, seed=seed) for size in sizes for plant in plants]
+    clean = build_clean_items_v2(clean_variants=clean_variants, seed=seed, sizes=sizes)
+    return planted + clean
+
+
+def verify_v2_digest(
+    cases: Sequence[Case] | None = None,
+    *,
+    sidecar_path: Path = CORPUS_V2_DIGEST_PATH,
+) -> str:
+    """Verify the v2 corpus sha256 digest against the frozen sidecar file."""
+    try:
+        raw = sidecar_path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise CorpusDrift(f"cannot read v2 corpus digest sidecar {sidecar_path}: {exc}") from exc
+    tokens = raw.split()
+    if not tokens:
+        raise CorpusDrift(f"empty v2 corpus digest sidecar: {sidecar_path}")
+    expected = tokens[0]
+    resolved = build_corpus_v2() if cases is None else list(cases)
+    actual = corpus_digest(resolved)
+    if actual != expected:
+        raise CorpusDrift(f"v2 corpus digest mismatch: expected {expected}, got {actual}")
+    return actual

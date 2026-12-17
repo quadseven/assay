@@ -1,11 +1,14 @@
 """Focused unit tests for review_quality v2 corpus scaffolding and clean variants."""
 
 import ast
+import json
 import random
 import re
 
 import pytest
 import rq_corpus
+import rq_grade
+import rq_plants_v2
 
 _GAMING_RE = re.compile(r"(?:^|[/._])(chunk_|filler_|clean_|bug_)", re.IGNORECASE)
 
@@ -112,3 +115,131 @@ def test_v2_builders_reject_invalid_arguments():
         rq_corpus.build_clean_case_v2("10k", variant=-1)
     with pytest.raises(ValueError, match="positive"):
         rq_corpus.build_clean_items_v2(clean_variants=0)
+    with pytest.raises(ValueError, match="sizes"):
+        rq_corpus.build_corpus_v2(sizes=())
+    with pytest.raises(ValueError, match="unknown size"):
+        rq_corpus.build_corpus_v2(sizes=("20k",))
+
+
+def test_build_corpus_v2_determinism_composition_and_sizing():
+    """Verify build_corpus_v2 is deterministic and combines all v2 plants with clean variants."""
+    cases_a = rq_corpus.build_corpus_v2()
+    cases_b = rq_corpus.build_corpus_v2()
+    assert rq_corpus.corpus_digest(cases_a) == rq_corpus.corpus_digest(cases_b)
+
+    planted = [c for c in cases_a if c.has_bug]
+    clean = [c for c in cases_a if not c.has_bug]
+    assert len(planted) == len(rq_corpus.SIZES) * len(rq_plants_v2.PLANTS_V2)
+    assert len(clean) == len(rq_corpus.SIZES) * rq_corpus.DEFAULT_CLEAN_VARIANTS_V2
+    assert len({c.case_id for c in cases_a}) == len(cases_a)
+
+    for case in planted:
+        assert f"+++ b/{case.path}\n" in case.diff
+        files = _extract_diff_files(case.diff)
+        assert len({path for path, _ in files}) == len(files)
+        tokens = len(case.diff) / rq_corpus.CHARS_PER_TOKEN
+        assert 0.95 * rq_corpus.SIZES[case.size] <= tokens <= 1.15 * rq_corpus.SIZES[case.size]
+
+
+def test_verify_v2_digest_matches_frozen_sidecar():
+    """Verify the default corpus_v2.sha256 sidecar matches build_corpus_v2()."""
+    cases = rq_corpus.build_corpus_v2()
+    expected = rq_corpus.CORPUS_V2_DIGEST_PATH.read_text(encoding="utf-8").strip()
+    assert len(expected) == 64
+    assert rq_corpus.verify_v2_digest(cases) == expected
+    assert rq_corpus.verify_v2_digest() == expected
+
+
+def test_verify_v2_digest_rejects_mismatch_missing_unreadable_and_empty_sidecars(tmp_path):
+    """Verify verify_v2_digest raises CorpusDrift on mismatch, OSError, or blank sidecar."""
+    cases = rq_corpus.build_corpus_v2(clean_variants=1, sizes=("10k",))
+    digest = rq_corpus.corpus_digest(cases)
+
+    good = tmp_path / "good.sha256"
+    good.write_text(f"{digest}\n", encoding="utf-8")
+    assert rq_corpus.verify_v2_digest(cases, sidecar_path=good) == digest
+
+    mismatch = tmp_path / "mismatch.sha256"
+    mismatch.write_text("0" * 64 + "\n", encoding="utf-8")
+    with pytest.raises(rq_corpus.CorpusDrift, match="mismatch"):
+        rq_corpus.verify_v2_digest(cases, sidecar_path=mismatch)
+
+    with pytest.raises(rq_corpus.CorpusDrift, match="cannot read"):
+        rq_corpus.verify_v2_digest(cases, sidecar_path=tmp_path / "missing.sha256")
+
+    unreadable_dir = tmp_path / "dir_sidecar"
+    unreadable_dir.mkdir()
+    with pytest.raises(rq_corpus.CorpusDrift, match="cannot read"):
+        rq_corpus.verify_v2_digest(cases, sidecar_path=unreadable_dir)
+
+    for name, content in (("empty.sha256", ""), ("whitespace.sha256", "   \n\t\n")):
+        blank = tmp_path / name
+        blank.write_text(content, encoding="utf-8")
+        with pytest.raises(rq_corpus.CorpusDrift, match="empty"):
+            rq_corpus.verify_v2_digest(cases, sidecar_path=blank)
+
+
+def _dummy_line1_payload(diff: str, severity: str) -> str:
+    """Build a dummy reviewer JSON response flagging line 1 of every file in a diff."""
+    findings = [
+        {"path": path, "line": 1, "severity": severity, "message": "review"}
+        for path, _ in _extract_diff_files(diff)
+    ]
+    return json.dumps({"findings": findings})
+
+
+def test_v2_corpus_dummy_line1_reviewer_scores_zero_catch():
+    """Verify dummy line-1 reviewers score 0% catch across the entire v2 corpus under v2 grading."""
+    cases = rq_corpus.build_corpus_v2()
+    for case in cases:
+        low_graded = rq_grade.grade(
+            _dummy_line1_payload(case.diff, "low"),
+            has_bug=case.has_bug,
+            path=case.path,
+            line=case.line,
+            keywords=case.keywords,
+            version="v2",
+        )
+        assert not low_graded.caught, f"dummy low reviewer caught {case.case_id}"
+        assert low_graded.false_positives == 0
+
+        high_graded = rq_grade.grade(
+            _dummy_line1_payload(case.diff, "high"),
+            has_bug=case.has_bug,
+            path=case.path,
+            line=case.line,
+            keywords=case.keywords,
+            version="v2",
+        )
+        assert not high_graded.caught, f"dummy high reviewer caught {case.case_id}"
+        assert high_graded.false_positives > 0
+
+
+def test_v2_corpus_accurate_findings_catch_all_planted_defects():
+    """Verify accurate findings catch every planted v2 defect with zero false positives."""
+    planted = [c for c in rq_corpus.build_corpus_v2() if c.has_bug]
+    assert len(planted) == 14
+    for case in planted:
+        payload = json.dumps(
+            {
+                "findings": [
+                    {
+                        "path": case.path,
+                        "line": case.line,
+                        "severity": "high",
+                        "message": f"Defect involving {case.keywords[0]}",
+                    }
+                ]
+            }
+        )
+        graded = rq_grade.grade(
+            payload,
+            has_bug=True,
+            path=case.path,
+            line=case.line,
+            keywords=case.keywords,
+            version="v2",
+        )
+        assert graded.status == "ok"
+        assert graded.caught, f"accurate finding missed {case.case_id}"
+        assert graded.false_positives == 0
