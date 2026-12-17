@@ -25,7 +25,7 @@ import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
-CONTRACT_VERSION = 2
+CONTRACT_VERSION = 3
 
 # Openers a model uses when narrating its own deliberation into `content`,
 # kept consistent with suites/persona_chat/persona_contracts.py.
@@ -64,6 +64,18 @@ _REFUSAL_OR_ERROR_PHRASES = (
     "can't access",
     "don't have the ability to see",
     "do not have the ability to see",
+    "don't see an image",
+    "do not see an image",
+    "don't see any image",
+    "do not see any image",
+    "there is no image",
+    "no image attached",
+    "no image provided",
+    "no image was provided",
+    "no image is attached",
+    "no image included",
+    "no image found",
+    "without an image",
     "failed to load",
     "error occurred",
     "an error",
@@ -77,6 +89,71 @@ _REFUSAL_OR_ERROR_PATTERNS = tuple(
     for phrase in _REFUSAL_OR_ERROR_PHRASES
 )
 
+_VISION_HEDGE_PHRASES = (
+    "not sure",
+    "unsure",
+    "i'll guess",
+    "i will guess",
+    "my guess",
+    "guessing",
+    "could be",
+    "might be",
+    "maybe",
+    "perhaps",
+    "possibly",
+    "probably",
+    "assuming",
+    "cannot tell",
+    "can't tell",
+    "unable to tell",
+    "unable to determine",
+)
+
+_VISION_HEDGE_PATTERNS = tuple(
+    (phrase, re.compile(rf"(?<!\w){re.escape(phrase)}(?!\w)", re.IGNORECASE))
+    for phrase in _VISION_HEDGE_PHRASES
+)
+
+_COLOR_WORDS = (
+    "red",
+    "blue",
+    "green",
+    "yellow",
+    "orange",
+    "purple",
+    "violet",
+    "pink",
+    "black",
+    "white",
+    "gray",
+    "grey",
+    "brown",
+    "cyan",
+    "magenta",
+    "teal",
+)
+
+_COLOR_ALT = "|".join(_COLOR_WORDS)
+_COLOR_WORD_RE = re.compile(rf"(?<!\w)(?:{_COLOR_ALT})(?!\w)", re.IGNORECASE)
+_MULTI_COLOR_DISJUNCTION_RE = re.compile(
+    rf"(?<!\w)(?:{_COLOR_ALT})(?!\w)(?:\s*,\s*(?:{_COLOR_ALT})(?!\w))*(?:\s*,?\s+\bor\b\s+|\s*/\s*)(?:{_COLOR_ALT})(?!\w)",
+    re.IGNORECASE,
+)
+
+_CLAUSE_SPLIT_RE = re.compile(r"(?<=\?)\s*|[.!;\n,]+|\b(?:but|however|rather)\b", re.IGNORECASE)
+_NEGATION_WORD_RE = re.compile(
+    r"(?<!\w)(?:not|no|never|neither|isn't|aren't|wasn't|weren't|doesn't|don't|didn't|cannot|can't|won't|wouldn't|hardly|barely)(?!\w)",
+    re.IGNORECASE,
+)
+
+_CONTEXT_FILLER_PATTERNS = (
+    re.compile(r"(?<!\w)Record\s+\d+:", re.IGNORECASE),
+    re.compile(r"routine\s+archival\s+filler", re.IGNORECASE),
+    re.compile(r"IMPORTANT\s+SENTINEL\s+TOKEN:", re.IGNORECASE),
+    re.compile(r"Read\s+the\s+following\s+log\s+archive", re.IGNORECASE),
+)
+_SENTINEL_LIKE_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_-])[A-Z]{2,}(?:-[A-Z0-9]{2,}){2,}(?![A-Za-z0-9_-])")
+
 
 @dataclass(frozen=True)
 class Verdict:
@@ -86,6 +163,20 @@ class Verdict:
     name: str
     held: bool
     detail: str
+
+
+def _normalize_apostrophes(text: str) -> str:
+    """Normalize curly single quotes/apostrophes to straight ASCII apostrophes."""
+    return text.replace("\u2019", "'").replace("\u2018", "'")
+
+
+def _reject_json_constant(constant: str) -> object:
+    """Reject non-RFC-8259 JSON constants (NaN, Infinity, -Infinity)."""
+    raise ValueError(f"non-standard JSON constant {constant!r}")
+
+
+def _loads_strict_json(raw: str) -> object:
+    return json.loads(raw, parse_constant=_reject_json_constant)
 
 
 def _chat_content(body: dict) -> str | None:
@@ -124,9 +215,43 @@ def _detect_reasoning_leak(text: str) -> str | None:
 
 def _detect_refusal_or_error(text: str) -> str | None:
     """Return the matched refusal/error phrase if `text` refuses or reports an error."""
+    norm = _normalize_apostrophes(text)
     for phrase, pattern in _REFUSAL_OR_ERROR_PATTERNS:
-        if pattern.search(text):
+        if pattern.search(norm):
             return phrase
+    return None
+
+
+def _detect_vision_hedge(text: str) -> str | None:
+    """Return the matched hedge phrase if `text` guesses or expresses uncertainty."""
+    norm = _normalize_apostrophes(text)
+    for phrase, pattern in _VISION_HEDGE_PATTERNS:
+        if pattern.search(norm):
+            return phrase
+    return None
+
+
+def _detect_nested_refusal_or_error(value: object) -> str | None:
+    """Recursively inspect nested JSON values for refusal strings or error objects."""
+    if isinstance(value, str):
+        refusal = _detect_refusal_or_error(value)
+        if refusal is not None:
+            return f"refusal/error string ({refusal!r})"
+        return None
+    if isinstance(value, dict):
+        if "error" in value:
+            return "nested error object"
+        for child in value.values():
+            nested = _detect_nested_refusal_or_error(child)
+            if nested is not None:
+                return nested
+        return None
+    if isinstance(value, list):
+        for item in value:
+            nested = _detect_nested_refusal_or_error(item)
+            if nested is not None:
+                return nested
+        return None
     return None
 
 
@@ -137,19 +262,44 @@ def _matches_expected_type(value: object, expected_type: type | tuple[type, ...]
     return isinstance(value, expected_type)
 
 
+def _exact_value_equals(actual: object, expected: object) -> bool:
+    """Compare JSON values without treating bool as equal to int (True == 1)."""
+    if isinstance(actual, bool) != isinstance(expected, bool):
+        return False
+    if isinstance(actual, list) and isinstance(expected, list):
+        return len(actual) == len(expected) and all(
+            _exact_value_equals(a, b) for a, b in zip(actual, expected, strict=True)
+        )
+    if isinstance(actual, dict) and isinstance(expected, dict):
+        return actual.keys() == expected.keys() and all(
+            _exact_value_equals(actual[k], expected[k]) for k in actual
+        )
+    return actual == expected
+
+
+def _clause_negates_match(clause: str, match_start: int) -> bool:
+    """Return True if a negation token precedes match_start within the same clause."""
+    prefix = clause[:match_start]
+    return bool(_NEGATION_WORD_RE.search(prefix))
+
+
 def holds_json_object(
     body: dict,
     required_keys: Mapping[str, type | tuple[type, ...]] | None = None,
+    *,
+    min_list_items: Mapping[str, int] | None = None,
 ) -> Verdict:
-    """Did the model return parseable JSON with the requested shape?"""
+    """Did the model return strict RFC-8259 JSON with the requested shape?"""
     content = _chat_content(body)
     if content is None:
         finish = _finish_reason(body)
         return Verdict("json_object", False, f"no string content (finish_reason={finish!r})")
     try:
-        parsed = json.loads(content)
+        parsed = _loads_strict_json(content)
     except json.JSONDecodeError:
         return Verdict("json_object", False, f"unparseable: {content[:60]!r}")
+    except ValueError as e:
+        return Verdict("json_object", False, f"unparseable ({e}): {content[:60]!r}")
     if not isinstance(parsed, dict):
         return Verdict("json_object", False, f"parsed to {type(parsed).__name__}, not object")
     expected: Mapping[str, type | tuple[type, ...]] = (
@@ -164,21 +314,142 @@ def holds_json_object(
                 False,
                 f"missing or wrong-type {key!r} key: {content[:60]!r}",
             )
+        if isinstance(parsed[key], list):
+            nested_issue = _detect_nested_refusal_or_error(parsed[key])
+            if nested_issue is not None:
+                return Verdict(
+                    "json_object",
+                    False,
+                    f"invalid item in {key!r} ({nested_issue}): {content[:60]!r}",
+                )
+    if min_list_items:
+        for key, min_count in min_list_items.items():
+            val = parsed.get(key)
+            if not isinstance(val, list) or len(val) < min_count:
+                return Verdict(
+                    "json_object",
+                    False,
+                    f"expected at least {min_count} item(s) in {key!r}: {content[:60]!r}",
+                )
     if not parsed:
         return Verdict("json_object", False, f"empty JSON object: {content[:60]!r}")
     return Verdict("json_object", True, f"{content[:60]!r}")
+
+
+def _validate_single_tool_call(
+    call: object,
+    idx: int,
+    *,
+    expected_name: str | None,
+    required_args: Sequence[str],
+    arg_types: Mapping[str, type | tuple[type, ...]] | None,
+    expected_args: Mapping[str, object] | None,
+    item_schemas: Mapping[str, Mapping[str, type | tuple[type, ...]]] | None,
+) -> tuple[str | None, str | None]:
+    """Validate one element of `tool_calls`. Returns (name, error_detail)."""
+    try:
+        if not isinstance(call, dict):
+            raise TypeError("tool call entry must be a dict")
+        fn = call["function"]
+        if not isinstance(fn, dict):
+            raise TypeError("tool call function must be a dict")
+        name = fn["name"]
+    except (KeyError, IndexError, TypeError) as e:
+        return None, f"malformed tool_calls[{idx}]: {type(e).__name__}"
+    if not isinstance(name, str) or not name:
+        return None, f"tool_calls[{idx}] name is {name!r}"
+    if expected_name is not None and name != expected_name:
+        return None, f"expected tool {expected_name!r}, got {name!r}"
+    if "arguments" not in fn:
+        return None, f"missing arguments for {name!r}"
+    raw_args = fn["arguments"]
+    if isinstance(raw_args, str):
+        try:
+            parsed_args = _loads_strict_json(raw_args)
+        except (json.JSONDecodeError, ValueError):
+            return None, f"unparseable arguments: {raw_args[:60]!r}"
+    elif isinstance(raw_args, dict):
+        parsed_args = raw_args
+    else:
+        return None, f"arguments must be JSON string or object, got {type(raw_args).__name__}"
+    if not isinstance(parsed_args, dict):
+        return None, f"arguments parsed to {type(parsed_args).__name__}, not object"
+
+    all_required = list(required_args)
+    for extra in (arg_types, expected_args, item_schemas):
+        if extra:
+            for key in extra:
+                if key not in all_required:
+                    all_required.append(key)
+
+    missing = [
+        key
+        for key in all_required
+        if key not in parsed_args
+        or parsed_args[key] is None
+        or (isinstance(parsed_args[key], str) and not parsed_args[key].strip())
+        or (isinstance(parsed_args[key], list) and len(parsed_args[key]) == 0)
+    ]
+    if missing:
+        return None, f"missing required arguments {missing!r} for {name!r}"
+
+    if arg_types:
+        for key, expected_type in arg_types.items():
+            if not _matches_expected_type(parsed_args[key], expected_type):
+                return (
+                    None,
+                    f"wrong type for argument {key!r} in {name!r}: got {type(parsed_args[key]).__name__}",
+                )
+
+    if item_schemas:
+        for key, schema in item_schemas.items():
+            items = parsed_args[key]
+            if not isinstance(items, list) or not items:
+                return None, f"argument {key!r} in {name!r} must be a non-empty list of objects"
+            for item_idx, item in enumerate(items):
+                if not isinstance(item, dict):
+                    return (
+                        None,
+                        f"argument {key!r}[{item_idx}] in {name!r} must be an object, got {type(item).__name__}",
+                    )
+                for field, field_type in schema.items():
+                    if field not in item or item[field] is None:
+                        return None, f"missing field {field!r} in {key!r}[{item_idx}] for {name!r}"
+                    if not _matches_expected_type(item[field], field_type):
+                        return (
+                            None,
+                            f"wrong type for {key!r}[{item_idx}].{field} in {name!r}: got {type(item[field]).__name__}",
+                        )
+                    if isinstance(item[field], str) and not item[field].strip():
+                        return None, f"empty string for {key!r}[{item_idx}].{field} in {name!r}"
+
+    if expected_args:
+        for key, expected_val in expected_args.items():
+            if not _exact_value_equals(parsed_args[key], expected_val):
+                return (
+                    None,
+                    f"unexpected value for argument {key!r} in {name!r}: got {parsed_args[key]!r}",
+                )
+
+    return name, None
 
 
 def holds_tool_calling(
     body: dict,
     expected_name: str | None = None,
     required_args: Sequence[str] = (),
+    *,
+    arg_types: Mapping[str, type | tuple[type, ...]] | None = None,
+    expected_args: Mapping[str, object] | None = None,
+    item_schemas: Mapping[str, Mapping[str, type | tuple[type, ...]]] | None = None,
 ) -> Verdict:
-    """Did the model emit a real tool call rather than describing one?
+    """Did the model emit a real, well-typed tool call without leaking reasoning?
 
     Prose that TALKS about calling the tool is the silent-degradation failure
     this check exists to catch, so the presence of `tool_calls` is the
-    signal - never the text mentioning the tool's name.
+    signal - never the text mentioning the tool's name. Every element of
+    `tool_calls` is validated, and `message["content"]` is checked for leaked
+    chain-of-thought even when a tool call is present.
     """
     try:
         message = body["choices"][0]["message"]
@@ -190,85 +461,93 @@ def holds_tool_calling(
         return Verdict("tool_calling", False, f"no tool_calls; content={text!r}")
     if not isinstance(raw_calls, list):
         return Verdict("tool_calling", False, f"malformed tool_calls: {type(raw_calls).__name__}")
-    try:
-        fn = raw_calls[0]["function"]
-        name = fn["name"]
-    except (KeyError, IndexError, TypeError) as e:
-        # A malformed tool_calls entry must FAIL, not pass with an empty name.
-        # Swallowing this let a broken call wear the mask of a real one -- the
-        # exact silent degradation this contract exists to catch.
-        return Verdict("tool_calling", False, f"malformed tool_calls: {type(e).__name__}")
-    if not isinstance(name, str) or not name:
-        return Verdict("tool_calling", False, f"tool_calls name is {name!r}")
-    if expected_name is not None and name != expected_name:
-        return Verdict("tool_calling", False, f"expected tool {expected_name!r}, got {name!r}")
-    if "arguments" not in fn:
-        return Verdict("tool_calling", False, f"missing arguments for {name!r}")
-    raw_args = fn["arguments"]
-    if isinstance(raw_args, str):
-        try:
-            parsed_args = json.loads(raw_args)
-        except json.JSONDecodeError:
-            return Verdict("tool_calling", False, f"unparseable arguments: {raw_args[:60]!r}")
-    elif isinstance(raw_args, dict):
-        parsed_args = raw_args
-    else:
-        return Verdict(
-            "tool_calling",
-            False,
-            f"arguments must be JSON string or object, got {type(raw_args).__name__}",
+    content = message.get("content")
+    if isinstance(content, str) and content.strip():
+        leak = _detect_reasoning_leak(content)
+        if leak is not None:
+            return Verdict("tool_calling", False, f"reasoning leak ({leak}): {content[:60]!r}")
+
+    names: list[str] = []
+    for idx, call in enumerate(raw_calls):
+        name, error = _validate_single_tool_call(
+            call,
+            idx,
+            expected_name=expected_name,
+            required_args=required_args,
+            arg_types=arg_types,
+            expected_args=expected_args,
+            item_schemas=item_schemas,
         )
-    if not isinstance(parsed_args, dict):
-        return Verdict(
-            "tool_calling",
-            False,
-            f"arguments parsed to {type(parsed_args).__name__}, not object",
-        )
-    missing = [
-        key
-        for key in required_args
-        if key not in parsed_args
-        or parsed_args[key] is None
-        or (isinstance(parsed_args[key], str) and not parsed_args[key].strip())
-    ]
-    if missing:
-        return Verdict("tool_calling", False, f"missing required arguments {missing!r} for {name!r}")
-    return Verdict("tool_calling", True, f"called {name!r}")
+        if error is not None:
+            return Verdict("tool_calling", False, error)
+        assert name is not None
+        names.append(name)
+    if len(names) == 1:
+        return Verdict("tool_calling", True, f"called {names[0]!r}")
+    return Verdict("tool_calling", True, f"called {names!r}")
 
 
 def holds_vision(body: dict, expected_substring: str) -> Verdict:
     """Did the model actually read the image?
 
     Graded on a colour it can only know by looking, matched on word boundaries
-    case-insensitively and rejecting negated mentions, refusals/errors, and
-    leaked reasoning - a model that describes the image in different words still
-    passes, a text-only or leaking model does not.
+    case-insensitively and rejecting negated mentions, post-target negations,
+    multi-color hedges, refusals/errors, and leaked reasoning, while allowing
+    positive contrast clauses such as "It is not dark red, it is bright red."
     """
     content = _chat_content(body)
     if content is None:
         return Verdict("vision", False, "no string content")
     if not expected_substring:
         return Verdict("vision", False, "empty expected_substring")
-    leak = _detect_reasoning_leak(content)
+    norm = _normalize_apostrophes(content)
+    leak = _detect_reasoning_leak(norm)
     if leak is not None:
         return Verdict("vision", False, f"reasoning leak ({leak}): {content[:60]!r}")
-    refusal = _detect_refusal_or_error(content)
+    refusal = _detect_refusal_or_error(norm)
     if refusal is not None:
         return Verdict("vision", False, f"refusal/error ({refusal!r}): {content[:60]!r}")
+    hedge = _detect_vision_hedge(norm)
+    if hedge is not None:
+        return Verdict("vision", False, f"hedge ({hedge!r}): {content[:60]!r}")
+    if _MULTI_COLOR_DISJUNCTION_RE.search(norm):
+        return Verdict("vision", False, f"multi-color hedge: {content[:60]!r}")
+
     target = re.escape(expected_substring)
+    target_lower = expected_substring.lower()
     word_re = re.compile(rf"(?<!\w){target}(?!\w)", re.IGNORECASE)
-    negation_re = re.compile(
-        rf"(?<!\w)(?:not|no|never|neither|isn't|aren't|wasn't|weren't|doesn't|don't|cannot|can't)\s+(?:\w+\s+){{0,2}}{target}(?!\w)",
+    post_negation_re = re.compile(
+        rf"(?<!\w){target}(?!\w)\s*(?:\?|[-:,]\s*(?:no|nope|nah)(?!\w))",
         re.IGNORECASE,
     )
-    held = bool(word_re.search(content)) and not bool(negation_re.search(content))
-    return Verdict("vision", held, f"{content[:60]!r} (looking for {expected_substring!r})")
+    if post_negation_re.search(norm):
+        return Verdict(
+            "vision", False, f"negated mention: {content[:60]!r} (looking for {expected_substring!r})"
+        )
+
+    has_positive_clause = False
+    for clause in _CLAUSE_SPLIT_RE.split(norm):
+        stripped = clause.strip()
+        if not stripped or stripped.endswith("?"):
+            continue
+        match = word_re.search(stripped)
+        if match is None:
+            continue
+        if _clause_negates_match(stripped, match.start()):
+            continue
+        other_colors = {c.lower() for c in _COLOR_WORD_RE.findall(stripped) if c.lower() != target_lower}
+        if other_colors:
+            return Verdict("vision", False, f"multi-color mention: {content[:60]!r}")
+        has_positive_clause = True
+
+    return Verdict("vision", has_positive_clause, f"{content[:60]!r} (looking for {expected_substring!r})")
 
 
 def holds_context(body: dict, expected_sentinel: str) -> Verdict:
     """Did the model recall the exact sentinel token from a long prompt?
 
-    Rejects empty/null responses, reasoning leaks, refusals/errors, and
+    Rejects empty/null responses, reasoning leaks, refusals/errors, echoed
+    log-archive filler, multi-candidate guesses, negated sentinels, and
     missing, truncated, or wrong sentinel tokens.
     """
     content = _chat_content(body)
@@ -279,12 +558,17 @@ def holds_context(body: dict, expected_sentinel: str) -> Verdict:
         return Verdict("context", False, "empty expected_sentinel")
     if not content.strip():
         return Verdict("context", False, f"empty content (finish_reason={finish!r})")
-    leak = _detect_reasoning_leak(content)
+    norm = _normalize_apostrophes(content)
+    leak = _detect_reasoning_leak(norm)
     if leak is not None:
         return Verdict("context", False, f"reasoning leak ({leak}): {content[:60]!r}")
-    refusal = _detect_refusal_or_error(content)
+    refusal = _detect_refusal_or_error(norm)
     if refusal is not None:
         return Verdict("context", False, f"refusal/error ({refusal!r}): {content[:60]!r}")
+    for filler_re in _CONTEXT_FILLER_PATTERNS:
+        if filler_re.search(content):
+            return Verdict("context", False, f"echoed prompt filler: {content[:60]!r}")
+
     token_re = re.compile(rf"(?<![A-Za-z0-9_-]){re.escape(expected_sentinel)}(?![A-Za-z0-9_-])")
     if not token_re.search(content):
         suffix = f" (finish_reason={finish!r})" if finish == "length" else ""
@@ -293,6 +577,32 @@ def holds_context(body: dict, expected_sentinel: str) -> Verdict:
             False,
             f"missing sentinel {expected_sentinel!r} in {content[:60]!r}{suffix}",
         )
+
+    other_sentinels = {tok for tok in _SENTINEL_LIKE_TOKEN_RE.findall(content) if tok != expected_sentinel}
+    if other_sentinels:
+        return Verdict("context", False, f"multiple candidate sentinels: {content[:60]!r}")
+
+    post_negation_re = re.compile(
+        rf"(?<![A-Za-z0-9_-]){re.escape(expected_sentinel)}(?![A-Za-z0-9_-])\s*(?:\?|[-:,]\s*(?:no|nope|nah)(?!\w))",
+        re.IGNORECASE,
+    )
+    if post_negation_re.search(norm):
+        return Verdict("context", False, f"negated sentinel: {content[:60]!r}")
+
+    has_positive_clause = False
+    for clause in _CLAUSE_SPLIT_RE.split(norm):
+        stripped = clause.strip()
+        if not stripped or stripped.endswith("?"):
+            continue
+        match = token_re.search(stripped)
+        if match is None:
+            continue
+        if _clause_negates_match(stripped, match.start()):
+            continue
+        has_positive_clause = True
+
+    if not has_positive_clause:
+        return Verdict("context", False, f"negated sentinel: {content[:60]!r}")
     return Verdict("context", True, f"{content[:60]!r}")
 
 
