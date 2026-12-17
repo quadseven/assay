@@ -21,6 +21,7 @@ import io
 import json
 import statistics
 import sys
+import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -45,6 +46,18 @@ if _TOOLS_DIR not in sys.path:
 import exec_pool  # noqa: E402
 from checkpoint import RunCheckpoint  # noqa: E402
 from http_client import validate_http_url  # noqa: E402
+from provenance import (  # noqa: E402
+    DEFAULT_SEED,
+    DEFAULT_TEMPERATURE,
+    DecodingConfig,
+    add_decoding_args,
+    build_provenance,
+    call_with_decoding_fallback,
+    decoding_config_from_args,
+    degrade_decoding_config,
+    make_decoding_config,
+    sha256_json,
+)
 
 ALL_CONTRACTS: tuple[str, ...] = ("json_object", "tool_calling", "vision", "context")
 _CONTEXT_SENTINEL = "SPARK-CTX-7F3A9C2E"
@@ -219,11 +232,81 @@ _DECODE_PROMPTS: tuple[str, ...] = (
 )
 
 
-def _sampling_params(seed: int | None) -> dict[str, int | float]:
-    params: dict[str, int | float] = {"temperature": 0}
-    if seed is not None:
-        params["seed"] = seed
-    return params
+class _DecodingTracker:
+    """Thread-safe holder that monotonically merges provider decoding fallbacks."""
+
+    def __init__(self, decoding: DecodingConfig) -> None:
+        self._lock = threading.Lock()
+        self._decoding = decoding
+
+    @property
+    def current(self) -> DecodingConfig:
+        with self._lock:
+            return self._decoding
+
+    def update(self, effective: DecodingConfig) -> None:
+        with self._lock:
+            cur = self._decoding
+            if effective == cur:
+                return
+            unsupported: list[str] = []
+            if cur.seed_applied and not effective.seed_applied:
+                unsupported.append("seed")
+            if cur.temperature_applied and not effective.temperature_applied:
+                unsupported.append("temperature")
+            if unsupported:
+                self._decoding = degrade_decoding_config(
+                    cur,
+                    unsupported_params=unsupported,
+                    reason=effective.reason or "provider rejected decoding parameter",
+                )
+
+
+def _prompt_sha256(selected: Sequence[str], context_tokens: int) -> str:
+    """Return a deterministic SHA-256 digest of the probe prompts and tool schemas."""
+    return sha256_json(
+        {
+            "contract_version": CONTRACT_VERSION,
+            "selected_contracts": list(selected),
+            "context_tokens": context_tokens,
+            "json_object_prompts": [case.prompt for case in _JSON_OBJECT_CASES],
+            "tool_calling_prompts": [case.prompt for case in _TOOL_CALLING_CASES],
+            "tools": list(_TOOLS),
+            "vision_cases": [[name, list(rgb)] for name, rgb in _VISION_CASES],
+            "context_seed_cases": [[sentinel, pos] for sentinel, pos in _CONTEXT_SEED_CASES],
+            "decode_prompts": list(_DECODE_PROMPTS),
+        }
+    )
+
+
+def _post_with_decoding(
+    chat: str,
+    payload: Mapping[str, Any],
+    client: httpx.Client,
+    *,
+    decoding: _DecodingTracker | DecodingConfig | None = None,
+    seed: int | None = DEFAULT_SEED,
+) -> dict[str, Any]:
+    """Send an OpenAI chat-completions request with decoding controls and provider fallback."""
+    tracker = decoding if isinstance(decoding, _DecodingTracker) else None
+    active = (
+        tracker.current
+        if tracker is not None
+        else (
+            decoding
+            if isinstance(decoding, DecodingConfig)
+            else make_decoding_config(seed=seed, allow_nondeterministic=seed is None)
+        )
+    )
+    body, effective = call_with_decoding_fallback(
+        lambda req: _post(chat, req, client=client),
+        payload,
+        active,
+        api="openai",
+    )
+    if tracker is not None:
+        tracker.update(effective)
+    return body
 
 
 def _context_case_for_trial(trial_idx: int) -> tuple[str, str]:
@@ -582,19 +665,21 @@ def _fetch_json_object(
     trial_idx: int,
     client: httpx.Client,
     *,
-    seed: int | None = None,
+    seed: int | None = DEFAULT_SEED,
+    decoding: _DecodingTracker | DecodingConfig | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     case = _JSON_OBJECT_CASES[trial_idx % len(_JSON_OBJECT_CASES)]
-    body = _post(
+    body = _post_with_decoding(
         chat,
         {
             "model": model,
             "messages": [{"role": "user", "content": case.prompt}],
             "max_tokens": 2000,
             "response_format": {"type": "json_object"},
-            **_sampling_params(seed),
         },
         client=client,
+        decoding=decoding,
+        seed=seed,
     )
     grade_params: dict[str, Any] = {
         "required_keys": _serialize_type_mapping(case.required_keys),
@@ -609,19 +694,21 @@ def _fetch_tool_calling(
     trial_idx: int,
     client: httpx.Client,
     *,
-    seed: int | None = None,
+    seed: int | None = DEFAULT_SEED,
+    decoding: _DecodingTracker | DecodingConfig | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     case = _TOOL_CALLING_CASES[trial_idx % len(_TOOL_CALLING_CASES)]
-    body = _post(
+    body = _post_with_decoding(
         chat,
         {
             "model": model,
             "messages": [{"role": "user", "content": case.prompt}],
             "tools": list(_TOOLS),
             "max_tokens": 2000,
-            **_sampling_params(seed),
         },
         client=client,
+        decoding=decoding,
+        seed=seed,
     )
     grade_params: dict[str, Any] = {
         "expected_name": case.expected_name,
@@ -644,9 +731,10 @@ def _fetch_vision(
     png_uri: str,
     client: httpx.Client,
     *,
-    seed: int | None = None,
+    seed: int | None = DEFAULT_SEED,
+    decoding: _DecodingTracker | DecodingConfig | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    body = _post(
+    body = _post_with_decoding(
         chat,
         {
             "model": model,
@@ -663,9 +751,10 @@ def _fetch_vision(
                 }
             ],
             "max_tokens": 2000,
-            **_sampling_params(seed),
         },
         client=client,
+        decoding=decoding,
+        seed=seed,
     )
     return body, {"expected_substring": color_name}
 
@@ -678,17 +767,19 @@ def _fetch_context(
     position: str,
     client: httpx.Client,
     *,
-    seed: int | None = None,
+    seed: int | None = DEFAULT_SEED,
+    decoding: _DecodingTracker | DecodingConfig | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    body = _post(
+    body = _post_with_decoding(
         chat,
         {
             "model": model,
             "messages": [{"role": "user", "content": context_prompt}],
             "max_tokens": 2000,
-            **_sampling_params(seed),
         },
         client=client,
+        decoding=decoding,
+        seed=seed,
     )
     return body, {"expected_sentinel": sentinel, "position": position}
 
@@ -781,7 +872,8 @@ def _measure_decode(
     client: httpx.Client,
     *,
     samples: int = _DEFAULT_DECODE_SAMPLES,
-    seed: int | None = None,
+    seed: int | None = DEFAULT_SEED,
+    decoding: _DecodingTracker | DecodingConfig | None = None,
 ) -> tuple[float | None, int, list[dict[str, Any]]]:
     """Measure median decode throughput across multiple deterministic prompts."""
     rates: list[float] = []
@@ -790,15 +882,16 @@ def _measure_decode(
     for sample_idx in range(samples):
         prompt = _DECODE_PROMPTS[sample_idx % len(_DECODE_PROMPTS)]
         t = time.monotonic()
-        body = _post(
+        body = _post_with_decoding(
             chat,
             {
                 "model": model,
                 "messages": [{"role": "user", "content": prompt}],
                 "max_tokens": 600,
-                **_sampling_params(seed),
             },
             client=client,
+            decoding=decoding,
+            seed=seed,
         )
         elapsed = time.monotonic() - t
         out_tokens = (body.get("usage") or {}).get("completion_tokens") or 0
@@ -826,12 +919,17 @@ def _make_contract_fetcher(
     context_tokens: int,
     client: httpx.Client,
     *,
-    seed: int | None = None,
+    seed: int | None = DEFAULT_SEED,
+    decoding: _DecodingTracker | DecodingConfig | None = None,
 ) -> Callable[[int], tuple[dict[str, Any], dict[str, Any]]]:
     if name == "json_object":
-        return lambda trial_idx: _fetch_json_object(chat, model, trial_idx, client, seed=seed)
+        return lambda trial_idx: _fetch_json_object(
+            chat, model, trial_idx, client, seed=seed, decoding=decoding
+        )
     if name == "tool_calling":
-        return lambda trial_idx: _fetch_tool_calling(chat, model, trial_idx, client, seed=seed)
+        return lambda trial_idx: _fetch_tool_calling(
+            chat, model, trial_idx, client, seed=seed, decoding=decoding
+        )
     if name == "vision":
         # Built OUTSIDE _run_trial_with_evidence on purpose: a probe host without
         # Pillow must abort the probe, not record "vision: held=False" against
@@ -845,12 +943,15 @@ def _make_contract_fetcher(
             fixtures[trial_idx % len(fixtures)][1],
             client,
             seed=seed,
+            decoding=decoding,
         )
 
     def _run_context_trial(trial_idx: int) -> tuple[dict[str, Any], dict[str, Any]]:
         sentinel, position = _context_case_for_trial(trial_idx)
         context_prompt = _build_context_prompt(context_tokens, sentinel=sentinel, position=position)
-        return _fetch_context(chat, model, context_prompt, sentinel, position, client, seed=seed)
+        return _fetch_context(
+            chat, model, context_prompt, sentinel, position, client, seed=seed, decoding=decoding
+        )
 
     return _run_context_trial
 
@@ -864,12 +965,15 @@ def _run_contracts_concurrent(
     client: httpx.Client,
     *,
     seed: int | None,
+    decoding: _DecodingTracker | DecodingConfig | None = None,
     workers: int,
     ckpt: RunCheckpoint | None = None,
 ) -> tuple[list[Verdict], dict[str, float | int | None], list[dict[str, Any]]]:
     """Run all (contract, trial) pairs with bounded concurrency in canonical order."""
     fetchers = {
-        name: _make_contract_fetcher(name, chat, model, trials, context_tokens, client, seed=seed)
+        name: _make_contract_fetcher(
+            name, chat, model, trials, context_tokens, client, seed=seed, decoding=decoding
+        )
         for name in selected
         if any(_load_cached_trial(ckpt, name, idx) is None for idx in range(trials))
     }
@@ -905,6 +1009,40 @@ def _run_contracts_concurrent(
     return results, timings, all_evidence
 
 
+def _write_probe_evidence(
+    out: Path | str,
+    *,
+    summary: Mapping[str, Any],
+    provenance: Mapping[str, Any],
+    selected: Sequence[str],
+    fail_fast: bool,
+    trials: int,
+    context_tokens: int,
+    seed: int | None,
+    trial_evidence: Sequence[Mapping[str, Any]],
+    decode_samples: Sequence[Mapping[str, Any]],
+) -> None:
+    """Persist complete raw OpenAI API evidence, summary, and provenance to JSON."""
+    out_path = Path(out)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "schema_version": _EVIDENCE_SCHEMA_VERSION,
+        "suite": "spark_serving",
+        "provenance": dict(provenance),
+        "summary": dict(summary),
+        "run_config": {
+            "selected_contracts": list(selected),
+            "fail_fast": fail_fast,
+            "trials": trials,
+            "context_tokens": context_tokens,
+            "seed": seed,
+        },
+        "trials": list(trial_evidence),
+        "decode_samples": list(decode_samples),
+    }
+    out_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+
+
 def probe(
     base_url: str,
     model: str,
@@ -913,7 +1051,9 @@ def probe(
     context_tokens: int = _DEFAULT_CONTEXT_TOKENS,
     fail_fast: bool = True,
     contracts: Sequence[str] | None = None,
-    seed: int | None = None,
+    seed: int | None = DEFAULT_SEED,
+    temperature: float = DEFAULT_TEMPERATURE,
+    allow_nondeterministic: bool = False,
     workers: int = _DEFAULT_WORKERS,
     checkpoint: Path | str | None = None,
     out: Path | str | None = None,
@@ -926,6 +1066,12 @@ def probe(
         raise ValueError(f"workers must be >= 1, got {workers}")
     selected = _resolve_contracts(contracts)
     validate_http_url(base_url)
+    decoding_config = make_decoding_config(
+        temperature=temperature,
+        seed=seed,
+        allow_nondeterministic=allow_nondeterministic,
+    )
+    tracker = _DecodingTracker(decoding_config)
 
     chat = f"{base_url.rstrip('/')}/v1/chat/completions"
     results: list[Verdict] = []
@@ -941,6 +1087,7 @@ def probe(
         "trials": trials,
         "context_tokens": context_tokens,
         "seed": seed,
+        "temperature": decoding_config.temperature,
         "contracts": list(selected),
     }
 
@@ -960,6 +1107,7 @@ def probe(
                 context_tokens,
                 client,
                 seed=seed,
+                decoding=tracker,
                 workers=workers,
                 ckpt=ckpt,
             )
@@ -976,6 +1124,7 @@ def probe(
                         context_tokens,
                         client,
                         seed=seed,
+                        decoding=tracker,
                     )
                     if needs_live
                     else (lambda _idx, _name=name: ({}, {}))
@@ -996,11 +1145,28 @@ def probe(
             timings["decode_tok_s"] = None
             timings["decode_tokens"] = 0
         else:
-            decode_tok_s, decode_tokens, decode_samples = _measure_decode(chat, model, client, seed=seed)
+            decode_tok_s, decode_tokens, decode_samples = _measure_decode(
+                chat, model, client, seed=seed, decoding=tracker
+            )
             timings["decode_tok_s"] = decode_tok_s
             timings["decode_tokens"] = decode_tokens
 
     full_suite_ran = len(selected) == len(ALL_CONTRACTS) and len(results) == len(ALL_CONTRACTS)
+    provenance = build_provenance(
+        suite="spark_serving",
+        model=model,
+        decoding=tracker.current,
+        endpoint_url=base_url,
+        prompt_sha256=_prompt_sha256(selected, context_tokens),
+        runner_params={
+            "contract_version": CONTRACT_VERSION,
+            "trials": trials,
+            "context_tokens": context_tokens,
+            "fail_fast": fail_fast,
+            "contracts": list(selected),
+            "workers": workers,
+        },
+    )
     summary = {
         "contract_version": CONTRACT_VERSION,
         "model": model,
@@ -1011,25 +1177,21 @@ def probe(
         "qualifies": full_suite_ran and qualifies(results),
         "contracts": [{"name": v.name, "held": v.held, "detail": v.detail} for v in results],
         "timings": timings,
+        "provenance": provenance,
     }
     if out is not None:
-        out_path = Path(out)
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        payload = {
-            "schema_version": _EVIDENCE_SCHEMA_VERSION,
-            "suite": "spark_serving",
-            "summary": summary,
-            "run_config": {
-                "selected_contracts": list(selected),
-                "fail_fast": fail_fast,
-                "trials": trials,
-                "context_tokens": context_tokens,
-                "seed": seed,
-            },
-            "trials": trial_evidence,
-            "decode_samples": decode_samples,
-        }
-        out_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        _write_probe_evidence(
+            out,
+            summary=summary,
+            provenance=provenance,
+            selected=selected,
+            fail_fast=fail_fast,
+            trials=trials,
+            context_tokens=context_tokens,
+            seed=seed,
+            trial_evidence=trial_evidence,
+            decode_samples=decode_samples,
+        )
     return summary
 
 
@@ -1121,12 +1283,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--model", default=None)
     ap.add_argument("--trials", type=int, default=_DEFAULT_TRIALS)
     ap.add_argument("--context-tokens", type=int, default=_DEFAULT_CONTEXT_TOKENS)
-    ap.add_argument(
-        "--seed",
-        type=int,
-        default=None,
-        help="Optional integer seed attached to every contract and decode request.",
-    )
+    add_decoding_args(ap)
     ap.add_argument(
         "--fail-fast",
         action=argparse.BooleanOptionalAction,
@@ -1165,6 +1322,31 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     return ap
 
 
+def _build_probe_kwargs(
+    args: argparse.Namespace,
+    selected_contracts: tuple[str, ...] | None,
+) -> dict[str, object]:
+    """Assemble keyword arguments for `probe(...)` from validated CLI arguments."""
+    probe_kwargs: dict[str, object] = {
+        "trials": args.trials,
+        "context_tokens": args.context_tokens,
+        "fail_fast": args.fail_fast,
+        "contracts": selected_contracts,
+        "seed": args.seed,
+    }
+    optional_flags: list[tuple[bool, str, object]] = [
+        (args.temperature != DEFAULT_TEMPERATURE, "temperature", args.temperature),
+        (bool(args.allow_nondeterministic), "allow_nondeterministic", True),
+        (args.workers != _DEFAULT_WORKERS, "workers", args.workers),
+        (args.checkpoint is not None, "checkpoint", args.checkpoint),
+        (args.out is not None, "out", args.out),
+    ]
+    for include, key, value in optional_flags:
+        if include:
+            probe_kwargs[key] = value
+    return probe_kwargs
+
+
 def _validate_live_args(ap: argparse.ArgumentParser, args: argparse.Namespace) -> dict[str, object]:
     """Validate live-run CLI arguments and return keyword arguments for `probe(...)`."""
     if not args.url or not args.model:
@@ -1181,20 +1363,11 @@ def _validate_live_args(ap: argparse.ArgumentParser, args: argparse.Namespace) -
             selected_contracts = _parse_contracts_arg(args.contracts)
         except ValueError as e:
             ap.error(str(e))
-    probe_kwargs: dict[str, object] = {
-        "trials": args.trials,
-        "context_tokens": args.context_tokens,
-        "fail_fast": args.fail_fast,
-        "contracts": selected_contracts,
-        "seed": args.seed,
-    }
-    if args.workers != _DEFAULT_WORKERS:
-        probe_kwargs["workers"] = args.workers
-    if args.checkpoint is not None:
-        probe_kwargs["checkpoint"] = args.checkpoint
-    if args.out is not None:
-        probe_kwargs["out"] = args.out
-    return probe_kwargs
+    try:
+        decoding_config_from_args(args)
+    except ValueError as e:
+        ap.error(str(e))
+    return _build_probe_kwargs(args, selected_contracts)
 
 
 def main(argv: list[str] | None = None) -> int:

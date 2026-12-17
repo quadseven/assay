@@ -310,6 +310,8 @@ class TestHttpxPoolingAndCliFlags(unittest.TestCase):
                 "messages": [{"role": "user", "content": "hi"}],
                 "max_tokens": 200,
                 "stream": False,
+                "temperature": 0.0,
+                "seed": 0,
             },
             timeout=12.5,
         )

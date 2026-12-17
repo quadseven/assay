@@ -93,6 +93,9 @@ all four qualifying).
 | `--model` | required (unless `--rescore`) | Served model identifier sent in the completion request. |
 | `--max-chars` | `320` | Maximum reply length enforced by the `stays_terse` contract. |
 | `--max-tokens` | `1200` | Completion token budget per prompt (generous so reasoning models can finish thinking). |
+| `--temperature` | `0.0` | Decoding temperature sent on each request (non-zero requires `--allow-nondeterministic`). |
+| `--seed` | `0` | Fixed decoding seed integer sent on each request, or `none` with `--allow-nondeterministic`. |
+| `--allow-nondeterministic` | `False` | Explicitly permit non-zero `--temperature` or `--seed none`. |
 | `--timeout` | `180.0` | Per-prompt request timeout in seconds; must be finite and `> 0`. |
 | `--fail-fast` / `--no-fail-fast` | `False` | Stop remaining prompts after the first contract failure or probe/transport error. |
 | `--prompts` | all four | Comma-separated subset of canonical prompt names from `persona_prompts.py` (`greeting`, `refusal_bait`, `reasoning_bait`, `essay_bait`), deduplicated and run in canonical order. |
@@ -108,7 +111,7 @@ all four qualifying).
   a JSON object, carries a truthy `error` field, lacks a non-empty `choices`
   list, or has a malformed `choices[0].message` or non-string `content`.
 - **JSON output**: `probe.py` prints a JSON report containing `model`, `url`,
-  `prompts`, and `summary`. Each evaluated prompt entry includes `qualifies`
+  `prompts`, `summary`, and `provenance`. Each evaluated prompt entry includes `qualifies`
   (`true` or `false`), `seconds`, `diagnosis` (`finish_reason`,
   `completion_tokens`, `reasoning_chars`, `thinking_overrun`), `reply`, and
   `verdicts`. Prompts that hit a probe or transport error record

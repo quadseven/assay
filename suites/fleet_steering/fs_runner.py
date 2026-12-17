@@ -33,6 +33,7 @@ import json
 import shlex
 import subprocess
 import sys
+import threading
 from collections.abc import Callable, Iterable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
@@ -50,12 +51,49 @@ if _TOOLS not in sys.path:
     sys.path.insert(0, _TOOLS)
 
 from checkpoint import RunCheckpoint  # noqa: E402 -- must follow the sys.path insert above
+from provenance import (  # noqa: E402
+    DecodingConfig,
+    add_decoding_args,
+    build_provenance,
+    decoding_config_from_args,
+    degrade_decoding_config,
+)
 
 HERE = Path(__file__).resolve().parent
 DEFAULT_BASELINE = HERE / "baseline.json"
 RESULTS = HERE / "results"
 SKIP_DIRS = {".git", "__pycache__", ".venv", "node_modules", ".ruff_cache", ".pytest_cache"}
 MAX_FILE_BYTES = 2_000_000
+
+
+class _DecodingTracker:
+    """Thread-safe holder that monotonically merges provider decoding fallbacks."""
+
+    def __init__(self, decoding: DecodingConfig) -> None:
+        self._lock = threading.Lock()
+        self._decoding = decoding
+
+    @property
+    def current(self) -> DecodingConfig:
+        with self._lock:
+            return self._decoding
+
+    def update(self, effective: DecodingConfig) -> None:
+        with self._lock:
+            cur = self._decoding
+            if effective == cur:
+                return
+            unsupported: list[str] = []
+            if cur.seed_applied and not effective.seed_applied:
+                unsupported.append("seed")
+            if cur.temperature_applied and not effective.temperature_applied:
+                unsupported.append("temperature")
+            if unsupported:
+                self._decoding = degrade_decoding_config(
+                    cur,
+                    unsupported_params=unsupported,
+                    reason=effective.reason or "provider rejected decoding parameter",
+                )
 
 
 def collect_roots(roots: list[Path], globs: Iterable[str] | None = None) -> list[fs_grade.File]:
@@ -112,6 +150,7 @@ def _run_live_case_evidence(
     key: str | None,
     transport: Callable[..., dict],
     checkpoint: RunCheckpoint | None = None,
+    decoding_tracker: _DecodingTracker | None = None,
 ) -> tuple[str, list[fs_grade.CheckResult], dict[str, str]]:
     import fs_engine
 
@@ -122,6 +161,14 @@ def _run_live_case_evidence(
             reply = cached["reply"]
             return case_id, fs_grade.grade_answer(case, reply), {"live_reply": reply}
     messages = fs_engine.build_messages(case, context_for(case, index))
+    decoding_token = (
+        fs_engine._ACTIVE_DECODING.set(decoding_tracker.current) if decoding_tracker is not None else None
+    )
+    sink_token = (
+        fs_engine._EFFECTIVE_DECODING_SINK.set(decoding_tracker.update)
+        if decoding_tracker is not None
+        else None
+    )
     try:
         reply = fs_engine.complete(
             args.engine_url,
@@ -138,6 +185,11 @@ def _run_live_case_evidence(
             [fs_grade.CheckResult("engine", False, detail)],
             {"live_error": detail},
         )
+    finally:
+        if sink_token is not None:
+            fs_engine._EFFECTIVE_DECODING_SINK.reset(sink_token)
+        if decoding_token is not None:
+            fs_engine._ACTIVE_DECODING.reset(decoding_token)
     if checkpoint is not None:
         checkpoint.record(case_id, {"reply": reply})
     return case_id, fs_grade.grade_answer(case, reply), {"live_reply": reply}
@@ -156,14 +208,22 @@ def _run_live_case(
 
 
 def run_live_with_evidence(
-    cases: list[dict], index: list[fs_grade.File] | fs_grade.FileIndex, args: argparse.Namespace
+    cases: list[dict],
+    index: list[fs_grade.File] | fs_grade.FileIndex,
+    args: argparse.Namespace,
+    *,
+    decoding_out: list[DecodingConfig] | None = None,
 ) -> tuple[dict[str, list[fs_grade.CheckResult]], dict[str, dict[str, str]]]:
     """Run the live arm and return `(live_checks_by_id, live_evidence_by_id)`."""
     import fs_engine
 
+    decoding = decoding_config_from_args(args)
+    tracker = _DecodingTracker(decoding)
     key = fs_engine.key_from_env(args.engine_key_env)
     live_cases = [case for case in cases if case.get("answer")]
     if not live_cases:
+        if decoding_out is not None:
+            decoding_out.append(tracker.current)
         return {}, {}
     file_index = index if isinstance(index, fs_grade.FileIndex) else fs_grade.FileIndex(index)
     jobs = max(1, int(getattr(args, "jobs", 4)))
@@ -181,7 +241,15 @@ def run_live_with_evidence(
             checkpoint = stack.enter_context(RunCheckpoint(checkpoint_path, metadata=metadata))
         if jobs == 1 or len(live_cases) == 1:
             triples = [
-                _run_live_case_evidence(case, file_index, args, key, pool.post, checkpoint=checkpoint)
+                _run_live_case_evidence(
+                    case,
+                    file_index,
+                    args,
+                    key,
+                    pool.post,
+                    checkpoint=checkpoint,
+                    decoding_tracker=tracker,
+                )
                 for case in live_cases
             ]
         else:
@@ -189,11 +257,20 @@ def run_live_with_evidence(
             with ThreadPoolExecutor(max_workers=workers) as executor:
                 futures = [
                     executor.submit(
-                        _run_live_case_evidence, case, file_index, args, key, pool.post, checkpoint
+                        _run_live_case_evidence,
+                        case,
+                        file_index,
+                        args,
+                        key,
+                        pool.post,
+                        checkpoint,
+                        tracker,
                     )
                     for case in live_cases
                 ]
                 triples = [future.result() for future in futures]
+    if decoding_out is not None:
+        decoding_out.append(tracker.current)
     checks_by_id = {case_id: checks for case_id, checks, _ in triples}
     evidence_by_id = {case_id: evidence for case_id, _, evidence in triples}
     return checks_by_id, evidence_by_id
@@ -332,7 +409,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help="JSONL checkpoint file for resuming interrupted live-arm runs",
     )
-    return ap.parse_args(argv)
+    add_decoding_args(ap)
+    args = ap.parse_args(argv)
+    try:
+        decoding_config_from_args(args)
+    except ValueError as exc:
+        ap.error(str(exc))
+    return args
 
 
 def _check_corpus_fingerprint(args: argparse.Namespace) -> tuple[str, int | None]:
@@ -428,17 +511,37 @@ def _write_outputs(
     results: list[fs_grade.CaseResult],
     regressions: list[str],
     live_evidence: Mapping[str, Mapping[str, str]] | None = None,
+    *,
+    corpus_sha256: str | None = None,
+    decoding: DecodingConfig | None = None,
 ) -> None:
     """Write optional JSON, markdown, and journal outputs."""
     if args.out:
         args.out.parent.mkdir(parents=True, exist_ok=True)
         evidence_map = live_evidence or {}
+        effective_decoding = decoding if decoding is not None else decoding_config_from_args(args)
+        provenance = build_provenance(
+            suite="fleet_steering",
+            model=args.engine_model if args.engine_url else "static",
+            decoding=effective_decoding,
+            endpoint_url=args.engine_url,
+            corpus_sha256=corpus_sha256,
+            runner_params={
+                "live_arm": bool(args.engine_url),
+                "engine_timeout": args.engine_timeout,
+                "jobs": getattr(args, "jobs", 4),
+                "min_cases": args.min_cases,
+                "only": list(args.only),
+                "case_count": len(results),
+            },
+        )
         args.out.write_text(
             json.dumps(
                 {
                     "cases": [_case_output_record(r, evidence_map.get(r.id)) for r in results],
                     "pass_rate": fs_grade.pass_rate(results),
                     "regressions": regressions,
+                    "provenance": provenance,
                 },
                 indent=1,
             )
@@ -600,14 +703,23 @@ def _run_grade(args: argparse.Namespace) -> int:
     results = fs_grade.grade_cases(cases, index)
 
     live_evidence: dict[str, dict[str, str]] = {}
+    decoding_out: list[DecodingConfig] = []
     if args.engine_url:
-        live, live_evidence = run_live_with_evidence(cases, index, args)
+        live, live_evidence = run_live_with_evidence(cases, index, args, decoding_out=decoding_out)
         for result in results:
             result.live = live.get(result.id, [])
+    effective_decoding = decoding_out[-1] if decoding_out else decoding_config_from_args(args)
 
     regressions = _evaluate_baseline(args, cases, results)
     _report_results(results, regressions)
-    _write_outputs(args, results, regressions, live_evidence=live_evidence)
+    _write_outputs(
+        args,
+        results,
+        regressions,
+        live_evidence=live_evidence,
+        corpus_sha256=current,
+        decoding=effective_decoding,
+    )
 
     failed = any(not r.ok for r in results)
     return 1 if args.check and (failed or regressions) else 0

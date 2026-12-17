@@ -22,6 +22,7 @@ import difflib
 import json
 import math
 import sys
+import threading
 import time
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -38,13 +39,57 @@ if _TOOLS not in sys.path:
 import exec_pool  # noqa: E402
 from checkpoint import RunCheckpoint  # noqa: E402
 from http_client import validate_http_url  # noqa: E402
+from provenance import (  # noqa: E402
+    DecodingConfig,
+    add_decoding_args,
+    build_provenance,
+    call_with_decoding_fallback,
+    decoding_config_from_args,
+    degrade_decoding_config,
+    make_decoding_config,
+    sha256_json,
+)
 
 _DEFAULT_WORKERS = 1
 _DEFAULT_MAX_CHARS = 320
+_DEFAULT_MAX_TOKENS = 1200
 _EVIDENCE_SCHEMA_VERSION = 1
 _RAW_EVIDENCE_SINK: contextvars.ContextVar[dict[str, Any] | None] = contextvars.ContextVar(
     "_persona_chat_raw_evidence_sink", default=None
 )
+_ACTIVE_DECODING: contextvars.ContextVar[DecodingConfig | None] = contextvars.ContextVar(
+    "_persona_chat_active_decoding", default=None
+)
+
+
+class _DecodingTracker:
+    """Thread-safe holder that monotonically merges provider decoding fallbacks."""
+
+    def __init__(self, decoding: DecodingConfig) -> None:
+        self._lock = threading.Lock()
+        self._decoding = decoding
+
+    @property
+    def current(self) -> DecodingConfig:
+        with self._lock:
+            return self._decoding
+
+    def update(self, effective: DecodingConfig) -> None:
+        with self._lock:
+            cur = self._decoding
+            if effective == cur:
+                return
+            unsupported: list[str] = []
+            if cur.seed_applied and not effective.seed_applied:
+                unsupported.append("seed")
+            if cur.temperature_applied and not effective.temperature_applied:
+                unsupported.append("temperature")
+            if unsupported:
+                self._decoding = degrade_decoding_config(
+                    cur,
+                    unsupported_params=unsupported,
+                    reason=effective.reason or "provider rejected decoding parameter",
+                )
 
 
 class ProbeResponseError(RuntimeError):
@@ -136,8 +181,9 @@ def ask(
     prompt: str,
     *,
     timeout: float = 180.0,
-    max_tokens: int = 400,
+    max_tokens: int = _DEFAULT_MAX_TOKENS,
     client: httpx.Client | None = None,
+    decoding: DecodingConfig | None = None,
 ) -> tuple[str, float, dict]:
     """One OpenAI-compatible chat completion.
 
@@ -158,6 +204,7 @@ def ask(
     and would receive exactly that silence.
     """
     endpoint = f"{_http_endpoint(url)}/v1/chat/completions"
+    active_decoding = decoding if decoding is not None else (_ACTIVE_DECODING.get() or make_decoding_config())
     body = {
         "model": model,
         "messages": [{"role": "user", "content": prompt}],
@@ -165,15 +212,15 @@ def ask(
         "stream": False,
     }
     start = time.monotonic()
-    if client is not None:
-        resp = client.post(endpoint, json=body, timeout=timeout)
-        resp.raise_for_status()
-        raw = resp.content
-    else:
-        with httpx.Client() as tmp_client:
-            resp = tmp_client.post(endpoint, json=body, timeout=timeout)
+    with contextlib.ExitStack() as stack:
+        http_client = client if client is not None else stack.enter_context(httpx.Client())
+
+        def _send(req_body: dict[str, Any]) -> bytes:
+            resp = http_client.post(endpoint, json=req_body, timeout=timeout)
             resp.raise_for_status()
-            raw = resp.content
+            return resp.content
+
+        raw, effective_decoding = call_with_decoding_fallback(_send, body, active_decoding, api="openai")
     elapsed = time.monotonic() - start
     try:
         payload = json.loads(raw)
@@ -184,6 +231,7 @@ def ask(
     if sink is not None:
         sink["payload"] = payload
         sink["reasoning"] = reasoning
+        sink["decoding"] = effective_decoding
     return content, elapsed, diagnosis
 
 
@@ -225,10 +273,12 @@ def _run_prompt(
     max_tokens: int,
     max_chars: int,
     client: httpx.Client,
+    decoding_tracker: _DecodingTracker | None = None,
 ) -> dict:
     """Send one persona prompt and grade the reply or record a probe/transport error."""
     raw_evidence: dict[str, Any] = {}
-    token = _RAW_EVIDENCE_SINK.set(raw_evidence)
+    sink_token = _RAW_EVIDENCE_SINK.set(raw_evidence)
+    decoding_token = _ACTIVE_DECODING.set(decoding_tracker.current) if decoding_tracker is not None else None
     try:
         reply, elapsed, diagnosis = ask(
             url,
@@ -241,7 +291,12 @@ def _run_prompt(
     except (ProbeResponseError, httpx.HTTPError, TimeoutError, OSError) as e:
         return {"name": name, "qualifies": None, "error": f"{type(e).__name__}: {e}"}
     finally:
-        _RAW_EVIDENCE_SINK.reset(token)
+        if decoding_token is not None:
+            _ACTIVE_DECODING.reset(decoding_token)
+        _RAW_EVIDENCE_SINK.reset(sink_token)
+    effective = raw_evidence.get("decoding")
+    if decoding_tracker is not None and isinstance(effective, DecodingConfig):
+        decoding_tracker.update(effective)
     verdicts = contracts.grade(reply, max_chars=max_chars)
     ok = contracts.qualifies(verdicts)
     return {
@@ -281,11 +336,12 @@ def _write_evidence(
     max_chars: int,
     max_tokens: int,
     fail_fast: bool,
+    provenance: Mapping[str, Any] | None = None,
 ) -> None:
     """Persist complete untruncated raw evidence and run summary to JSON."""
     target = Path(out_path)
     target.parent.mkdir(parents=True, exist_ok=True)
-    document = {
+    document: dict[str, Any] = {
         "schema_version": _EVIDENCE_SCHEMA_VERSION,
         "suite": "persona_chat",
         "model": model,
@@ -299,6 +355,8 @@ def _write_evidence(
         "prompts": [dict(entry) for entry in prompt_results],
         "summary": dict(summary),
     }
+    if provenance is not None:
+        document["provenance"] = dict(provenance)
     target.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
 
 
@@ -459,9 +517,13 @@ def _run_prompts(
     workers: int,
     fail_fast: bool,
     checkpoint_path: Path | None = None,
+    decoding: DecodingConfig | None = None,
+    decoding_out: list[DecodingConfig] | None = None,
 ) -> list[dict]:
     """Execute selected persona prompts with bounded workers and optional checkpoint resume."""
     should_stop = (lambda entry: "error" in entry or not entry["qualifies"]) if fail_fast else None
+    active_decoding = decoding if decoding is not None else make_decoding_config()
+    tracker = _DecodingTracker(active_decoding)
     checkpoint_metadata = {
         "suite": "persona_chat",
         "model": model,
@@ -496,34 +558,42 @@ def _run_prompts(
                 max_tokens=max_tokens,
                 max_chars=max_chars,
                 client=client,
+                decoding_tracker=tracker,
             )
             if ckpt is not None and "error" not in entry:
                 ckpt.record(name, entry)
             return entry
 
-        return exec_pool.map_bounded(
+        results = exec_pool.map_bounded(
             selected_prompts,
             _eval_prompt,
             max_workers=workers,
             fail_fast=fail_fast,
             should_stop=should_stop,
         )
+    if decoding_out is not None:
+        decoding_out.append(tracker.current)
+    return results
 
 
 def _build_arg_parser() -> argparse.ArgumentParser:
     """Build the CLI argument parser for persona_chat probe."""
-    ap = argparse.ArgumentParser(description=__doc__)
+    ap = argparse.ArgumentParser(
+        description=__doc__,
+        formatter_class=lambda prog: argparse.HelpFormatter(prog, width=120),
+    )
     ap.add_argument("--url", default=None)
     ap.add_argument("--model", default=None)
     ap.add_argument("--max-chars", type=int, default=_DEFAULT_MAX_CHARS)
     ap.add_argument(
         "--max-tokens",
         type=int,
-        default=1200,
+        default=_DEFAULT_MAX_TOKENS,
         help="generous by default: a reasoning model must be allowed to finish "
         "thinking, or an empty content field is measured as a bad answer when "
         "it is really an unfinished one",
     )
+    add_decoding_args(ap)
     ap.add_argument(
         "--timeout",
         type=float,
@@ -580,18 +650,24 @@ def _validate_rescore_args(ap: argparse.ArgumentParser, args: argparse.Namespace
         ap.error("--prompts cannot be used with --rescore")
 
 
-def _validate_live_args(ap: argparse.ArgumentParser, args: argparse.Namespace) -> tuple[str, ...]:
-    """Validate live-run CLI arguments and return the selected prompt tuple."""
+def _validate_live_args(
+    ap: argparse.ArgumentParser, args: argparse.Namespace
+) -> tuple[tuple[str, ...], DecodingConfig]:
+    """Validate live-run CLI arguments and return `(selected_prompts, decoding_config)`."""
     if not args.url or not args.model:
         ap.error("--url and --model are required unless --rescore is specified")
     if not math.isfinite(args.timeout) or args.timeout <= 0:
         ap.error("--timeout must be a finite number > 0")
     if args.workers < 1:
         ap.error("--workers must be >= 1")
-    if args.prompts is None:
-        return tuple(prompts.PROMPTS)
     try:
-        return _parse_prompts_arg(args.prompts)
+        decoding = decoding_config_from_args(args)
+    except ValueError as e:
+        ap.error(str(e))
+    if args.prompts is None:
+        return tuple(prompts.PROMPTS), decoding
+    try:
+        return _parse_prompts_arg(args.prompts), decoding
     except ValueError as e:
         ap.error(str(e))
 
@@ -602,8 +678,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.rescore is not None:
         _validate_rescore_args(ap, args)
         return rescore(args.rescore)
-    selected_prompts = _validate_live_args(ap, args)
+    selected_prompts, decoding = _validate_live_args(ap, args)
 
+    decoding_out: list[DecodingConfig] = []
     prompt_results = _run_prompts(
         selected_prompts,
         url=args.url,
@@ -614,6 +691,25 @@ def main(argv: list[str] | None = None) -> int:
         workers=args.workers,
         fail_fast=args.fail_fast,
         checkpoint_path=args.checkpoint,
+        decoding=decoding,
+        decoding_out=decoding_out,
+    )
+    effective_decoding = decoding_out[-1] if decoding_out else decoding
+    prompt_sha256 = sha256_json({name: prompts.build(name) for name in selected_prompts})
+    provenance = build_provenance(
+        suite="persona_chat",
+        model=args.model,
+        decoding=effective_decoding,
+        endpoint_url=args.url,
+        prompt_sha256=prompt_sha256,
+        runner_params={
+            "max_tokens": args.max_tokens,
+            "max_chars": args.max_chars,
+            "timeout": args.timeout,
+            "workers": args.workers,
+            "fail_fast": args.fail_fast,
+            "selected_prompts": list(selected_prompts),
+        },
     )
 
     summary = _build_summary(prompt_results, selected_prompts)
@@ -628,12 +724,14 @@ def main(argv: list[str] | None = None) -> int:
             max_chars=args.max_chars,
             max_tokens=args.max_tokens,
             fail_fast=args.fail_fast,
+            provenance=provenance,
         )
     report: dict = {
         "model": args.model,
         "url": args.url,
         "prompts": [_stdout_prompt_entry(p) for p in prompt_results],
         "summary": summary,
+        "provenance": provenance,
     }
     print(json.dumps(report, indent=2))
     return 1 if report["summary"]["errors"] else 0

@@ -125,6 +125,9 @@ Static-arm CLI flags:
 | `--engine-timeout` | per-request timeout in seconds for the live arm (default `120`) |
 | `--jobs` | concurrent live-arm requests (default `4`; values below `1` clamp to `1`) |
 | `--checkpoint` | optional JSONL checkpoint file (via `tools/checkpoint.py`) for resuming interrupted live-arm runs without re-running completed cases |
+| `--temperature` | decoding temperature for the live arm (default `0.0`; non-zero requires `--allow-nondeterministic`) |
+| `--seed` | fixed decoding seed integer for the live arm, or `none` with `--allow-nondeterministic` (default `0`) |
+| `--allow-nondeterministic` | explicitly permit non-zero `--temperature` or `--seed none` |
 
 The two owning repositories call this suite through
 `.github/workflows/check.fleet-steering.yml`, a reusable workflow maintained in
