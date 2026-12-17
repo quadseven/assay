@@ -1078,7 +1078,8 @@ class TestRepoSlugValidationAndAllowlist(unittest.TestCase):
 
         seen_allowlists: list[set[str]] = []
 
-        def fake_collect(repo, since, bot, *, gh_workers, semaphore, allowed_cross_repos):
+        def fake_collect(repo, since, bot, *, until=None, gh_workers, semaphore, allowed_cross_repos):
+            self.assertIsNotNone(until)
             seen_allowlists.append(set(allowed_cross_repos))
             return {"repo": repo, "private": False, "prs": [], "tickets": [], "reviews": {}}
 
@@ -1163,6 +1164,171 @@ class TestRepoSlugValidationAndAllowlist(unittest.TestCase):
         warnings = stderr_buf.getvalue()
         self.assertIn("example/inaccessible", warnings)
         self.assertIn("example/tracker#2", warnings)  # leak-guard-allow: placeholder repo
+
+
+class TestReviewFetchFiltering(unittest.TestCase):
+    @staticmethod
+    def _make_pr(number: int, created_at: str | None, *, with_footer: bool = True) -> dict:
+        body = (
+            f"Loom ticket example.widgets-{100 + number}, lane codex, model gpt-6-luna."
+            if with_footer
+            else "Manual pull request without a Loom footer."
+        )
+        return {
+            "number": number,
+            "title": f"PR {number}",
+            "headRefName": f"loom/{number}-work",
+            "body": body,
+            "state": "MERGED",
+            "createdAt": created_at,
+            "mergedAt": created_at,
+            "url": f"https://github.com/example/widgets/pull/{number}",
+        }
+
+    @staticmethod
+    def _make_ticket(number: int) -> dict:
+        return {
+            "number": number,
+            "title": f"Ticket {number}",
+            "body": "",
+            "comments": [],
+            "createdAt": "2026-10-01T00:00:00Z",
+            "url": f"https://github.com/example/widgets/issues/{number}",
+        }
+
+    def test_collect_repo_skips_out_of_window_footerless_and_malformed_pr_reviews(self):
+        """collect_repo fetches reviews only for in-window Loom PRs and preserves scoring output."""
+        window = ("2026-10-05T00:00:00Z", "2026-10-12T00:00:00Z")
+        prs = [
+            self._make_pr(1, "2026-10-08T12:00:00Z"),
+            self._make_pr(2, "2026-10-04T23:59:59Z"),
+            self._make_pr(3, "2026-10-12T00:00:00Z"),
+            self._make_pr(4, "2026-10-09T12:00:00Z", with_footer=False),
+            self._make_pr(5, None),
+            self._make_pr(6, "not-a-timestamp"),
+        ]
+        review_calls: list[tuple[str, ...]] = []
+        bot_comment = {"login": "grug-tribe[bot]", "body": "high | _bug_ | `r`", "reply": None}
+
+        def fake_gh_json(*args):
+            if args[:2] == ("repo", "view"):
+                return {"isPrivate": False}
+            if args[:2] == ("pr", "list"):
+                return prs
+            if args[:2] == ("issue", "list"):
+                return []
+            if args[:2] == ("issue", "view"):
+                return self._make_ticket(int(args[2]))
+            raise AssertionError(f"unexpected gh_json args: {args}")
+
+        def fake_gh(*args):
+            review_calls.append(args)
+            return json.dumps(bot_comment) + "\n"
+
+        with (
+            patch.object(lanes_collect, "gh_json", side_effect=fake_gh_json),
+            patch.object(lanes_collect, "gh", side_effect=fake_gh),
+        ):
+            collected = lanes_collect.collect_repo(
+                "example/widgets",
+                window[0],
+                "grug-tribe[bot]",
+                until=window[1],
+                gh_workers=1,
+            )
+
+        self.assertEqual(len(review_calls), 1)
+        self.assertIn("pulls/1/comments?per_page=100", review_calls[0][2])
+        self.assertEqual(list(collected["reviews"]), ["1"])
+        self.assertEqual([p["number"] for p in collected["prs"]], [1, 2, 3, 4, 5, 6])
+        self.assertEqual([t["number"] for t in collected["tickets"]], [101, 102, 103, 105, 106])
+
+        unfiltered = {
+            **collected,
+            "reviews": {str(p["number"]): [bot_comment] for p in prs},
+        }
+        self.assertEqual(
+            lanes_score.score([collected], window, "grug-tribe[bot]"),
+            lanes_score.score([unfiltered], window, "grug-tribe[bot]"),
+        )
+
+    def test_collect_repo_without_until_handles_date_only_since_and_malformed_created_at(self):
+        """Direct callers without `until` fetch reviews for `createdAt >= since` and skip malformed timestamps."""
+        prs = [
+            self._make_pr(10, "2026-10-01T00:00:00Z"),
+            self._make_pr(11, "2026-09-30T23:59:59Z"),
+            self._make_pr(12, "bad-date"),
+        ]
+        review_endpoints: list[str] = []
+
+        def fake_gh_json(*args):
+            if args[:2] == ("repo", "view"):
+                return {"isPrivate": False}
+            if args[:2] == ("pr", "list"):
+                return prs
+            if args[:2] == ("issue", "list"):
+                return []
+            if args[:2] == ("issue", "view"):
+                return self._make_ticket(int(args[2]))
+            raise AssertionError(f"unexpected gh_json args: {args}")
+
+        def fake_gh(*args):
+            review_endpoints.append(args[2])
+            return ""
+
+        with (
+            patch.object(lanes_collect, "gh_json", side_effect=fake_gh_json),
+            patch.object(lanes_collect, "gh", side_effect=fake_gh),
+        ):
+            collected = lanes_collect.collect_repo(
+                "example/widgets", "2026-10-01", "grug-tribe[bot]", gh_workers=1
+            )
+
+        self.assertEqual(review_endpoints, ["repos/example/widgets/pulls/10/comments?per_page=100"])
+        self.assertEqual(list(collected["reviews"]), ["10"])
+
+    def test_fetch_pr_reviews_requests_per_page_100_and_filters_bot_in_jq_and_python(self):
+        """_fetch_pr_reviews passes per_page=100, JSON-encodes bot in --jq, and keeps Python filtering."""
+        seen_calls: list[tuple[str, ...]] = []
+        mixed_output = "\n".join(
+            [
+                json.dumps({"login": "human-reviewer", "body": "looks good", "reply": None}),
+                json.dumps({"login": "grug-tribe[bot]", "body": "high | _bug_ | `r`", "reply": None}),
+            ]
+        )
+
+        def fake_call(_fn, *args: str) -> str:
+            seen_calls.append(args)
+            return mixed_output
+
+        reviews = lanes_collect._fetch_pr_reviews(
+            "example/widgets",
+            [{"number": 70}],
+            "grug-tribe[bot]",
+            fake_call,
+            1,
+        )
+
+        expected_jq = (
+            '.[] | select(.user.login == "grug-tribe[bot]") '
+            "| {login: .user.login, body: .body, reply: .in_reply_to_id}"
+        )
+        self.assertEqual(
+            seen_calls,
+            [
+                (
+                    "api",
+                    "--paginate",
+                    "repos/example/widgets/pulls/70/comments?per_page=100",
+                    "--jq",
+                    expected_jq,
+                )
+            ],
+        )
+        self.assertEqual(
+            reviews,
+            {"70": [{"login": "grug-tribe[bot]", "body": "high | _bug_ | `r`", "reply": None}]},
+        )
 
 
 class TestDocumentationAlignment(unittest.TestCase):
