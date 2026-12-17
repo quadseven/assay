@@ -1293,15 +1293,24 @@ class TestReviewFetchFiltering(unittest.TestCase):
         self.assertEqual(review_endpoints, ["repos/example/widgets/pulls/10/comments?per_page=100"])
         self.assertEqual(list(collected["reviews"]), ["10"])
 
-    def test_fetch_pr_reviews_requests_per_page_100_and_filters_bot_in_jq_and_python(self):
-        """_fetch_pr_reviews passes per_page=100, JSON-encodes bot in --jq, and keeps Python filtering."""
+    def test_fetch_pr_reviews_requests_per_page_100_and_persists_unfiltered_comments(self):
+        """_fetch_pr_reviews passes per_page=100 and --jq .[], preserving all authors unfiltered."""
         seen_calls: list[tuple[str, ...]] = []
-        mixed_output = "\n".join(
-            [
-                json.dumps({"login": "human-reviewer", "body": "looks good", "reply": None}),
-                json.dumps({"login": "grug-tribe[bot]", "body": "high | _bug_ | `r`", "reply": None}),
-            ]
-        )
+        human_comment = {
+            "id": 101,
+            "user": {"login": "human-reviewer", "type": "User"},
+            "body": "looks good",
+            "in_reply_to_id": None,
+            "path": "a.py",
+        }
+        bot_comment = {
+            "id": 102,
+            "user": {"login": "grug-tribe[bot]", "type": "Bot"},
+            "body": "high | _bug_ | `r`",
+            "in_reply_to_id": None,
+            "path": "a.py",
+        }
+        mixed_output = "\n".join([json.dumps(human_comment), json.dumps(bot_comment)])
 
         def fake_call(_fn, *args: str) -> str:
             seen_calls.append(args)
@@ -1310,15 +1319,10 @@ class TestReviewFetchFiltering(unittest.TestCase):
         reviews = lanes_collect._fetch_pr_reviews(
             "example/widgets",
             [{"number": 70}],
-            "grug-tribe[bot]",
             fake_call,
             1,
         )
 
-        expected_jq = (
-            '.[] | select(.user.login == "grug-tribe[bot]") '
-            "| {login: .user.login, body: .body, reply: .in_reply_to_id}"
-        )
         self.assertEqual(
             seen_calls,
             [
@@ -1327,14 +1331,11 @@ class TestReviewFetchFiltering(unittest.TestCase):
                     "--paginate",
                     "repos/example/widgets/pulls/70/comments?per_page=100",
                     "--jq",
-                    expected_jq,
+                    ".[]",
                 )
             ],
         )
-        self.assertEqual(
-            reviews,
-            {"70": [{"login": "grug-tribe[bot]", "body": "high | _bug_ | `r`", "reply": None}]},
-        )
+        self.assertEqual(reviews, {"70": [human_comment, bot_comment]})
 
 
 class TestCrossRepoOmissionProvenance(unittest.TestCase):
