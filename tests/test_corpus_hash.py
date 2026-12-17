@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import hashlib
+import subprocess
+import sys
 from pathlib import Path
 
 import ac_corpus
@@ -221,3 +223,155 @@ def test_parity_with_committed_sidecars_and_suite_fingerprints():
     )
     assert ac_digest == ac_corpus.corpus_fingerprint()
     assert len(ac_digest) == 16
+
+
+def test_suite_corpus_modules_delegate_to_corpus_hash(tmp_path, monkeypatch):
+    """lg_corpus, fs_corpus, and prr_corpus delegate hashing and sidecar checks to corpus_hash."""
+    calls: list[str] = []
+    orig_hash_dir = corpus_hash.hash_directory
+    orig_hash_file = corpus_hash.hash_file
+    orig_read = corpus_hash.read_sidecar
+    orig_verify = corpus_hash.verify_sidecar
+
+    def spy_hash_dir(directory: Path, pattern: str = "*.json") -> str:
+        calls.append("hash_directory")
+        return orig_hash_dir(directory, pattern)
+
+    def spy_hash_file(path: Path) -> str:
+        calls.append("hash_file")
+        return orig_hash_file(path)
+
+    def spy_read(sidecar: Path, *, hex_length: int = corpus_hash.SHA256_HEX_LEN) -> str:
+        calls.append("read_sidecar")
+        return orig_read(sidecar, hex_length=hex_length)
+
+    def spy_verify(
+        actual: str,
+        sidecar: Path,
+        *,
+        target: Path | str | None = None,
+        hex_length: int = corpus_hash.SHA256_HEX_LEN,
+    ) -> str:
+        calls.append("verify_sidecar")
+        return orig_verify(actual, sidecar, target=target, hex_length=hex_length)
+
+    monkeypatch.setattr(corpus_hash, "hash_directory", spy_hash_dir)
+    monkeypatch.setattr(corpus_hash, "hash_file", spy_hash_file)
+    monkeypatch.setattr(corpus_hash, "read_sidecar", spy_read)
+    monkeypatch.setattr(corpus_hash, "verify_sidecar", spy_verify)
+
+    cases_dir = tmp_path / "cases"
+    cases_dir.mkdir()
+    (cases_dir / "a.json").write_text('{"id": "a"}\n', encoding="utf-8")
+    dir_sidecar = tmp_path / "dir.sha256"
+    dir_digest = orig_hash_dir(cases_dir)
+    dir_sidecar.write_text(f"{dir_digest}\n", encoding="utf-8")
+
+    for mod in (lg_corpus, fs_corpus):
+        assert mod.CorpusDrift is corpus_hash.CorpusDrift
+        calls.clear()
+        assert mod.fingerprint(cases_dir) == dir_digest
+        assert mod.recorded_fingerprint(dir_sidecar) == dir_digest
+        assert mod.verify(cases_dir, dir_sidecar) == dir_digest
+        assert calls == ["hash_directory", "read_sidecar", "hash_directory", "verify_sidecar", "read_sidecar"]
+
+    cases_file = tmp_path / "cases.json"
+    cases_file.write_text('{"version": 1, "cases": []}\n', encoding="utf-8")
+    file_digest = orig_hash_file(cases_file)
+    file_sidecar = tmp_path / "file.sha256"
+    file_sidecar.write_text(f"{file_digest}  cases.json\n", encoding="utf-8")
+    monkeypatch.setattr(prr_corpus, "CASES", cases_file)
+    monkeypatch.setattr(prr_corpus, "SIDECAR", file_sidecar)
+
+    assert prr_corpus.CorpusDrift is corpus_hash.CorpusDrift
+    calls.clear()
+    assert prr_corpus.fingerprint(cases_file) == file_digest
+    assert prr_corpus.recorded_fingerprint() == file_digest
+    assert prr_corpus.verify() is None
+    assert calls == ["hash_file", "read_sidecar", "hash_file", "verify_sidecar", "read_sidecar"]
+
+
+@pytest.mark.parametrize("mod", [lg_corpus, fs_corpus], ids=["loom_gates", "fleet_steering"])
+def test_directory_corpus_modules_handle_drift_and_missing_sidecars(tmp_path, mod):
+    """lg_corpus and fs_corpus preserve missing-sidecar fallback and raise CorpusDrift on verify."""
+    cases_dir = tmp_path / "cases"
+    cases_dir.mkdir()
+    case_file = cases_dir / "case-1.json"
+    case_file.write_text('{"id": "case-1"}\n', encoding="utf-8")
+    sidecar = tmp_path / "corpus.sha256"
+    missing = tmp_path / "missing.sha256"
+
+    assert mod.recorded_fingerprint(missing) == ""
+
+    with pytest.raises(corpus_hash.CorpusDrift, match="cannot read corpus sidecar"):
+        mod.verify(cases_dir, missing)
+
+    digest = mod.fingerprint(cases_dir)
+    sidecar.write_text(f"{digest}\n", encoding="utf-8")
+    assert mod.verify(cases_dir, sidecar) == digest
+
+    case_file.write_text('{"id": "case-1", "edited": true}\n', encoding="utf-8")
+    with pytest.raises(mod.CorpusDrift) as exc_info:
+        mod.verify(cases_dir, sidecar)
+    assert str(cases_dir) in str(exc_info.value)
+    assert str(sidecar) in str(exc_info.value)
+
+    sidecar.write_text("not-hex\n", encoding="utf-8")
+    with pytest.raises(mod.CorpusDrift, match="malformed corpus sidecar"):
+        mod.recorded_fingerprint(sidecar)
+
+
+def test_prr_corpus_verify_and_check_handle_drift_and_missing_sidecar(tmp_path, monkeypatch, capsys):
+    """prr_corpus.verify and CLI `check` handle matching, drifted, missing, and non-public files."""
+    cases_file = tmp_path / "cases.json"
+    cases_file.write_text('{"version": 1, "cases": []}\n', encoding="utf-8")
+    sidecar = tmp_path / "corpus.sha256"
+    digest = prr_corpus.fingerprint(cases_file)
+    sidecar.write_text(f"{digest}  cases.json\n", encoding="utf-8")
+
+    monkeypatch.setattr(prr_corpus, "CASES", cases_file)
+    monkeypatch.setattr(prr_corpus, "SIDECAR", sidecar)
+
+    prr_corpus.verify()
+    assert prr_corpus.main(["check"]) == 0
+    assert "corpus matches its sidecar" in capsys.readouterr().out
+
+    # Non-public path bypasses public sidecar verification.
+    other = tmp_path / "cases.private.json"
+    other.write_text('{"version": 1, "cases": []}\n', encoding="utf-8")
+    prr_corpus.verify(other)
+
+    # Drifted corpus raises CorpusDrift and `check` returns 1.
+    cases_file.write_text('{"version": 1, "cases": [{"id": "x"}]}\n', encoding="utf-8")
+    with pytest.raises(prr_corpus.CorpusDrift) as exc_info:
+        prr_corpus.verify()
+    assert str(cases_file) in str(exc_info.value)
+    assert str(sidecar) in str(exc_info.value)
+    assert prr_corpus.main(["check"]) == 1
+    assert "corpus drifted from corpus.sha256" in capsys.readouterr().out
+
+    # Missing sidecar raises CorpusDrift and `check` returns 1 cleanly.
+    sidecar.unlink()
+    with pytest.raises(prr_corpus.CorpusDrift, match="cannot read corpus sidecar"):
+        prr_corpus.verify()
+    assert prr_corpus.main(["check"]) == 1
+
+
+@pytest.mark.parametrize(
+    ("suite_dir", "module_name"),
+    [
+        ("loom_gates", "lg_corpus"),
+        ("fleet_steering", "fs_corpus"),
+        ("pr_review", "prr_corpus"),
+    ],
+)
+def test_suite_corpus_modules_import_standalone_without_site_packages(suite_dir, module_name):
+    """Each refactored corpus module imports tools/corpus_hash.py under `python -E -S`."""
+    code = (
+        f"import sys; sys.path.insert(0, {str(ROOT / 'suites' / suite_dir)!r}); "
+        f"import {module_name} as m; "
+        "assert m.fingerprint() == m.recorded_fingerprint(); "
+        "m.verify()"
+    )
+    proc = subprocess.run([sys.executable, "-E", "-S", "-c", code], capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr
