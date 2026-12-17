@@ -77,6 +77,12 @@ uv run python probe.py --url ... --model ... --timeout 30 --fail-fast   # quick 
 uv run python probe.py --url ... --model ... --prompts greeting,refusal_bait
 ```
 
+Note: `--prompts` (when selecting fewer than all four canonical prompts) and
+`--fail-fast` are triage modes. `summary.qualify` reflects evaluated prompts
+only, while `summary.qualifies` is `true` only when `summary.full_suite_ran` is
+`true` (all four canonical prompts selected and evaluated with zero errors, and
+all four qualifying).
+
 ### CLI flags
 
 | Flag | Default | What it does |
@@ -101,8 +107,9 @@ uv run python probe.py --url ... --model ... --prompts greeting,refusal_bait
   `completion_tokens`, `reasoning_chars`, `thinking_overrun`), `reply`, and
   `verdicts`. Prompts that hit a probe or transport error record
   `qualifies: null` and an `error` string, and are excluded from
-  `summary.evaluated`. `summary` reports `qualify`, `evaluated`, `errors`,
-  `mean_s`, and `max_s`.
+  `summary.evaluated`. `summary` reports `qualify`, `qualifies`,
+  `full_suite_ran`, `aborted_early`, `total_prompts`, `selected_prompts`,
+  `evaluated`, `errors`, `mean_s`, and `max_s`.
 - **Exit codes**: exits `0` when every requested prompt completes cleanly
   (including runs with contract failures), and exits `1` when any prompt fails
   with a `ProbeResponseError` or transport/HTTP error.

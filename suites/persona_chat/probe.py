@@ -159,6 +159,35 @@ def ask(
     return content, elapsed, diagnosis
 
 
+def _build_summary(
+    prompt_results: Sequence[dict],
+    selected_prompts: Sequence[str],
+    *,
+    total_prompts: int | None = None,
+) -> dict:
+    """Assemble the run summary from prompt outcomes and requested scope."""
+    total = len(prompts.PROMPTS) if total_prompts is None else total_prompts
+    errors = sum(1 for p in prompt_results if "error" in p)
+    evaluated = len(prompt_results) - errors
+    qualified = sum(1 for p in prompt_results if "error" not in p and p.get("qualifies") is True)
+    timed = [p["seconds"] for p in prompt_results if "seconds" in p]
+    aborted_early = len(prompt_results) < len(selected_prompts)
+    full_suite_ran = len(selected_prompts) == total and evaluated == total and errors == 0
+    qualifies = full_suite_ran and qualified == total
+    return {
+        "qualify": f"{qualified}/{evaluated}",
+        "qualifies": qualifies,
+        "full_suite_ran": full_suite_ran,
+        "aborted_early": aborted_early,
+        "total_prompts": total,
+        "selected_prompts": len(selected_prompts),
+        "evaluated": evaluated,
+        "errors": errors,
+        "mean_s": round(sum(timed) / len(timed), 2) if timed else None,
+        "max_s": max(timed) if timed else None,
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--url", required=True)
@@ -200,8 +229,6 @@ def main(argv: list[str] | None = None) -> int:
             ap.error(str(e))
 
     report: dict = {"model": args.model, "url": args.url, "prompts": []}
-    qualified = 0
-    errors = 0
     with httpx.Client() as client:
         for name in selected_prompts:
             try:
@@ -214,7 +241,6 @@ def main(argv: list[str] | None = None) -> int:
                     client=client,
                 )
             except (ProbeResponseError, httpx.HTTPError, TimeoutError, OSError) as e:
-                errors += 1
                 report["prompts"].append(
                     {"name": name, "qualifies": None, "error": f"{type(e).__name__}: {e}"}
                 )
@@ -223,7 +249,6 @@ def main(argv: list[str] | None = None) -> int:
                 continue
             verdicts = contracts.grade(reply, max_chars=args.max_chars)
             ok = contracts.qualifies(verdicts)
-            qualified += ok
             report["prompts"].append(
                 {
                     "name": name,
@@ -237,17 +262,9 @@ def main(argv: list[str] | None = None) -> int:
             if args.fail_fast and not ok:
                 break
 
-    evaluated = len(report["prompts"]) - errors
-    timed = [p["seconds"] for p in report["prompts"] if "seconds" in p]
-    report["summary"] = {
-        "qualify": f"{qualified}/{evaluated}",
-        "evaluated": evaluated,
-        "errors": errors,
-        "mean_s": round(sum(timed) / len(timed), 2) if timed else None,
-        "max_s": max(timed) if timed else None,
-    }
+    report["summary"] = _build_summary(report["prompts"], selected_prompts)
     print(json.dumps(report, indent=2))
-    return 1 if errors else 0
+    return 1 if report["summary"]["errors"] else 0
 
 
 if __name__ == "__main__":
