@@ -54,6 +54,36 @@ def _num(v) -> str:
     return "--" if v is None else str(v)
 
 
+def _merged_cell(r: dict) -> str:
+    """Format the merged-no-fix cell using the linked-merge denominator."""
+    merged = r["merged"]
+    linked = r.get("merged_with_ticket", merged)
+    unlinked = r.get("merged_unlinked", merged - linked)
+    cell = f"{r['merged_no_fix']}/{linked}"
+    if unlinked > 0:
+        cell += f" ({unlinked} unlinked)"
+    return cell
+
+
+def _format_dropped_cross_repo_note(dropped: dict | None) -> str | None:
+    """Return a count-only omission note when cross-repo tickets were dropped."""
+    if not isinstance(dropped, dict):
+        return None
+    total = int(dropped.get("total") or 0)
+    if total <= 0:
+        return None
+    parts = [
+        f"{reason} {int(dropped.get(reason) or 0)}"
+        for reason in ("unallowlisted", "visibility_failed", "fetch_failed")
+        if int(dropped.get(reason) or 0) > 0
+    ]
+    detail = f" ({', '.join(parts)})" if parts else ""
+    return (
+        f"Note: {total} cross-repo ticket(s) were omitted during collection{detail}; "
+        "unlinked merges are excluded from fix-round rates."
+    )
+
+
 def render_loom_lanes(t: dict) -> str:
     """The Loom lanes table. A lane that took no ticket in the window has no
     row; a blank cell is a rate with nothing to divide by."""
@@ -82,9 +112,13 @@ def render_loom_lanes(t: dict) -> str:
             )
             lines.append(
                 f"| {r['lane']} | `{r['model']}` | {r['tickets_taken']} | {r['prs_opened']} "
-                f"| {r['merged_no_fix']}/{r['merged']} | {_num(r['fix_rounds_per_merged'])} | {fails} "
+                f"| {_merged_cell(r)} | {_num(r['fix_rounds_per_merged'])} | {fails} "
                 f"| {_num(r['median_minutes_claim_to_pr'])} | {findings} |"
             )
+    omission_note = _format_dropped_cross_repo_note(t.get("dropped_cross_repo_tickets"))
+    if omission_note:
+        lines.append("")
+        lines.append(omission_note)
     lines.append("")
     lines.append(f"- **{t['table']}** -- {t['note']}. {t['caveat']}")
     return "\n".join(lines)
