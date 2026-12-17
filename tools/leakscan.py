@@ -36,6 +36,8 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import NamedTuple
 
+import fs_containment
+
 # (class, regex, control string the regex MUST match)
 # Controls are synthetic. Nothing here is a real address, key or name.
 PATTERNS: list[tuple[str, str, str]] = [
@@ -288,19 +290,6 @@ class _OutsideRootError(OSError):
     """Raised when a candidate path resolves outside root or into SKIP_DIRS."""
 
 
-def _relative_parts(root: Path, root_resolved: Path, candidate: Path) -> tuple[str, ...] | None:
-    rel: Path | None = None
-    for base in (root, root_resolved):
-        try:
-            rel = candidate.relative_to(base)
-            break
-        except ValueError:
-            continue
-    if rel is None or not rel.parts or ".." in rel.parts:
-        return None
-    return rel.parts
-
-
 def _check_contained_parts(root_resolved: Path, parts: tuple[str, ...]) -> Path:
     """Verify no component below `root_resolved` is a symlink and target stays contained."""
     current = root_resolved
@@ -314,23 +303,6 @@ def _check_contained_parts(root_resolved: Path, parts: tuple[str, ...]) -> Path:
     if any(part in SKIP_DIRS for part in resolved.relative_to(root_resolved).parts):
         raise _OutsideRootError("outside-root")
     return resolved
-
-
-def _open_contained_fd(root_resolved: Path, parts: tuple[str, ...]) -> int:
-    nofollow = getattr(os, "O_NOFOLLOW", 0)
-    if os.open in os.supports_dir_fd:
-        dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
-        dir_fd = os.open(root_resolved, dir_flags)
-        try:
-            for part in parts[:-1]:
-                next_fd = os.open(part, dir_flags | nofollow, dir_fd=dir_fd)
-                old_fd = dir_fd
-                dir_fd = next_fd
-                os.close(old_fd)
-            return os.open(parts[-1], os.O_RDONLY | nofollow, dir_fd=dir_fd)
-        finally:
-            os.close(dir_fd)
-    return os.open(root_resolved.joinpath(*parts), os.O_RDONLY | nofollow)
 
 
 def _read_fd_bytes(fd: int) -> bytes | None:
@@ -349,7 +321,7 @@ def _read_fd_bytes(fd: int) -> bytes | None:
 
 def _read_contained_bytes(root_resolved: Path, parts: tuple[str, ...]) -> bytes | None:
     """Open and read a regular file below `root_resolved` without following symlinks."""
-    fd = _open_contained_fd(root_resolved, parts)
+    fd = fs_containment.open_contained_fd(root_resolved, parts)
     return _read_fd_bytes(fd)
 
 
@@ -621,7 +593,7 @@ def _scan_candidate(
     *,
     redact: bool,
 ) -> list[tuple[str, str, int, str]]:
-    parts = _relative_parts(root, root_resolved, path)
+    parts = fs_containment.relative_parts(root, root_resolved, path)
     if parts is None:
         return [(UNREADABLE, path.name or str(path), 0, "outside-root")]
     if any(part in SKIP_DIRS for part in parts):
