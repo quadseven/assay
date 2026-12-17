@@ -458,13 +458,13 @@ class ModelProxy:
             if length > MAX_BODY:
                 self._refuse(client, f"body of {length} bytes exceeds {MAX_BODY}")
                 return
-            body = rest
+            body = bytearray(rest[:length])
             while len(body) < length:
                 chunk = client.recv(min(65536, length - len(body)))
                 if not chunk:
                     return
-                body += chunk
-            checked_model = check_model(body[:length], model=self.model)
+                body.extend(chunk)
+            checked_model = check_model(body, model=self.model)
             if isinstance(checked_model, str):
                 self._refuse(client, checked_model, mismatch=True)
                 return
@@ -491,8 +491,11 @@ class ModelProxy:
                     self._live.add(upstream)
                 try:
                     upstream.settimeout(None)
+                    upstream.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                     client.settimeout(None)
-                    upstream.sendall(request_line + b"\r\n" + headers + b"\r\n\r\n" + forward_body)
+                    upstream.sendall(request_line + b"\r\n" + headers + b"\r\n\r\n")
+                    if forward_body:
+                        upstream.sendall(forward_body)
                     # No half-close after the request. The first version
                     # sent SHUT_WR here to say "nothing follows", and the
                     # stub server did not mind; Ollama's (Go's net/http)
@@ -651,7 +654,7 @@ def _replace_content_length(headers: bytes, length: int) -> bytes:
     return b"\r\n".join(out)
 
 
-def check_model(body: bytes, *, model: str) -> dict[str, object] | str | None:
+def check_model(body: bytes | bytearray, *, model: str) -> dict[str, object] | str | None:
     """Return None for an empty body, the validated top-level JSON object when
     the body names the model the results are labeled with, or an error string
     otherwise. A run that measured one model under another's name is worse than

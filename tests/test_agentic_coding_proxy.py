@@ -177,6 +177,134 @@ class TestModelProxy(unittest.TestCase):
         self.assertEqual(self.proxy.mismatched, [])
         self.assertEqual(self.proxy.refused, [])
 
+    def test_multichunk_body_over_64kib_is_buffered_and_forwarded_intact(self):
+        """Bodies larger than one 64 KiB recv chunk are buffered linearly and
+        forwarded as canonical JSON with an updated Content-Length."""
+        payload = "x" * (200 * 1024)
+        padded = f'  {{ "model" : "m" , "content" : "{payload}" }}  '.encode()
+        canonical = f'{{"model":"m","content":"{payload}"}}'.encode()
+        self.assertGreater(len(padded), 65536)
+
+        got = self.request("POST /v1/messages", padded)
+        self.assertEqual(got, self.model.response)
+        self.assertEqual(len(self.model.requests), 1)
+        head, _, forwarded_body = self.model.requests[0].partition(b"\r\n\r\n")
+        self.assertEqual(forwarded_body, canonical)
+        self.assertIn(f"Content-Length: {len(canonical)}".encode(), head)
+        self.assertEqual(self.proxy.mismatched, [])
+        self.assertEqual(self.proxy.refused, [])
+
+    def test_pipelined_trailing_bytes_never_reach_check_model_or_upstream(self):
+        """Trailing pipelined bytes in the initial head packet are truncated to
+        Content-Length before check_model and never forwarded upstream."""
+        import runner
+
+        body = b'  {"model": "m", "stream": true}  '
+        canonical = b'{"model":"m","stream":true}'
+        trailing = b"DELETE /api/delete HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n"
+        raw = b"POST /v1/messages HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n%s%s" % (
+            len(body),
+            body,
+            trailing,
+        )
+        seen_bodies: list[bytes] = []
+        real_check_model = runner.check_model
+
+        def spy_check_model(buf, *, model):
+            self.assertIsInstance(buf, bytearray)
+            seen_bodies.append(bytes(buf))
+            return real_check_model(buf, model=model)
+
+        with mock.patch.object(runner, "check_model", side_effect=spy_check_model):
+            got = raw_http(self.proxy.port, raw)
+
+        self.assertEqual(got, self.model.response)
+        self.assertEqual(seen_bodies, [body])
+        self.assertEqual(len(self.model.requests), 1)
+        head, _, forwarded_body = self.model.requests[0].partition(b"\r\n\r\n")
+        self.assertEqual(forwarded_body, canonical)
+        self.assertIn(f"Content-Length: {len(canonical)}".encode(), head)
+        self.assertNotIn(b"/api/delete", self.model.requests[0])
+
+    def test_split_sendall_skips_empty_body_and_splits_nonempty_body(self):
+        """ModelProxy sets TCP_NODELAY before writing the header block, skips the
+        body write for zero-length requests, and writes non-empty bodies directly
+        in a second sendall."""
+        import runner
+
+        real_connect = runner.socket.create_connection
+        events_by_conn: list[list[tuple[str, object]]] = []
+
+        class RecordingSocket:
+            def __init__(self, sock):
+                self._sock = sock
+                self._events: list[tuple[str, object]] = []
+                events_by_conn.append(self._events)
+
+            def setsockopt(self, level, optname, value):
+                self._events.append(("setsockopt", (level, optname, value)))
+                return self._sock.setsockopt(level, optname, value)
+
+            def sendall(self, data):
+                self._events.append(("sendall", data))
+                return self._sock.sendall(data)
+
+            def __getattr__(self, name):
+                return getattr(self._sock, name)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                self._sock.close()
+
+        def recording_connect(address, *args, **kwargs):
+            sock = real_connect(address, *args, **kwargs)
+            if address == ("127.0.0.1", self.model.port):
+                return RecordingSocket(sock)
+            return sock
+
+        with mock.patch.object(runner.socket, "create_connection", side_effect=recording_connect):
+            self.assertEqual(self.request("HEAD /api/hello"), self.model.response)
+            self.assertEqual(self.request("POST /v1/messages", b'{"model":"m"}'), self.model.response)
+
+        nodelay = ("setsockopt", (socket.IPPROTO_TCP, socket.TCP_NODELAY, 1))
+        self.assertEqual(len(events_by_conn), 2)
+        self.assertEqual(len(events_by_conn[0]), 2)
+        self.assertEqual(events_by_conn[0][0], nodelay)
+        self.assertEqual(events_by_conn[0][1][0], "sendall")
+        self.assertTrue(events_by_conn[0][1][1].endswith(b"\r\n\r\n"))
+        self.assertEqual(len(events_by_conn[1]), 3)
+        self.assertEqual(events_by_conn[1][0], nodelay)
+        self.assertEqual(events_by_conn[1][1][0], "sendall")
+        self.assertTrue(events_by_conn[1][1][1].endswith(b"\r\n\r\n"))
+        self.assertEqual(events_by_conn[1][2], ("sendall", b'{"model":"m"}'))
+        self.assertIsInstance(events_by_conn[1][2][1], bytes)
+
+    def test_body_exceeding_max_body_is_refused_before_reading_or_forwarding(self):
+        """A request declaring Content-Length > MAX_BODY is refused with 403,
+        recorded in proxy.refused, and never forwarded upstream."""
+        import runner
+
+        too_large = runner.MAX_BODY + 1
+        raw = f"POST /v1/messages HTTP/1.1\r\nHost: x\r\nContent-Length: {too_large}\r\n\r\n".encode()
+        got = raw_http(self.proxy.port, raw)
+        self.assertTrue(got.startswith(b"HTTP/1.1 403 Forbidden\r\n"), got)
+        self.assertEqual(self.model.requests, [])
+        self.assertEqual(self.proxy.mismatched, [])
+        self.assertEqual(len(self.proxy.refused), 1)
+        self.assertIn(f"body of {too_large} bytes exceeds {runner.MAX_BODY}", self.proxy.refused[0])
+
+    def test_check_model_accepts_bytearray_directly(self):
+        """check_model accepts bytearray inputs for valid, empty, and mismatched payloads."""
+        import runner
+
+        self.assertIsNone(runner.check_model(bytearray(), model="m"))
+        self.assertEqual(runner.check_model(bytearray(b'{"model":"m"}'), model="m"), {"model": "m"})
+        err = runner.check_model(bytearray(b'{"model":"other"}'), model="m")
+        self.assertIsInstance(err, str)
+        self.assertIn("'other'", err)
+
     def test_a_chunked_or_upgraded_request_is_refused(self):
         got = self.request("POST /v1/messages", b'{"model":"m"}', extra="Transfer-Encoding: chunked\r\n")
         self.assertTrue(got.startswith(b"HTTP/1.1 403 Forbidden\r\n"), got)
