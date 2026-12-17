@@ -51,6 +51,8 @@ from nutribench_core import (  # noqa: E402 -- must follow the sys.path insert a
     PORTION_NORMALIZATION_PROTOCOL,
     TOLERANCE,
     RunMetrics,
+    build_evidence_row,
+    build_run_summary,
     format_axis_summary_lines,
     format_axis_value,
     grade_row,
@@ -60,10 +62,14 @@ from nutribench_core import (  # noqa: E402 -- must follow the sys.path insert a
 from nutribench_runner import (  # noqa: E402 -- must follow the sys.path insert above
     NB_RESPONSE_SCHEMA,
     SPLIT_PATHS,
+    _extract_ollama_reasoning,
     _post_json,
-    _run_rows_bounded,
+    _run_rows_with_evidence,
+    _set_call_evidence,
     _validate_http_url,
     load_split,
+    rescore_artifact,
+    write_evidence_artifact,
 )
 from off_parquet import search_many as off_search_many  # noqa: E402 -- must follow the sys.path insert above
 
@@ -348,6 +354,7 @@ def ollama_generate_rag(*, model: str, meal_description: str, candidates) -> tup
         return None, time.time() - t0, f"http_error: {e}"
     elapsed = time.time() - t0
     text = data.get("response") or ""
+    _set_call_evidence("reasoning", _extract_ollama_reasoning(data, text))
     parsed = parse_json(text)
     if parsed is not None:
         return parsed, elapsed, text
@@ -355,11 +362,40 @@ def ollama_generate_rag(*, model: str, meal_description: str, candidates) -> tup
     return None, elapsed, text
 
 
-def main() -> int:
+def _serialize_candidate(product: object) -> dict[str, object]:
+    """Serialize a retrieved Open Food Facts candidate to a JSON-compatible dict."""
+    prompt_line_fn = getattr(product, "to_prompt_line", None)
+    prompt_line = str(prompt_line_fn()) if callable(prompt_line_fn) else str(product)
+    return {
+        "name": str(getattr(product, "name", "")),
+        "brand": str(getattr(product, "brand", "")),
+        "barcode": str(getattr(product, "barcode", "")),
+        "kcal_100g": float(getattr(product, "kcal_100g", 0.0)),
+        "protein_g_100g": float(getattr(product, "protein_g_100g", 0.0)),
+        "carbs_g_100g": float(getattr(product, "carbs_g_100g", 0.0)),
+        "fat_g_100g": float(getattr(product, "fat_g_100g", 0.0)),
+        "prompt_line": prompt_line,
+    }
+
+
+def _parse_args() -> argparse.Namespace:
+    """Parse and validate CLI arguments for the RAG NutriBench runner."""
     p = argparse.ArgumentParser()
     p.add_argument("--model", default="nemotron-3-nano:30b-a3b-q4_K_M")
     p.add_argument("--split", default="v2", choices=list(SPLIT_PATHS))
     p.add_argument("--max-rows", type=int, default=20)
+    p.add_argument(
+        "--output",
+        type=Path,
+        default=None,
+        help="write complete raw responses, retrieved candidates, and grading evidence to JSON",
+    )
+    p.add_argument(
+        "--rescore",
+        type=Path,
+        default=None,
+        help="offline re-grade a saved JSON evidence artifact without model calls",
+    )
     p.add_argument(
         "--checkpoint",
         type=Path,
@@ -373,69 +409,96 @@ def main() -> int:
         help="Maximum concurrent Ollama requests (default: 1)",
     )
     args = p.parse_args()
-
     if args.concurrency < 1:
         p.error("--concurrency must be >= 1")
+    if args.rescore and args.output:
+        p.error("--rescore cannot be combined with --output")
+    return args
 
-    rows = load_split(args.split, args.max_rows)
-    print(f"\n=== NutriBench RAG eval  --  model={args.model} split={args.split} rows={len(rows)} ===\n")
 
-    # Preserve backwards compatibility for callers/tests that monkeypatch `retrieve_for_row`.
-    if retrieve_for_row is _DEFAULT_RETRIEVE_FOR_ROW:
-        retrieved = retrieve_for_rows([row["meal_description"] for row in rows])
-    else:
-        retrieved = [retrieve_for_row(row["meal_description"]) for row in rows]
-    metrics = RunMetrics()
-    candidate_counts: list[int] = []
+def _record_and_print_rag_row(
+    index: int,
+    total: int,
+    row: dict,
+    candidates: Sequence[object],
+    keywords: Sequence[str],
+    result: tuple[dict | None, float, str],
+    metrics: RunMetrics,
+    candidate_counts: list[int],
+    *,
+    evidence: Mapping[str, object] | None = None,
+    evidence_rows: list[dict[str, object]] | None = None,
+) -> None:
+    """Record one RAG row's metrics, evidence, and formatted progress output."""
+    parsed, elapsed, raw = result
+    candidate_counts.append(len(candidates))
+    kw_str = "+".join(keywords[:3])[:30]
+    reasoning = str(evidence.get("reasoning", "")) if evidence else ""
+    retries_raw = evidence.get("retries", []) if evidence else []
+    retries = list(retries_raw) if isinstance(retries_raw, list) else []
+    serialized_cands = [_serialize_candidate(p) for p in candidates] if evidence_rows is not None else None
 
-    row_pairs = list(zip(rows, retrieved, strict=True))
-    checkpoint_metadata = {
-        "runner": "rag",
-        "model": args.model,
-        "split": args.split,
-        "max_rows": args.max_rows,
-        "rows": len(rows),
-    }
-    results = _run_rows_bounded(
-        rows,
-        lambda idx, row: ollama_generate_rag(
-            model=args.model,
-            meal_description=row["meal_description"],
-            candidates=retrieved[idx][0],
-        ),
-        concurrency=args.concurrency,
-        checkpoint_path=args.checkpoint,
-        checkpoint_metadata=checkpoint_metadata,
-    )
-    for i, ((row, (candidates, keywords)), (parsed, elapsed, raw)) in enumerate(
-        zip(row_pairs, results, strict=True)
-    ):
-        candidate_counts.append(len(candidates))
-        kw_str = "+".join(keywords[:3])[:30]
-        if parsed is None:
-            if is_transport_error(raw):
-                metrics.record_error()
-                print(
-                    f"  {i + 1:3d}/{len(rows)} HTTP-ERROR  {elapsed:5.1f}s  cand={len(candidates):2d}  kw=[{kw_str}]  {raw[:60]}"
+    if parsed is None:
+        is_err = is_transport_error(raw)
+        if is_err:
+            metrics.record_error()
+            label = "HTTP-ERROR"
+        else:
+            metrics.record_parse_failure(elapsed)
+            label = "PARSE-FAIL"
+        if evidence_rows is not None:
+            evidence_rows.append(
+                build_evidence_row(
+                    index=index,
+                    row=row,
+                    raw_text=raw,
+                    elapsed_s=elapsed,
+                    reasoning=reasoning,
+                    retries=retries,
+                    transport_error=is_err,
+                    keywords=keywords,
+                    retrieved_candidates=serialized_cands,
                 )
-            else:
-                metrics.record_parse_failure(elapsed)
-                print(
-                    f"  {i + 1:3d}/{len(rows)} PARSE-FAIL  {elapsed:5.1f}s  cand={len(candidates):2d}  kw=[{kw_str}]  {raw[:60]}"
-                )
-            continue
-        row_grade = grade_row(row, parsed, tol=TOLERANCE)
-        metrics.record_row(row_grade, elapsed)
-        line = [f"{axis[0]}={'ok' if row_grade.axes[axis].passed else 'X'}" for axis in AXES]
-        pred_energy = format_axis_value(row_grade.axes["energy"].predicted, ".0f")
+            )
         print(
-            f"  {i + 1:3d}/{len(rows)} {' '.join(line)}  {elapsed:5.1f}s  cand={len(candidates):2d}  kw=[{kw_str}]  "
-            f"| g={row['energy']:.0f} pred={pred_energy}"
+            f"  {index:3d}/{total} {label}  {elapsed:5.1f}s  cand={len(candidates):2d}  kw=[{kw_str}]  {raw[:60]}"
         )
+        return
 
+    row_grade = grade_row(row, parsed, tol=TOLERANCE)
+    if evidence_rows is not None:
+        evidence_rows.append(
+            build_evidence_row(
+                index=index,
+                row=row,
+                raw_text=raw,
+                elapsed_s=elapsed,
+                reasoning=reasoning,
+                retries=retries,
+                row_grade=row_grade,
+                keywords=keywords,
+                retrieved_candidates=serialized_cands,
+            )
+        )
+    metrics.record_row(row_grade, elapsed)
+    line = [f"{axis[0]}={'ok' if row_grade.axes[axis].passed else 'X'}" for axis in AXES]
+    pred_energy = format_axis_value(row_grade.axes["energy"].predicted, ".0f")
+    print(
+        f"  {index:3d}/{total} {' '.join(line)}  {elapsed:5.1f}s  cand={len(candidates):2d}  kw=[{kw_str}]  "
+        f"| g={row['energy']:.0f} pred={pred_energy}"
+    )
+
+
+def _print_rag_summary(
+    model: str,
+    split: str,
+    metrics: RunMetrics,
+    candidate_counts: list[int],
+) -> None:
+    """Print the formatted RAG results banner, candidate stats, pass rates, and latencies."""
     print()
     print("=" * 60)
-    print(f"  RESULTS  --  {args.model} on {args.split} (RAG)")
+    print(f"  RESULTS  --  {model} on {split} (RAG)")
     print("=" * 60)
     print(f"  parse rate: {100 * metrics.parse_rate():.1f}%  ({metrics.parsed_rows}/{metrics.total_rows})")
     if candidate_counts:
@@ -450,6 +513,77 @@ def main() -> int:
         print(f"  p95 latency: {p95:.1f}s")
         print(f"  mean latency: {mean_lat:.1f}s")
     print()
+
+
+def main() -> int:
+    args = _parse_args()
+    if args.rescore is not None:
+        return rescore_artifact(args.rescore, expected_runner="rag")
+
+    rows = load_split(args.split, args.max_rows)
+    print(f"\n=== NutriBench RAG eval  --  model={args.model} split={args.split} rows={len(rows)} ===\n")
+
+    # Preserve backwards compatibility for callers/tests that monkeypatch `retrieve_for_row`.
+    if retrieve_for_row is _DEFAULT_RETRIEVE_FOR_ROW:
+        retrieved = retrieve_for_rows([row["meal_description"] for row in rows])
+    else:
+        retrieved = [retrieve_for_row(row["meal_description"]) for row in rows]
+    metrics = RunMetrics()
+    candidate_counts: list[int] = []
+    evidence_rows: list[dict[str, object]] | None = [] if args.output else None
+
+    row_pairs = list(zip(rows, retrieved, strict=True))
+    checkpoint_metadata = {
+        "runner": "rag",
+        "model": args.model,
+        "split": args.split,
+        "max_rows": args.max_rows,
+        "rows": len(rows),
+    }
+    results_with_ev = _run_rows_with_evidence(
+        rows,
+        lambda idx, row: ollama_generate_rag(
+            model=args.model,
+            meal_description=row["meal_description"],
+            candidates=retrieved[idx][0],
+        ),
+        concurrency=args.concurrency,
+        checkpoint_path=args.checkpoint,
+        checkpoint_metadata=checkpoint_metadata,
+    )
+    for i, ((row, (candidates, keywords)), (result, ev)) in enumerate(
+        zip(row_pairs, results_with_ev, strict=True), start=1
+    ):
+        _record_and_print_rag_row(
+            i,
+            len(rows),
+            row,
+            candidates,
+            keywords,
+            result,
+            metrics,
+            candidate_counts,
+            evidence=ev,
+            evidence_rows=evidence_rows,
+        )
+
+    _print_rag_summary(args.model, args.split, metrics, candidate_counts)
+    if args.output and evidence_rows is not None:
+        write_evidence_artifact(
+            args.output,
+            runner_name="rag",
+            model=args.model,
+            source=f"split={args.split}",
+            run_config={
+                "split": args.split,
+                "max_rows": args.max_rows,
+                "tolerance": TOLERANCE,
+                "k_per_keyword": K_PER_KEYWORD,
+                "max_candidates": MAX_CANDIDATES,
+            },
+            rows=evidence_rows,
+            summary=build_run_summary(metrics, candidate_counts=candidate_counts),
+        )
     return 1 if metrics.error_rows > 0 else 0
 
 

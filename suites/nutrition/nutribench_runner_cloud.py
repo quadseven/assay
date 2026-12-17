@@ -38,7 +38,7 @@ import os
 import sys
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
 
 import httpx
@@ -61,6 +61,10 @@ from nutribench_core import (  # noqa: E402 -- must follow the sys.path insert a
     RetryPolicy,
     RunMetrics,
     build_cloud_request,
+    build_evidence_row,
+    build_run_summary,
+    extract_cloud_raw_content,
+    extract_cloud_reasoning,
     extract_cloud_text,
     format_axis_summary_lines,
     format_axis_value,
@@ -89,7 +93,12 @@ from nutribench_http import (  # noqa: E402 -- re-exported for backward compatib
 )
 from nutribench_runner import (  # noqa: E402 -- must follow the sys.path insert above
     SPLIT_PATHS,
+    _capture_call_evidence,
+    _record_retry_event,
+    _set_call_evidence,
     load_split,
+    rescore_artifact,
+    write_evidence_artifact,
 )
 
 log = logging.getLogger("assay.nutrition.nutribench_cloud")
@@ -260,16 +269,26 @@ def _execute_cloud_call(
     )
     t0 = time.time()
 
-    def _attempt() -> str:
+    def _attempt() -> tuple[str, str, str]:
         resp = http_client.post(url, headers=headers, json=body, timeout=timeout_s)
         resp.raise_for_status()
-        return extract_cloud_text(resp.json(), is_reasoning_model=provider.is_reasoning_model)
+        payload = resp.json()
+        return (
+            extract_cloud_text(payload, is_reasoning_model=provider.is_reasoning_model),
+            extract_cloud_raw_content(payload),
+            extract_cloud_reasoning(payload),
+        )
 
-    text = run_with_retry(
-        _attempt,
-        is_retryable=lambda exc: _is_retryable_httpx_error(exc, retry_policy),
-        policy=retry_policy,
-        on_retry=lambda attempt, exc, delay: log.warning(
+    def _on_retry(attempt: int, exc: Exception, delay: float) -> None:
+        _record_retry_event(
+            {
+                "kind": "http_retry",
+                "attempt": attempt,
+                "error": str(exc),
+                "delay_s": delay,
+            }
+        )
+        log.warning(
             "Cloud transient error (%s/%s) on attempt %d/%d: %s; retrying in %.2fs",
             provider.name,
             model,
@@ -277,8 +296,18 @@ def _execute_cloud_call(
             retry_policy.max_attempts,
             exc,
             delay,
-        ),
+        )
+
+    text, raw_content, reasoning = run_with_retry(
+        _attempt,
+        is_retryable=lambda exc: _is_retryable_httpx_error(exc, retry_policy),
+        policy=retry_policy,
+        on_retry=_on_retry,
     )
+    _set_call_evidence("raw_content", raw_content)
+    _set_call_evidence("reasoning", reasoning)
+    _set_call_evidence("last_attempt_raw_content", raw_content)
+    _set_call_evidence("last_attempt_reasoning", reasoning)
     return text, time.time() - t0
 
 
@@ -324,13 +353,29 @@ def _retry_cloud_generate(
     first_parsed: dict | None,
     first_text: str,
     first_elapsed: float,
+    first_raw_content: str = "",
+    first_reasoning: str = "",
 ) -> tuple[dict | None, float, str]:
     """Retry a failed or incomplete parse once with STRICT_RETRY_PROMPT."""
+    retry_reason = "missing_axes" if first_parsed is not None else "parse_fail"
     t_retry = time.time()
     try:
         text2, elapsed2 = call_fn(STRICT_RETRY_PROMPT)
     except Exception as e:
         elapsed2 = max(0.0, time.time() - t_retry)
+        _record_retry_event(
+            {
+                "kind": "parse_retry",
+                "attempt": 1,
+                "reason": retry_reason,
+                "first_raw_text": first_text,
+                "first_raw_content": first_raw_content,
+                "first_reasoning": first_reasoning,
+                "first_elapsed_s": first_elapsed,
+                "retry_error": str(e),
+                "retry_elapsed_s": elapsed2,
+            }
+        )
         if first_parsed is not None:
             log.warning(
                 "Cloud retry request failed (%s/%s): %s; preserving partial first-attempt JSON",
@@ -338,25 +383,49 @@ def _retry_cloud_generate(
                 model,
                 e,
             )
+            _set_call_evidence("raw_text", first_text)
+            _set_call_evidence("raw_content", first_raw_content)
+            _set_call_evidence("reasoning", first_reasoning)
             annotate_fn(ok=False, raw_text=first_text, elapsed=first_elapsed)
             return first_parsed, first_elapsed, first_text
         log.warning("Cloud retry request failed (%s/%s): %s", provider.name, model, e)
         total_elapsed = first_elapsed + elapsed2
+        _set_call_evidence("raw_text", f"retry_http_error: {e}")
+        _set_call_evidence("raw_content", first_raw_content)
+        _set_call_evidence("reasoning", first_reasoning)
         annotate_fn(ok=False, raw_text=f"retry_http_error: {e}", elapsed=total_elapsed)
         return None, total_elapsed, f"retry_http_error: {e} | first: {first_text[:80]}"
 
     total_elapsed = first_elapsed + elapsed2
+    _record_retry_event(
+        {
+            "kind": "parse_retry",
+            "attempt": 1,
+            "reason": retry_reason,
+            "first_raw_text": first_text,
+            "first_raw_content": first_raw_content,
+            "first_reasoning": first_reasoning,
+            "first_elapsed_s": first_elapsed,
+            "retry_raw_text": text2,
+            "retry_elapsed_s": elapsed2,
+        }
+    )
     parsed2 = parse_json(text2)
     if parsed2 is not None:
         ok = _has_all_axes(parsed2)
         if not ok:
             log.debug("retry JSON missing required axes (raw=%r)", text2[:120])
+        _set_call_evidence("raw_text", text2)
         annotate_fn(ok=ok, raw_text=text2, elapsed=total_elapsed)
         return parsed2, total_elapsed, text2
     if first_parsed is not None:
+        _set_call_evidence("raw_text", first_text)
+        _set_call_evidence("raw_content", first_raw_content)
+        _set_call_evidence("reasoning", first_reasoning)
         annotate_fn(ok=False, raw_text=first_text, elapsed=total_elapsed)
         return first_parsed, total_elapsed, first_text
     log.debug("retry JSON parse also failed (raw=%r)", text2[:120])
+    _set_call_evidence("raw_text", text2)
     fail_raw = f"parse_fail_after_retry: {text2[:80]}"
     annotate_fn(ok=False, raw_text=fail_raw, elapsed=total_elapsed)
     return None, total_elapsed, fail_raw
@@ -422,16 +491,27 @@ def cloud_generate(
         except Exception as e:
             elapsed = max(0.0, time.time() - t0)
             log.warning("Cloud request failed (%s/%s): %s", provider.name, model, e)
+            _set_call_evidence("raw_text", f"http_error: {e}")
             _annotate(ok=False, raw_text=f"http_error: {e}", elapsed=elapsed)
             return None, elapsed, f"http_error: {e}"
 
         parsed = parse_json(text)
         if _has_all_axes(parsed):
+            _set_call_evidence("raw_text", text)
             _annotate(ok=True, raw_text=text, elapsed=elapsed)
             return parsed, elapsed, text
         log.debug("first-attempt JSON parse failed or incomplete (raw=%r)", text[:120])
 
         if retry:
+            from nutribench_runner import _CALL_EVIDENCE_LOCAL
+
+            collector = getattr(_CALL_EVIDENCE_LOCAL, "active", None)
+            first_raw_content = (
+                str(collector.get("last_attempt_raw_content", "")) if isinstance(collector, dict) else ""
+            )
+            first_reasoning = (
+                str(collector.get("last_attempt_reasoning", "")) if isinstance(collector, dict) else ""
+            )
             return _retry_cloud_generate(
                 call_fn=_call,
                 annotate_fn=_annotate,
@@ -440,8 +520,11 @@ def cloud_generate(
                 first_parsed=parsed,
                 first_text=text,
                 first_elapsed=elapsed,
+                first_raw_content=first_raw_content,
+                first_reasoning=first_reasoning,
             )
 
+        _set_call_evidence("raw_text", text)
         _annotate(ok=False, raw_text=text, elapsed=elapsed)
         return parsed, elapsed, text
 
@@ -489,24 +572,124 @@ def _iter_row_results(
     return map_bounded_ordered(_eval_or_resume, indexed, concurrency=concurrency)
 
 
+def _iter_row_results_with_evidence(
+    rows: list[dict],
+    *,
+    provider: CloudProvider,
+    model: str,
+    api_key: str,
+    enable_thinking: bool,
+    concurrency: int,
+    client: httpx.Client,
+    checkpoint: RunCheckpoint | None = None,
+) -> Iterator[tuple[tuple[dict | None, float, str], dict[str, object]]]:
+    """Evaluate cloud rows capturing per-row raw evidence, with optional checkpoint resume."""
+
+    def _eval_row(row: dict) -> tuple[tuple[dict | None, float, str], dict[str, object]]:
+        with _capture_call_evidence() as ev:
+            result = cloud_generate(
+                provider=provider,
+                model=model,
+                api_key=api_key,
+                meal_description=row["meal_description"],
+                enable_thinking=enable_thinking,
+                client=client,
+            )
+        return result, ev
+
+    if checkpoint is None:
+        return map_bounded_ordered(_eval_row, rows, concurrency=concurrency)
+
+    indexed = list(enumerate(rows))
+
+    def _eval_or_resume(
+        pair: tuple[int, dict],
+    ) -> tuple[tuple[dict | None, float, str], dict[str, object]]:
+        idx, row = pair
+        key = str(idx)
+        cached = checkpoint.get(key)
+        if isinstance(cached, dict) and "raw" in cached and "elapsed" in cached:
+            raw = str(cached["raw"])
+            ev: dict[str, object] = {
+                "raw_text": str(cached.get("raw_text", raw)),
+                "raw_content": str(cached.get("raw_content", "")),
+                "reasoning": str(cached.get("reasoning", "")),
+                "retries": list(cached.get("retries", [])) if isinstance(cached.get("retries"), list) else [],
+            }
+            return (parse_json(raw), float(cached["elapsed"]), raw), ev
+        (parsed, elapsed, raw), ev = _eval_row(row)
+        if not is_transport_error(raw):
+            checkpoint.record(
+                key,
+                {
+                    "raw": raw,
+                    "raw_text": ev.get("raw_text", raw),
+                    "raw_content": ev.get("raw_content", ""),
+                    "reasoning": ev.get("reasoning", ""),
+                    "retries": ev.get("retries", []),
+                    "elapsed": elapsed,
+                },
+            )
+        return (parsed, elapsed, raw), ev
+
+    return map_bounded_ordered(_eval_or_resume, indexed, concurrency=concurrency)
+
+
 def _record_and_print_row(
     index: int,
     total: int,
     row: dict,
     result: tuple[dict | None, float, str],
     metrics: RunMetrics,
+    *,
+    evidence: Mapping[str, object] | None = None,
+    evidence_rows: list[dict[str, object]] | None = None,
 ) -> None:
     """Record one row's metrics and print its formatted progress line on the main thread."""
     parsed, elapsed, raw = result
+    stored_raw_text = str(evidence.get("raw_text", raw)) if evidence else raw
+    raw_content = str(evidence.get("raw_content", "")) if evidence else ""
+    reasoning = str(evidence.get("reasoning", "")) if evidence else ""
+    retries_raw = evidence.get("retries", []) if evidence else []
+    retries = list(retries_raw) if isinstance(retries_raw, list) else []
+
     if parsed is None:
-        if is_transport_error(raw):
+        is_err = is_transport_error(raw)
+        if is_err:
             metrics.record_error()
-            print(f"  {index:3d}/{total} HTTP-ERROR  {elapsed:5.1f}s  {raw[:80]}")
-            return
-        metrics.record_parse_failure(elapsed)
-        print(f"  {index:3d}/{total} PARSE-FAIL  {elapsed:5.1f}s  {raw[:80]}")
+            label = "HTTP-ERROR"
+        else:
+            metrics.record_parse_failure(elapsed)
+            label = "PARSE-FAIL"
+        if evidence_rows is not None:
+            evidence_rows.append(
+                build_evidence_row(
+                    index=index,
+                    row=row,
+                    raw_text=stored_raw_text,
+                    elapsed_s=elapsed,
+                    reasoning=reasoning,
+                    retries=retries,
+                    transport_error=is_err,
+                    raw_content=raw_content,
+                )
+            )
+        print(f"  {index:3d}/{total} {label}  {elapsed:5.1f}s  {raw[:80]}")
         return
     row_grade = grade_row(row, parsed, tol=TOLERANCE)
+    if evidence_rows is not None:
+        evidence_rows.append(
+            build_evidence_row(
+                index=index,
+                row=row,
+                raw_text=stored_raw_text,
+                elapsed_s=elapsed,
+                reasoning=reasoning,
+                retries=retries,
+                row_grade=row_grade,
+                raw_content=raw_content,
+            )
+        )
     metrics.record_row(row_grade, elapsed)
     line = [f"{axis[0]}={'ok' if row_grade.axes[axis].passed else 'X'}" for axis in AXES]
     pred_energy = format_axis_value(row_grade.axes["energy"].predicted, ".0f")
@@ -518,10 +701,22 @@ def _record_and_print_row(
 def _parse_args() -> argparse.Namespace:
     """Parse and validate CLI arguments for the cloud NutriBench runner."""
     p = argparse.ArgumentParser()
-    p.add_argument("--provider", required=True, choices=list(PROVIDERS))
+    p.add_argument("--provider", default=None, choices=list(PROVIDERS))
     p.add_argument("--model", default=None, help="Override provider default model")
     p.add_argument("--split", default="v2", choices=list(SPLIT_PATHS))
     p.add_argument("--max-rows", type=int, default=30)
+    p.add_argument(
+        "--output",
+        type=Path,
+        default=None,
+        help="write complete raw cloud responses, reasoning, retries, and grading evidence to JSON",
+    )
+    p.add_argument(
+        "--rescore",
+        type=Path,
+        default=None,
+        help="offline re-grade a saved JSON evidence artifact without model calls",
+    )
     p.add_argument(
         "--concurrency",
         type=int,
@@ -542,6 +737,10 @@ def _parse_args() -> argparse.Namespace:
     args = p.parse_args()
     if args.concurrency < 1:
         p.error("--concurrency must be >= 1")
+    if args.rescore and args.output:
+        p.error("--rescore cannot be combined with --output")
+    if not args.rescore and not args.provider:
+        p.error("--provider is required unless --rescore is set")
     return args
 
 
@@ -576,6 +775,9 @@ def _print_cloud_summary(
 
 def main() -> int:
     args = _parse_args()
+    if args.rescore is not None:
+        return rescore_artifact(args.rescore, expected_runner="cloud")
+
     enable_thinking = not args.no_thinking
 
     provider = PROVIDERS[args.provider]
@@ -596,6 +798,7 @@ def main() -> int:
     )
 
     metrics = RunMetrics()
+    evidence_rows: list[dict[str, object]] | None = [] if args.output else None
     limits = httpx.Limits(
         max_connections=max(100, args.concurrency),
         max_keepalive_connections=max(20, args.concurrency),
@@ -616,7 +819,7 @@ def main() -> int:
             if args.checkpoint is not None
             else None
         )
-        results = _iter_row_results(
+        results_with_ev = _iter_row_results_with_evidence(
             rows,
             provider=provider,
             model=model,
@@ -626,10 +829,34 @@ def main() -> int:
             client=client,
             checkpoint=ckpt,
         )
-        for i, (row, result) in enumerate(zip(rows, results, strict=True), start=1):
-            _record_and_print_row(i, len(rows), row, result, metrics)
+        for i, (row, (result, ev)) in enumerate(zip(rows, results_with_ev, strict=True), start=1):
+            _record_and_print_row(
+                i,
+                len(rows),
+                row,
+                result,
+                metrics,
+                evidence=ev,
+                evidence_rows=evidence_rows,
+            )
 
     _print_cloud_summary(provider.name, model, args.split, metrics)
+    if args.output and evidence_rows is not None:
+        write_evidence_artifact(
+            args.output,
+            runner_name="cloud",
+            model=model,
+            source=f"split={args.split}",
+            run_config={
+                "provider": provider.name,
+                "split": args.split,
+                "max_rows": args.max_rows,
+                "enable_thinking": enable_thinking,
+                "tolerance": TOLERANCE,
+            },
+            rows=evidence_rows,
+            summary=build_run_summary(metrics),
+        )
     return 1 if metrics.error_rows > 0 else 0
 
 

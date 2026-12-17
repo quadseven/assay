@@ -666,3 +666,303 @@ def extract_cloud_text(data: object, *, is_reasoning_model: bool = False) -> str
             text = text[last_open : last_close + 1]
 
     return text
+
+
+EVIDENCE_SCHEMA_VERSION: int = 1
+
+
+def extract_thought_text(text: str) -> str:
+    """Extract concatenated inner text from `<thought>...</thought>` blocks, or empty string."""
+    if not text or "<thought>" not in text:
+        return ""
+    blocks = _THOUGHT_BLOCK_RE.findall(text)
+    if not blocks:
+        return ""
+    inner = [block[len("<thought>") : -len("</thought>")].strip() for block in blocks]
+    return "\n".join(part for part in inner if part)
+
+
+def _extract_cloud_message(data: object) -> Mapping[str, object] | None:
+    """Return `choices[0].message` mapping from an OpenAI-compat response, or None."""
+    if not isinstance(data, Mapping):
+        return None
+    choices = data.get("choices")
+    if not isinstance(choices, list) or not choices:
+        return None
+    first_choice = choices[0]
+    if not isinstance(first_choice, Mapping):
+        return None
+    msg = first_choice.get("message")
+    return msg if isinstance(msg, Mapping) else None
+
+
+def extract_cloud_raw_content(data: object) -> str:
+    """Return untruncated `choices[0].message.content` string, or empty string."""
+    msg = _extract_cloud_message(data)
+    if msg is None:
+        return ""
+    raw_content = msg.get("content")
+    return raw_content if isinstance(raw_content, str) else ""
+
+
+def extract_cloud_reasoning(data: object) -> str:
+    """Return untruncated reasoning text from an OpenAI-compat response payload."""
+    msg = _extract_cloud_message(data)
+    if msg is None:
+        return ""
+    for key in ("reasoning_content", "reasoning"):
+        val = msg.get(key)
+        if isinstance(val, str) and val:
+            return val
+    return extract_thought_text(extract_cloud_raw_content(data))
+
+
+def serialize_row_grade(row_grade: RowGrade) -> dict[str, object]:
+    """Convert a `RowGrade` into a deterministic JSON-serializable dict."""
+    return {
+        "score": row_grade.score,
+        "passed": row_grade.passed,
+        "axes": {
+            axis: {
+                "actual": row_grade.axes[axis].actual,
+                "predicted": row_grade.axes[axis].predicted,
+                "passed": row_grade.axes[axis].passed,
+                "abs_error": row_grade.axes[axis].abs_error,
+                "rel_error": row_grade.axes[axis].rel_error,
+            }
+            for axis in AXES
+        },
+    }
+
+
+def build_run_summary(
+    metrics: RunMetrics,
+    *,
+    reasoning_words: Sequence[int] | None = None,
+    candidate_counts: Sequence[int] | None = None,
+) -> dict[str, object]:
+    """Build the canonical JSON-serializable summary dict for a NutriBench run."""
+    summary: dict[str, object] = {
+        "total_rows": metrics.total_rows,
+        "parsed_rows": metrics.parsed_rows,
+        "error_rows": metrics.error_rows,
+        "parse_rate": metrics.parse_rate(),
+        "axes": {
+            axis: {
+                "pass_count": metrics.pass_counts[axis],
+                "pass_rate": metrics.axis_pass_rate(axis),
+                "mae": metrics.axis_mae(axis),
+                "mape": metrics.axis_mape(axis),
+            }
+            for axis in AXES
+        },
+        "mean_latency_s": metrics.mean_latency(),
+        "p95_latency_s": metrics.p95_latency(),
+    }
+    if reasoning_words is not None:
+        summary["reasoning_words"] = (
+            {"mean": sum(reasoning_words) / len(reasoning_words), "max": max(reasoning_words)}
+            if reasoning_words
+            else None
+        )
+    if candidate_counts is not None:
+        summary["candidates_per_row"] = (
+            {
+                "mean": sum(candidate_counts) / len(candidate_counts),
+                "min": min(candidate_counts),
+                "max": max(candidate_counts),
+            }
+            if candidate_counts
+            else None
+        )
+    return summary
+
+
+def build_evidence_row(
+    *,
+    index: int,
+    row: Mapping[str, object],
+    raw_text: str,
+    elapsed_s: float,
+    reasoning: str = "",
+    retries: Sequence[Mapping[str, object]] = (),
+    row_grade: RowGrade | None = None,
+    transport_error: bool = False,
+    keywords: Sequence[str] | None = None,
+    retrieved_candidates: Sequence[Mapping[str, object]] | None = None,
+    raw_content: str | None = None,
+) -> dict[str, object]:
+    """Build one standardized raw-evidence row dict for offline re-grading."""
+    entry: dict[str, object] = {
+        "index": index,
+        "meal_description": str(row["meal_description"]),
+        "expected": {axis: float(row[axis]) for axis in AXES},
+        "raw_text": raw_text,
+        "reasoning": reasoning,
+        "elapsed_s": elapsed_s,
+        "retries": [dict(item) for item in retries],
+        "transport_error": transport_error,
+        "parsed": row_grade is not None,
+        "grade": serialize_row_grade(row_grade) if row_grade is not None else None,
+    }
+    if raw_content is not None:
+        entry["raw_content"] = raw_content
+    if keywords is not None:
+        entry["keywords"] = list(keywords)
+    if retrieved_candidates is not None:
+        entry["retrieved_candidates"] = [dict(cand) for cand in retrieved_candidates]
+    return entry
+
+
+def _validate_tolerance(run_config: object) -> float:
+    """Extract and validate grading tolerance from stored run_config."""
+    if not isinstance(run_config, Mapping) or run_config.get("tolerance") is None:
+        return TOLERANCE
+    raw_tol = run_config.get("tolerance")
+    if (
+        isinstance(raw_tol, bool)
+        or not isinstance(raw_tol, (int, float))
+        or not math.isfinite(float(raw_tol))
+    ):
+        raise ValueError(f"invalid run_config.tolerance: {raw_tol!r}")
+    return float(raw_tol)
+
+
+def _extract_expected_axes(entry: Mapping[str, object], idx: int) -> dict[str, float]:
+    """Validate and extract numeric expected macro values for one stored evidence row."""
+    expected = entry.get("expected")
+    if not isinstance(expected, Mapping):
+        raise ValueError(f"row {idx} is missing 'expected' mapping")
+    result: dict[str, float] = {}
+    for axis in AXES:
+        val = parse_axis_value(expected.get(axis))
+        if val is None:
+            raise ValueError(f"row {idx} has invalid expected value for {axis!r}")
+        result[axis] = val
+    return result
+
+
+def _rescore_single_row(
+    idx: int,
+    entry: Mapping[str, object],
+    *,
+    tol: float,
+    metrics: RunMetrics,
+    reasoning_words: list[int] | None,
+    candidate_counts: list[int] | None,
+) -> tuple[dict[str, object], dict[str, object]]:
+    """Re-grade one stored evidence row and return (recomputed_row, stored_row)."""
+    if not isinstance(entry, Mapping):
+        raise ValueError(f"row {idx} must be an object")
+    expected = _extract_expected_axes(entry, idx)
+    raw_text = entry.get("raw_text")
+    if not isinstance(raw_text, str):
+        raise ValueError(f"row {idx} is missing string 'raw_text'")
+    raw_elapsed = entry.get("elapsed_s", 0.0)
+    if isinstance(raw_elapsed, bool) or not isinstance(raw_elapsed, (int, float)):
+        raise ValueError(f"row {idx} has invalid 'elapsed_s'")
+    elapsed_s = float(raw_elapsed)
+
+    if candidate_counts is not None:
+        cands = entry.get("retrieved_candidates")
+        if not isinstance(cands, list):
+            raise ValueError(f"row {idx} is missing 'retrieved_candidates' list")
+        candidate_counts.append(len(cands))
+
+    stored_row = {
+        "index": entry.get("index", idx + 1),
+        "transport_error": entry.get("transport_error"),
+        "parsed": entry.get("parsed"),
+        "grade": entry.get("grade"),
+    }
+
+    if is_transport_error(raw_text):
+        metrics.record_error()
+        return {
+            "index": entry.get("index", idx + 1),
+            "transport_error": True,
+            "parsed": False,
+            "grade": None,
+        }, stored_row
+
+    parsed = parse_json(raw_text)
+    if parsed is None:
+        metrics.record_parse_failure(elapsed_s)
+        return {
+            "index": entry.get("index", idx + 1),
+            "transport_error": False,
+            "parsed": False,
+            "grade": None,
+        }, stored_row
+
+    if reasoning_words is not None:
+        rsn_raw = parsed.get("reasoning")
+        rsn = rsn_raw if isinstance(rsn_raw, str) else ""
+        reasoning_words.append(len(rsn.split()))
+
+    row_grade = grade_row(expected, parsed, tol=tol)
+    metrics.record_row(row_grade, elapsed_s)
+    return {
+        "index": entry.get("index", idx + 1),
+        "transport_error": False,
+        "parsed": True,
+        "grade": serialize_row_grade(row_grade),
+    }, stored_row
+
+
+def rescore_evidence_data(
+    stored: Mapping[str, object],
+    *,
+    expected_runner: str | None = None,
+) -> tuple[dict[str, object], dict[str, object]]:
+    """Offline re-grade a parsed NutriBench evidence document using `grade_row` and `RunMetrics`.
+
+    Returns `(recomputed, stored_comparable)` dicts suitable for exact equality
+    checking and unified diff reporting.
+    """
+    if not isinstance(stored, Mapping):
+        raise ValueError("stored evidence must be a JSON object")
+    stored_runner = stored.get("runner")
+    if expected_runner is not None and stored_runner is not None and stored_runner != expected_runner:
+        raise ValueError(f"evidence runner {stored_runner!r} does not match expected {expected_runner!r}")
+    stored_summary = stored.get("summary")
+    if not isinstance(stored_summary, Mapping):
+        raise ValueError("stored evidence is missing 'summary' object")
+    raw_rows = stored.get("rows")
+    if not isinstance(raw_rows, list):
+        raise ValueError("stored evidence is missing 'rows' list")
+
+    tol = _validate_tolerance(stored.get("run_config"))
+    metrics = RunMetrics()
+    track_reasoning = stored_runner == "cot" or "reasoning_words" in stored_summary
+    track_candidates = stored_runner == "rag" or "candidates_per_row" in stored_summary
+    reasoning_words: list[int] | None = [] if track_reasoning else None
+    candidate_counts: list[int] | None = [] if track_candidates else None
+
+    recomputed_rows: list[dict[str, object]] = []
+    stored_rows: list[dict[str, object]] = []
+    for idx, entry in enumerate(raw_rows):
+        recomp_row, orig_row = _rescore_single_row(
+            idx,
+            entry,
+            tol=tol,
+            metrics=metrics,
+            reasoning_words=reasoning_words,
+            candidate_counts=candidate_counts,
+        )
+        recomputed_rows.append(recomp_row)
+        stored_rows.append(orig_row)
+
+    recomputed: dict[str, object] = {
+        "summary": build_run_summary(
+            metrics,
+            reasoning_words=reasoning_words,
+            candidate_counts=candidate_counts,
+        ),
+        "rows": recomputed_rows,
+    }
+    stored_comparable: dict[str, object] = {
+        "summary": dict(stored_summary),
+        "rows": stored_rows,
+    }
+    return recomputed, stored_comparable

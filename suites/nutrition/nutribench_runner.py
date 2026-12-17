@@ -40,15 +40,18 @@ threshold; the original NutriBench paper uses tighter bands).
 from __future__ import annotations
 
 import argparse
+import contextlib
 import csv
+import difflib
 import hashlib
 import io
 import json
 import logging
 import os
 import sys
+import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
 
 # Sibling modules in this suite are imported by bare name, so the
@@ -66,15 +69,20 @@ from http_client import post_json, validate_http_url  # noqa: E402 -- must follo
 from nutribench_core import (  # noqa: E402 -- must follow the sys.path insert above
     AXES,
     DEFAULT_RETRY_POLICY,
+    EVIDENCE_SCHEMA_VERSION,
     PORTION_NORMALIZATION_PROTOCOL,
     TOLERANCE,
     RetryPolicy,
     RunMetrics,
+    build_evidence_row,
+    build_run_summary,
+    extract_thought_text,
     format_axis_summary_lines,
     format_axis_value,
     grade_row,
     is_transport_error,
     parse_json,
+    rescore_evidence_data,
 )
 from nutribench_core import (  # noqa: E402 -- re-exported for backward compatibility
     within_tolerance as within_tolerance,
@@ -85,6 +93,45 @@ from nutribench_http import get_http_client  # noqa: E402 -- must follow the sys
 _validate_http_url = validate_http_url
 
 log = logging.getLogger("assay.nutrition.nutribench")
+
+_CALL_EVIDENCE_LOCAL = threading.local()
+
+
+@contextlib.contextmanager
+def _capture_call_evidence() -> Iterator[dict[str, object]]:
+    """Capture per-call reasoning and retry records thread-safely without changing helper signatures."""
+    prev = getattr(_CALL_EVIDENCE_LOCAL, "active", None)
+    collector: dict[str, object] = {"reasoning": "", "retries": []}
+    _CALL_EVIDENCE_LOCAL.active = collector
+    try:
+        yield collector
+    finally:
+        _CALL_EVIDENCE_LOCAL.active = prev
+
+
+def _record_retry_event(event: Mapping[str, object]) -> None:
+    """Append a retry record to the current thread's active evidence collector, if any."""
+    collector = getattr(_CALL_EVIDENCE_LOCAL, "active", None)
+    if isinstance(collector, dict):
+        retries = collector.get("retries")
+        if isinstance(retries, list):
+            retries.append(dict(event))
+
+
+def _set_call_evidence(key: str, value: object) -> None:
+    """Store a field in the current thread's active evidence collector, if any."""
+    collector = getattr(_CALL_EVIDENCE_LOCAL, "active", None)
+    if isinstance(collector, dict):
+        collector[key] = value
+
+
+def _extract_ollama_reasoning(data: Mapping[str, object], text: str) -> str:
+    """Extract untruncated reasoning/thinking text from an Ollama `/api/generate` response."""
+    thinking = data.get("thinking")
+    if isinstance(thinking, str) and thinking:
+        return thinking
+    return extract_thought_text(text)
+
 
 OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434").rstrip("/")
 OLLAMA_TIMEOUT = float(os.getenv("OLLAMA_TIMEOUT", "120"))
@@ -148,6 +195,25 @@ def _post_json(
         target = f"{target};{parsed.params}"
     if parsed.query:
         target = f"{target}?{parsed.query}"
+
+    def _on_retry(attempt: int, exc: Exception, delay: float) -> None:
+        _record_retry_event(
+            {
+                "kind": "http_retry",
+                "attempt": attempt,
+                "error": str(exc),
+                "delay_s": delay,
+            }
+        )
+        log.warning(
+            "HTTP POST transient error (%s) on attempt %d/%d: %s; retrying in %.2fs",
+            target,
+            attempt,
+            retry_policy.max_attempts,
+            exc,
+            delay,
+        )
+
     return post_json(
         url,
         payload,
@@ -155,14 +221,7 @@ def _post_json(
         timeout=timeout,
         client=get_http_client(),
         retry_policy=retry_policy,
-        on_retry=lambda attempt, exc, delay: log.warning(
-            "HTTP POST transient error (%s) on attempt %d/%d: %s; retrying in %.2fs",
-            target,
-            attempt,
-            retry_policy.max_attempts,
-            exc,
-            delay,
-        ),
+        on_retry=_on_retry,
     )
 
 
@@ -198,6 +257,7 @@ def ollama_generate_nb(
         return None, time.time() - t0, f"http_error: {e}"
     elapsed = time.time() - t0
     text = data.get("response") or ""
+    _set_call_evidence("reasoning", _extract_ollama_reasoning(data, text))
     parsed = parse_json(text)
     if parsed is not None:
         return parsed, elapsed, text
@@ -268,6 +328,161 @@ def _write_slice_output(
     output.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
 
 
+def write_evidence_artifact(
+    output: Path | str,
+    *,
+    runner_name: str,
+    model: str,
+    source: str,
+    run_config: Mapping[str, object],
+    rows: Sequence[Mapping[str, object]],
+    summary: Mapping[str, object],
+) -> None:
+    """Persist complete untruncated NutriBench raw evidence and summary to JSON."""
+    target = Path(output)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    document: dict[str, object] = {
+        "schema_version": EVIDENCE_SCHEMA_VERSION,
+        "suite": "nutrition",
+        "runner": runner_name,
+        "model": model,
+        "source": source,
+        "run_config": dict(run_config),
+        "rows": [dict(entry) for entry in rows],
+        "summary": dict(summary),
+    }
+    target.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
+
+
+def rescore_artifact(
+    path: Path | str,
+    *,
+    expected_runner: str | None = None,
+) -> int:
+    """Load a stored NutriBench evidence JSON file, re-grade offline, and verify summary match."""
+    evidence_path = Path(path)
+    try:
+        stored = json.loads(evidence_path.read_text(encoding="utf-8"))
+        recomputed, stored_comparable = rescore_evidence_data(stored, expected_runner=expected_runner)
+    except (OSError, json.JSONDecodeError, ValueError, KeyError, TypeError) as exc:
+        print(f"failed to rescore {evidence_path}: {exc}", file=sys.stderr)
+        return 1
+
+    if recomputed != stored_comparable:
+        diff = "".join(
+            difflib.unified_diff(
+                json.dumps(stored_comparable, indent=2, sort_keys=True).splitlines(keepends=True),
+                json.dumps(recomputed, indent=2, sort_keys=True).splitlines(keepends=True),
+                fromfile="stored",
+                tofile="recomputed",
+            )
+        )
+        print(f"stored summary does not match offline re-grade:\n{diff}", file=sys.stderr)
+        return 1
+
+    print(json.dumps(recomputed, indent=2))
+    return 0
+
+
+def _rescore_legacy_slice(
+    rescore_path: Path,
+    slice_file: Path,
+    parser: argparse.ArgumentParser,
+) -> int:
+    """Offline re-grade a legacy frozen-slice JSON file paired with its CSV corpus."""
+    try:
+        stored = json.loads(rescore_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        print(f"failed to rescore {rescore_path}: {exc}", file=sys.stderr)
+        return 1
+    if not isinstance(stored, Mapping) or not isinstance(stored.get("responses"), list):
+        print(f"failed to rescore {rescore_path}: missing 'responses' list", file=sys.stderr)
+        return 1
+    rows, corpus = _load_slice_file(slice_file, parser)
+    responses = stored["responses"]
+    if len(responses) != len(rows):
+        print(
+            f"failed to rescore {rescore_path}: response count {len(responses)} != slice rows {len(rows)}",
+            file=sys.stderr,
+        )
+        return 1
+    expected_sha = hashlib.sha256(corpus).hexdigest()
+    stored_sha = stored.get("corpus_sha256")
+    if isinstance(stored_sha, str) and stored_sha != expected_sha:
+        print(
+            f"failed to rescore {rescore_path}: corpus_sha256 mismatch ({stored_sha} != {expected_sha})",
+            file=sys.stderr,
+        )
+        return 1
+    metrics = RunMetrics()
+    for row, entry in zip(rows, responses, strict=True):
+        raw = str(entry.get("response", "")) if isinstance(entry, Mapping) else ""
+        elapsed = float(entry.get("elapsed_s", 0.0)) if isinstance(entry, Mapping) else 0.0
+        if is_transport_error(raw):
+            metrics.record_error()
+            continue
+        parsed = parse_json(raw)
+        if parsed is None:
+            metrics.record_parse_failure(elapsed)
+            continue
+        metrics.record_row(grade_row(row, parsed, tol=TOLERANCE), elapsed)
+    print(json.dumps({"summary": build_run_summary(metrics)}, indent=2))
+    return 0
+
+
+def _run_rows_with_evidence(
+    rows: list[dict],
+    eval_fn: Callable[[int, dict], tuple[dict | None, float, str]],
+    *,
+    concurrency: int,
+    checkpoint_path: Path | None = None,
+    checkpoint_metadata: dict[str, object] | None = None,
+) -> list[tuple[tuple[dict | None, float, str], dict[str, object]]]:
+    """Run ``eval_fn(idx, row)`` capturing per-call evidence, with optional checkpoint resume."""
+
+    def _run_one(pair: tuple[int, dict]) -> tuple[tuple[dict | None, float, str], dict[str, object]]:
+        idx, row = pair
+        with _capture_call_evidence() as ev:
+            result = eval_fn(idx, row)
+        return result, ev
+
+    indexed = list(enumerate(rows))
+    if checkpoint_path is None:
+        return map_bounded(indexed, _run_one, max_workers=concurrency)
+
+    with RunCheckpoint(checkpoint_path, metadata=checkpoint_metadata) as ckpt:
+
+        def _eval_or_resume(
+            pair: tuple[int, dict],
+        ) -> tuple[tuple[dict | None, float, str], dict[str, object]]:
+            idx, row = pair
+            key = str(idx)
+            cached = ckpt.get(key)
+            if isinstance(cached, dict) and "raw" in cached and "elapsed" in cached:
+                raw = str(cached["raw"])
+                ev: dict[str, object] = {
+                    "reasoning": str(cached.get("reasoning", "")),
+                    "retries": list(cached.get("retries", []))
+                    if isinstance(cached.get("retries"), list)
+                    else [],
+                }
+                return (parse_json(raw), float(cached["elapsed"]), raw), ev
+            (parsed, elapsed, raw), ev = _run_one(pair)
+            if not is_transport_error(raw):
+                ckpt.record(
+                    key,
+                    {
+                        "raw": raw,
+                        "elapsed": elapsed,
+                        "reasoning": ev.get("reasoning", ""),
+                        "retries": ev.get("retries", []),
+                    },
+                )
+            return (parsed, elapsed, raw), ev
+
+        return map_bounded(indexed, _eval_or_resume, max_workers=concurrency)
+
+
 def _run_rows_bounded(
     rows: list[dict],
     eval_fn: Callable[[int, dict], tuple[dict | None, float, str]],
@@ -305,7 +520,17 @@ def _parse_args() -> tuple[argparse.ArgumentParser, argparse.Namespace]:
     p.add_argument("--split", default="v2", choices=list(SPLIT_PATHS))
     p.add_argument("--max-rows", type=int, default=20)
     p.add_argument("--slice-file", type=Path, help="score all rows of a frozen NutriBench CSV")
-    p.add_argument("--output", type=Path, help="write the raw responses for --slice-file to JSON")
+    p.add_argument(
+        "--output",
+        type=Path,
+        help="write complete raw responses and grading evidence to JSON",
+    )
+    p.add_argument(
+        "--rescore",
+        type=Path,
+        default=None,
+        help="offline re-grade a saved JSON evidence artifact without model calls",
+    )
     p.add_argument(
         "--checkpoint",
         type=Path,
@@ -324,8 +549,8 @@ def _parse_args() -> tuple[argparse.ArgumentParser, argparse.Namespace]:
     args = p.parse_args()
     if args.concurrency < 1:
         p.error("--concurrency must be >= 1")
-    if args.output and not args.slice_file:
-        p.error("--output requires --slice-file")
+    if args.rescore and args.output:
+        p.error("--rescore cannot be combined with --output")
     return p, args
 
 
@@ -348,16 +573,45 @@ def _record_and_print_row(
     metrics: RunMetrics,
     *,
     responses: list[dict] | None = None,
+    evidence: Mapping[str, object] | None = None,
+    evidence_rows: list[dict[str, object]] | None = None,
 ) -> None:
     """Record one row's metrics and print its formatted progress line."""
     parsed, elapsed, raw = result
+    reasoning = str(evidence.get("reasoning", "")) if evidence else ""
+    retries_raw = evidence.get("retries", []) if evidence else []
+    retries = list(retries_raw) if isinstance(retries_raw, list) else []
+
     if parsed is None:
         if is_transport_error(raw):
             metrics.record_error()
+            if evidence_rows is not None:
+                evidence_rows.append(
+                    build_evidence_row(
+                        index=index,
+                        row=row,
+                        raw_text=raw,
+                        elapsed_s=elapsed,
+                        reasoning=reasoning,
+                        retries=retries,
+                        transport_error=True,
+                    )
+                )
             print(f"  {index:3d}/{total} HTTP-ERROR  {elapsed:5.1f}s  {raw[:80]}")
             return
         if responses is not None:
             responses.append({"response": raw, "elapsed_s": elapsed})
+        if evidence_rows is not None:
+            evidence_rows.append(
+                build_evidence_row(
+                    index=index,
+                    row=row,
+                    raw_text=raw,
+                    elapsed_s=elapsed,
+                    reasoning=reasoning,
+                    retries=retries,
+                )
+            )
         metrics.record_parse_failure(elapsed)
         print(f"  {index:3d}/{total} PARSE-FAIL  {elapsed:5.1f}s  {raw[:80]}")
         return
@@ -365,6 +619,18 @@ def _record_and_print_row(
     if responses is not None:
         responses.append({"response": raw, "elapsed_s": elapsed})
     row_grade = grade_row(row, parsed, tol=TOLERANCE)
+    if evidence_rows is not None:
+        evidence_rows.append(
+            build_evidence_row(
+                index=index,
+                row=row,
+                raw_text=raw,
+                elapsed_s=elapsed,
+                reasoning=reasoning,
+                retries=retries,
+                row_grade=row_grade,
+            )
+        )
     metrics.record_row(row_grade, elapsed)
     line_status = [f"{axis[0]}={'ok' if row_grade.axes[axis].passed else 'X'}" for axis in AXES]
     pred_energy = format_axis_value(row_grade.axes["energy"].predicted, ".0f")
@@ -419,11 +685,17 @@ def _finalize_slice_output(
 
 def main() -> int:
     parser, args = _parse_args()
+    if args.rescore is not None:
+        if args.slice_file is not None:
+            return _rescore_legacy_slice(args.rescore, args.slice_file, parser)
+        return rescore_artifact(args.rescore, expected_runner="base")
+
     rows, corpus, source = _load_inputs(args, parser)
     print(f"\n=== NutriBench eval  --  model={args.model} {source} rows={len(rows)} ===\n")
 
     metrics = RunMetrics()
-    responses: list[dict] | None = [] if args.output else None
+    responses: list[dict] | None = [] if (args.output and args.slice_file) else None
+    evidence_rows: list[dict[str, object]] | None = [] if (args.output and not args.slice_file) else None
     checkpoint_metadata = {
         "runner": "base",
         "model": args.model,
@@ -432,7 +704,7 @@ def main() -> int:
         "rows": len(rows),
         "corpus_sha256": hashlib.sha256(corpus).hexdigest() if args.slice_file else None,
     }
-    results = _run_rows_bounded(
+    results_with_ev = _run_rows_with_evidence(
         rows,
         lambda _idx, row: ollama_generate_nb(
             model=args.model, meal_description=row["meal_description"], think=args.think
@@ -441,8 +713,17 @@ def main() -> int:
         checkpoint_path=args.checkpoint,
         checkpoint_metadata=checkpoint_metadata,
     )
-    for i, (row, result) in enumerate(zip(rows, results, strict=True), start=1):
-        _record_and_print_row(i, len(rows), row, result, metrics, responses=responses)
+    for i, (row, (result, ev)) in enumerate(zip(rows, results_with_ev, strict=True), start=1):
+        _record_and_print_row(
+            i,
+            len(rows),
+            row,
+            result,
+            metrics,
+            responses=responses,
+            evidence=ev,
+            evidence_rows=evidence_rows,
+        )
 
     _print_summary(args.model, args.slice_file or args.split, metrics)
     if args.output and responses is not None:
@@ -453,6 +734,23 @@ def main() -> int:
             responses=responses,
             think=args.think,
             error_rows=metrics.error_rows,
+        )
+    elif args.output and evidence_rows is not None:
+        run_config: dict[str, object] = {
+            "split": args.split,
+            "max_rows": args.max_rows,
+            "tolerance": TOLERANCE,
+        }
+        if args.think is not None:
+            run_config["think"] = args.think
+        write_evidence_artifact(
+            args.output,
+            runner_name="base",
+            model=args.model,
+            source=source,
+            run_config=run_config,
+            rows=evidence_rows,
+            summary=build_run_summary(metrics),
         )
     return 1 if metrics.error_rows > 0 else 0
 
