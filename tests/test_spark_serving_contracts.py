@@ -6,6 +6,8 @@ from __future__ import annotations
 
 import ast
 import json
+import threading
+import time
 from pathlib import Path
 
 import httpx
@@ -1270,3 +1272,90 @@ def test_spark_serving_readme_parity_helper_flags_missing_identifiers(monkeypatc
     for ident in sample_identifiers:
         stripped = readme_text.replace(f"`{ident}`", "")
         assert _find_missing_readme_identifiers(stripped, [ident]) == [ident]
+
+
+def test_probe_concurrent_workers_bounds_concurrency_preserves_order_and_verdicts(monkeypatch):
+    """Verify workers > 1 with fail_fast=False bounds concurrency and preserves canonical order."""
+    import probe
+
+    active = 0
+    peak = 0
+    lock = threading.Lock()
+    barrier = threading.Barrier(3)
+    contract_started = 0
+
+    def fake_post(url, body, timeout=180.0, *, client=None):
+        nonlocal active, peak, contract_started
+        content = body["messages"][0]["content"]
+        is_decode = (
+            "response_format" not in body
+            and "tools" not in body
+            and not isinstance(content, list)
+            and _extract_sentinel_from_prompt(content) is None
+        )
+        with lock:
+            active += 1
+            peak = max(peak, active)
+            if not is_decode:
+                contract_started += 1
+                idx = contract_started
+            else:
+                idx = 0
+        try:
+            if not is_decode and idx <= 3:
+                barrier.wait(timeout=2.0)
+            if "response_format" in body:
+                time.sleep(0.04)
+            elif "tools" in body:
+                time.sleep(0.02)
+            elif isinstance(content, list):
+                raise _http_error(400, "unsupported image input")
+            return _passing_response(body, completion_tokens=15)
+        finally:
+            with lock:
+                active -= 1
+
+    monkeypatch.setattr(probe, "_post", fake_post)
+    monkeypatch.setattr(probe, "_solid_png_data_uri", _stub_png_uri)
+
+    result = probe.probe(
+        "http://example.invalid",
+        "m",
+        trials=2,
+        context_tokens=200,
+        fail_fast=False,
+        workers=3,
+    )
+    assert 2 <= peak <= 3
+    assert [c["name"] for c in result["contracts"]] == list(probe.ALL_CONTRACTS)
+    by_name = {c["name"]: c for c in result["contracts"]}
+    assert by_name["json_object"]["held"] is True
+    assert by_name["tool_calling"]["held"] is True
+    assert by_name["vision"]["held"] is False
+    assert "HTTPStatusError (400)" in by_name["vision"]["detail"]
+    assert by_name["context"]["held"] is True
+    assert result["qualifies"] is False
+    assert result["timings"]["decode_tokens"] == 15
+
+
+def test_probe_workers_cli_validation_and_forwarding(monkeypatch, capsys):
+    """Verify --workers validation and CLI forwarding to probe()."""
+    import probe
+
+    with pytest.raises(ValueError, match="workers"):
+        probe.probe("http://example.invalid", "m", workers=0)
+
+    with pytest.raises(SystemExit):
+        probe.main(["--url", "http://example.invalid", "--model", "m", "--workers", "0"])
+
+    captured: dict[str, object] = {}
+
+    def fake_probe(url, model, *, trials, context_tokens, fail_fast, contracts, seed, workers=1):
+        captured.update(workers=workers, fail_fast=fail_fast)
+        return {"contract_version": CONTRACT_VERSION, "qualifies": True}
+
+    monkeypatch.setattr(probe, "probe", fake_probe)
+    rc = probe.main(["--url", "http://example.invalid", "--model", "m", "--no-fail-fast", "--workers", "3"])
+    assert rc == 0
+    assert captured == {"workers": 3, "fail_fast": False}
+    assert json.loads(capsys.readouterr().out)["qualifies"] is True

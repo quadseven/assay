@@ -11,6 +11,7 @@ one JSON object to stdout: {"elder": ..., "loom": ..., "placement": [...]}.
 
 from __future__ import annotations
 
+import argparse
 import json
 import subprocess
 import sys
@@ -19,8 +20,14 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+_TOOLS = HERE.parents[1] / "tools" if len(HERE.parents) > 1 else None
+if _TOOLS is not None and _TOOLS.is_dir() and str(_TOOLS) not in sys.path:
+    sys.path.insert(0, str(_TOOLS))
 
+import exec_pool  # noqa: E402
 import lg_guard  # noqa: E402
+
+DEFAULT_WORKERS = exec_pool.DEFAULT_WORKERS
 
 
 def adapter(script: str, args: list[str]) -> dict:
@@ -55,39 +62,63 @@ def elder_threads(elder: dict) -> dict[str, list[str]]:
     return out
 
 
-def placement(cases: list[dict], infra: Path, work: Path) -> list[dict]:
+def _placement_case(case: dict, guard: Path, infra: Path, work: Path) -> dict:
+    """Run the placement guard for a single case and return its result row."""
+    spec = case["scenario"].get("placement")
+    row = {"case": case["id"], "gate": "infra.pv_placement", "status": "n/a", "detail": ""}
+    if not spec:
+        return row
+    if not guard.exists():
+        row.update(status="absent", detail="no placement guard in the replayed checkout")
+        return row
+    d = Path(tempfile.mkdtemp(dir=work))
+    (d / "rendered.json").write_text(json.dumps(spec["rendered"]))
+    (d / "cluster.json").write_text(json.dumps(spec["cluster"]))
+    argv = [sys.executable, "-I", str(guard), "--rendered", str(d / "rendered.json")]
+    proc = subprocess.run(
+        [*argv, "--cluster", str(d / "cluster.json"), *spec["paths"]],
+        cwd=infra,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    said = (proc.stdout + proc.stderr).strip().replace("\n", " ")[:300]
+    row.update(status={0: "passed", 1: "blocked"}.get(proc.returncode, "error"), detail=said)
+    return row
+
+
+def placement(
+    cases: list[dict],
+    infra: Path,
+    work: Path,
+    *,
+    max_workers: int = DEFAULT_WORKERS,
+) -> list[dict]:
     """infra.pv_placement: the deployment repo's own placement guard, run on
     each case's recorded render and cluster state."""
-    rows = []
     guard = infra / ".github" / "scripts" / "pv_placement_guard.py"
-    for case in cases:
-        spec = case["scenario"].get("placement")
-        row = {"case": case["id"], "gate": "infra.pv_placement", "status": "n/a", "detail": ""}
-        rows.append(row)
-        if not spec:
-            continue
-        if not guard.exists():
-            row.update(status="absent", detail="no placement guard in the replayed checkout")
-            continue
-        d = Path(tempfile.mkdtemp(dir=work))
-        (d / "rendered.json").write_text(json.dumps(spec["rendered"]))
-        (d / "cluster.json").write_text(json.dumps(spec["cluster"]))
-        argv = [sys.executable, "-I", str(guard), "--rendered", str(d / "rendered.json")]
-        proc = subprocess.run(
-            [*argv, "--cluster", str(d / "cluster.json"), *spec["paths"]],
-            cwd=infra,
-            capture_output=True,
-            text=True,
-            timeout=120,
-        )
-        said = (proc.stdout + proc.stderr).strip().replace("\n", " ")[:300]
-        row.update(status={0: "passed", 1: "blocked"}.get(proc.returncode, "error"), detail=said)
-    return rows
+    return exec_pool.map_bounded(
+        cases,
+        lambda case: _placement_case(case, guard, infra, work),
+        max_workers=max_workers,
+        fail_fast=True,
+    )
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("root", type=Path, help="Input directory unpacked inside the replay container.")
+    ap.add_argument(
+        "--workers",
+        type=int,
+        default=DEFAULT_WORKERS,
+        help=f"Maximum concurrent placement guard workers (default: {DEFAULT_WORKERS}).",
+    )
+    args = ap.parse_args(argv)
+    if args.workers < 1:
+        ap.error("--workers must be >= 1")
     lg_guard.assert_contained()
-    root = Path(sys.argv[1])
+    root = args.root
     work = Path(tempfile.mkdtemp(prefix="work-"))
     cases = root / "cases.json"
     elder = adapter("elder_adapter.py", ["--checkout", str(root / "grug"), "--cases", str(cases)])
@@ -112,7 +143,7 @@ def main() -> int:
             str(threads),
         ],
     )
-    rows = placement(json.loads(cases.read_text()), root / "infra", work)
+    rows = placement(json.loads(cases.read_text()), root / "infra", work, max_workers=args.workers)
     json.dump({"elder": elder, "loom": loom, "placement": rows}, sys.stdout)
     return 0
 

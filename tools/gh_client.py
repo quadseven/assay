@@ -14,13 +14,19 @@ import json
 import os
 import re
 import subprocess
+import sys
 import tempfile
 import threading
 import time
 from collections.abc import Callable, Sequence
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, TypeVar
+
+_TOOLS_DIR = str(Path(__file__).resolve().parent)
+if _TOOLS_DIR not in sys.path:
+    sys.path.insert(0, _TOOLS_DIR)
+
+import exec_pool  # noqa: E402
 
 DEFAULT_WORKERS = 6
 DEFAULT_CACHE_DIR = Path(__file__).resolve().parent.parent / ".cache" / "github"
@@ -275,16 +281,7 @@ def map_bounded(
     max_workers: int = DEFAULT_WORKERS,
 ) -> list[R]:
     """Apply `fn` across `items` with a bounded ThreadPoolExecutor, preserving input order."""
-    if max_workers < 1:
-        raise ValueError("max_workers must be >= 1")
-    if not items:
-        return []
-    if max_workers == 1 or len(items) == 1:
-        return [fn(item) for item in items]
-    workers = min(max_workers, len(items))
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        futures = [pool.submit(fn, item) for item in items]
-        return [future.result() for future in futures]
+    return exec_pool.map_bounded(items, fn, max_workers=max_workers)
 
 
 class DiskCache:
