@@ -29,6 +29,8 @@ What it reads, all of it written by Loom itself:
 
 from __future__ import annotations
 
+import difflib
+import json
 import re
 import statistics
 from collections.abc import Iterable
@@ -181,11 +183,29 @@ def fix_rounds(events: Iterable[dict], pr: tuple[str, int]) -> int:
     return sum(1 for e in events if e["kind"] == "pushed" and e.get("pr") == pr)
 
 
+def _review_comment_login(comment: dict) -> str:
+    """Return author login from a raw GitHub review comment or legacy flattened dict."""
+    user = comment.get("user")
+    if isinstance(user, dict) and isinstance(user.get("login"), str):
+        return user["login"]
+    login = comment.get("login")
+    return login if isinstance(login, str) else ""
+
+
+def _review_comment_is_reply(comment: dict) -> bool:
+    """Return True when a review comment is a reply in either raw or legacy format."""
+    if "in_reply_to_id" in comment:
+        return comment.get("in_reply_to_id") is not None
+    return bool(comment.get("reply"))
+
+
 def review_findings(review_comments: Iterable[dict], bot: str) -> tuple[int, int]:
     """(findings, high-severity findings) the review bot raised inline."""
     total = high = 0
     for c in review_comments:
-        if c.get("login") != bot or c.get("reply"):
+        if not isinstance(c, dict):
+            continue
+        if _review_comment_login(c) != bot or _review_comment_is_reply(c):
             continue
         m = SEVERITY_RE.match((c.get("body") or "").lstrip())
         if not m:
@@ -482,3 +502,65 @@ def publish(
         ),
         "rows": score(repos, window, bot, trusted),
     }
+
+
+def _parse_window(raw_window: object) -> tuple[str, str]:
+    """Validate and return a (start, end) ISO-8601 window tuple."""
+    if (
+        not isinstance(raw_window, (list, tuple))
+        or len(raw_window) != 2
+        or not all(isinstance(v, str) and v for v in raw_window)
+    ):
+        raise ValueError("saved collection is missing a 2-element string 'window'")
+    return (raw_window[0], raw_window[1])
+
+
+def _parse_trusted_authors(raw_trusted: object) -> set[str] | None:
+    """Validate saved trusted_authors (list of strings or None)."""
+    if raw_trusted is None:
+        return None
+    if isinstance(raw_trusted, list) and all(isinstance(a, str) for a in raw_trusted):
+        return set(raw_trusted)
+    raise ValueError("saved collection has invalid trusted_authors")
+
+
+def rescore_collection(
+    saved: object,
+    *,
+    bot: str | None = None,
+    trusted: set[str] | None = None,
+    use_saved_trusted: bool = True,
+    default_bot: str = "grug-tribe[bot]",
+) -> dict:
+    """Re-grade a saved loom_lanes collection dict offline without IO."""
+    if not isinstance(saved, dict):
+        raise ValueError("saved collection must be a JSON object")
+    repos = saved.get("repos")
+    if not isinstance(repos, list):
+        raise ValueError("saved collection is missing list 'repos'")
+    window = _parse_window(saved.get("window"))
+    measured = saved.get("measured")
+    if not isinstance(measured, str) or not measured:
+        raise ValueError("saved collection is missing string 'measured'")
+    saved_bot = saved.get("bot")
+    if bot is not None:
+        resolved_bot = bot
+    elif isinstance(saved_bot, str) and saved_bot:
+        resolved_bot = saved_bot
+    elif saved_bot is None:
+        resolved_bot = default_bot
+    else:
+        raise ValueError("saved collection has invalid 'bot'")
+    resolved_trusted = _parse_trusted_authors(saved.get("trusted_authors")) if use_saved_trusted else trusted
+    return publish(repos, window, resolved_bot, measured, resolved_trusted)
+
+
+def summary_diff(stored: dict, recomputed: dict) -> str:
+    """Return a unified diff between stored and recomputed summaries, or empty string if equal."""
+    if stored == recomputed:
+        return ""
+    stored_lines = json.dumps(stored, indent=2, sort_keys=True).splitlines(keepends=True)
+    recomputed_lines = json.dumps(recomputed, indent=2, sort_keys=True).splitlines(keepends=True)
+    return "".join(
+        difflib.unified_diff(stored_lines, recomputed_lines, fromfile="stored", tofile="recomputed")
+    )

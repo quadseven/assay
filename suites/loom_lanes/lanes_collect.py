@@ -204,14 +204,10 @@ def _review_target_prs(prs: list[dict], since: str, until: str | None = None) ->
 def _fetch_pr_reviews(
     repo: str,
     prs: list[dict],
-    bot: str,
     call,
     gh_workers: int,
 ) -> dict[str, list[dict]]:
-    jq_filter = (
-        f".[] | select(.user.login == {json.dumps(bot)}) "
-        "| {login: .user.login, body: .body, reply: .in_reply_to_id}"
-    )
+    """Fetch all raw inline review comments for scored in-window PRs without author filtering."""
 
     def _fetch_one(pr: dict) -> tuple[str, list[dict]]:
         out = call(
@@ -220,13 +216,9 @@ def _fetch_pr_reviews(
             "--paginate",
             f"repos/{repo}/pulls/{pr['number']}/comments?per_page=100",
             "--jq",
-            jq_filter,
+            ".[]",
         )
-        items = [
-            comment
-            for comment in (json.loads(line) for line in out.splitlines() if line.strip())
-            if comment["login"] == bot
-        ]
+        items = [json.loads(line) for line in out.splitlines() if line.strip()]
         return str(pr["number"]), items
 
     return dict(gh_client.map_bounded(prs, _fetch_one, max_workers=gh_workers))
@@ -238,7 +230,6 @@ def _collect_tickets_and_reviews(
     review_prs: list[dict],
     tickets: list[dict],
     fields: str,
-    bot: str,
     call,
     gh_workers: int,
     allowed_cross_repos: Iterable[str] | None = None,
@@ -249,7 +240,7 @@ def _collect_tickets_and_reviews(
             _fetch_missing_tickets(
                 repo, prs, tickets, fields, call, gh_workers, allowed_cross_repos, omissions=omissions
             ),
-            _fetch_pr_reviews(repo, review_prs, bot, call, gh_workers),
+            _fetch_pr_reviews(repo, review_prs, call, gh_workers),
         )
     with ThreadPoolExecutor(max_workers=2) as pool:
         missing_fut = pool.submit(
@@ -263,7 +254,7 @@ def _collect_tickets_and_reviews(
             allowed_cross_repos,
             omissions,
         )
-        reviews_fut = pool.submit(_fetch_pr_reviews, repo, review_prs, bot, call, gh_workers)
+        reviews_fut = pool.submit(_fetch_pr_reviews, repo, review_prs, call, gh_workers)
         try:
             return missing_fut.result(), reviews_fut.result()
         except BaseException:
@@ -348,7 +339,6 @@ def collect_repo(
         review_prs,
         tickets,
         fields,
-        bot,
         _guarded,
         gh_workers,
         allowed_cross_repos=allowed,
@@ -373,27 +363,79 @@ def _validate_cli_slugs(ap: argparse.ArgumentParser, slugs: Iterable[str]) -> No
             ap.error(str(exc))
 
 
-def _resolve_rescore_filter(args: argparse.Namespace, saved: dict) -> set[str] | None:
+def _resolve_rescore_filter(args: argparse.Namespace, saved: dict) -> tuple[set[str] | None, bool]:
+    """Resolve trusted-author filter for --rescore and whether saved trusted_authors is used."""
     if args.commenter_filter:
-        return set(args.commenter_filter)
+        return set(args.commenter_filter), False
     if args.all_authors:
-        return None
+        return None, False
     if "trusted_authors" not in saved:
         print(
             "warning: saved collection has no trusted_authors field; scoring without author filtering "
             "(pass --trusted-author or --all-authors)",
             file=sys.stderr,
         )
-        return None
-    raw_filter = saved["trusted_authors"]
-    if raw_filter is None:
-        return None
-    if isinstance(raw_filter, list) and all(isinstance(a, str) for a in raw_filter):
-        return set(raw_filter)
-    raise ValueError("saved collection has invalid trusted_authors")
+        return None, False
+    return None, True
 
 
-def main(argv: list[str] | None = None) -> int:
+def _print_rows(doc: dict) -> None:
+    """Print one summary line per (lane, model) row."""
+    for r in doc["rows"]:
+        print(
+            f"{r['lane']:<12} {r['model']:<34} taken {r['tickets_taken']:2}  prs {r['prs_opened']:2}  "
+            f"merged {r['merged']:2} (clean {r['merged_no_fix']:2})  failed {sum(r['failures'].values()):2}"
+        )
+
+
+def _run_rescore(args: argparse.Namespace) -> int:
+    """Re-grade a saved collection offline, verifying stored summary when applicable."""
+    try:
+        saved = json.loads(args.rescore.read_text(encoding="utf-8"))
+        if not isinstance(saved, dict):
+            raise ValueError("saved collection must be a JSON object")
+        commenter_filter, use_saved_trusted = _resolve_rescore_filter(args, saved)
+        doc = lanes_score.rescore_collection(
+            saved,
+            bot=args.bot,
+            trusted=commenter_filter,
+            use_saved_trusted=use_saved_trusted,
+            default_bot=DEFAULT_BOT,
+        )
+    except (OSError, json.JSONDecodeError, ValueError, KeyError, TypeError) as exc:
+        print(f"error: failed to rescore {args.rescore}: {exc}", file=sys.stderr)
+        return 1
+
+    has_overrides = bool(args.commenter_filter or args.all_authors or args.bot is not None)
+    should_verify = args.verify or (args.out is None and "summary" in saved and not has_overrides)
+    if should_verify:
+        stored_summary = saved.get("summary")
+        if not isinstance(stored_summary, dict):
+            print(
+                f"error: failed to rescore {args.rescore}: missing object 'summary'",
+                file=sys.stderr,
+            )
+            return 1
+        diff = lanes_score.summary_diff(stored_summary, doc)
+        if diff:
+            print(
+                f"error: stored summary in {args.rescore} does not match offline re-grade:\n{diff}",
+                file=sys.stderr,
+            )
+            return 1
+
+    _print_rows(doc)
+    write_path = (
+        args.out if args.out is not None else (None if should_verify else RESULTS / "scoreboard.json")
+    )
+    if write_path is not None:
+        write_path.parent.mkdir(parents=True, exist_ok=True)
+        write_path.write_text(json.dumps(doc, indent=2) + "\n")
+        print(f"wrote {write_path}; now run python3 tools/scoreboard.py --write", file=sys.stderr)
+    return 0
+
+
+def _build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--repo", action="append", default=[], help="owner/name; repeat for each repo")
     ap.add_argument(
@@ -404,7 +446,11 @@ def main(argv: list[str] | None = None) -> int:
         help="additional owner/name repository allowed for cross-repo ticket lookups; repeatable",
     )
     ap.add_argument("--days", type=int, default=7, help="window length, ending now (default 7)")
-    ap.add_argument("--bot", default=DEFAULT_BOT, help="login of the review bot (default %(default)s)")
+    ap.add_argument(
+        "--bot",
+        default=None,
+        help=f"login of the review bot (default {DEFAULT_BOT}; overrides saved bot during --rescore)",
+    )
     ap.add_argument(
         "--trusted-author",
         dest="commenter_filter",
@@ -424,75 +470,87 @@ def main(argv: list[str] | None = None) -> int:
         help="explicitly disable author filtering (overrides saved trusted_authors during --rescore)",
     )
     ap.add_argument("--rescore", type=Path, help="score a saved collection instead of reading GitHub")
-    ap.add_argument("--out", type=Path, default=RESULTS / "scoreboard.json")
+    ap.add_argument(
+        "--verify",
+        action="store_true",
+        default=False,
+        help="verify stored summary matches offline re-grade during --rescore (exit non-zero on mismatch)",
+    )
+    ap.add_argument("--out", type=Path, default=None, help="scoreboard output path")
     ap.add_argument(
         "--gh-workers",
         type=int,
         default=gh_client.DEFAULT_WORKERS,
         help="concurrent GitHub reads (default %(default)s)",
     )
+    return ap
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = _build_parser()
     args = ap.parse_args(argv)
     if args.gh_workers < 1:
         ap.error("--gh-workers must be >= 1")
     if args.commenter_filter and args.all_authors:
         ap.error("cannot combine --trusted-author with --all-authors")
+    if args.verify and not args.rescore:
+        ap.error("--verify requires --rescore")
+    if args.rescore and (args.repo or args.allow_cross_repo):
+        ap.error("cannot combine --rescore with --repo or --allow-cross-repo")
     _validate_cli_slugs(ap, (*args.repo, *args.allow_cross_repo))
 
     if args.rescore:
-        saved = json.loads(args.rescore.read_text())
-        repos, window, measured = saved["repos"], tuple(saved["window"]), saved["measured"]
-        bot = saved.get("bot", args.bot)
-        commenter_filter = _resolve_rescore_filter(args, saved)
-    else:
-        if not args.repo:
-            ap.error("give at least one --repo, or --rescore")
-        commenter_filter = set(args.commenter_filter) if args.commenter_filter else None
-        now = datetime.now(UTC).replace(microsecond=0)
-        window = (
-            (now - timedelta(days=args.days)).strftime("%Y-%m-%dT%H:%M:%SZ"),
-            now.strftime("%Y-%m-%dT%H:%M:%SZ"),
-        )
-        measured, bot = now.date().isoformat(), args.bot
-        sem = threading.Semaphore(args.gh_workers)
-        allowed_cross_repos = set(args.repo) | set(args.allow_cross_repo)
-        repos = gh_client.map_bounded(
-            args.repo,
-            lambda r: collect_repo(
-                r,
-                window[0],
-                bot,
-                until=window[1],
-                gh_workers=args.gh_workers,
-                semaphore=sem,
-                allowed_cross_repos=allowed_cross_repos,
-            ),
-            max_workers=args.gh_workers,
-        )
-        RESULTS.mkdir(exist_ok=True)
-        raw = RESULTS / f"collected-{measured}.json"
-        raw.write_text(
-            json.dumps(
-                {
-                    "measured": measured,
-                    "window": window,
-                    "bot": bot,
-                    "trusted_authors": sorted(commenter_filter) if commenter_filter is not None else None,
-                    "allowed_cross_repos": sorted(allowed_cross_repos),
-                    "repos": repos,
-                },
-                indent=1,
-            )
-        )
-        print(f"raw collection (gitignored): {raw.relative_to(HERE)}", file=sys.stderr)
+        return _run_rescore(args)
 
+    if not args.repo:
+        ap.error("give at least one --repo, or --rescore")
+    commenter_filter = set(args.commenter_filter) if args.commenter_filter else None
+    now = datetime.now(UTC).replace(microsecond=0)
+    window = (
+        (now - timedelta(days=args.days)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+    )
+    measured = now.date().isoformat()
+    bot = args.bot if args.bot is not None else DEFAULT_BOT
+    sem = threading.Semaphore(args.gh_workers)
+    allowed_cross_repos = set(args.repo) | set(args.allow_cross_repo)
+    repos = gh_client.map_bounded(
+        args.repo,
+        lambda r: collect_repo(
+            r,
+            window[0],
+            bot,
+            until=window[1],
+            gh_workers=args.gh_workers,
+            semaphore=sem,
+            allowed_cross_repos=allowed_cross_repos,
+        ),
+        max_workers=args.gh_workers,
+    )
     doc = lanes_score.publish(repos, window, bot, measured, commenter_filter)
-    args.out.write_text(json.dumps(doc, indent=2) + "\n")
-    for r in doc["rows"]:
-        print(
-            f"{r['lane']:<12} {r['model']:<34} taken {r['tickets_taken']:2}  prs {r['prs_opened']:2}  "
-            f"merged {r['merged']:2} (clean {r['merged_no_fix']:2})  failed {sum(r['failures'].values()):2}"
+    RESULTS.mkdir(exist_ok=True)
+    raw = RESULTS / f"collected-{measured}.json"
+    raw.write_text(
+        json.dumps(
+            {
+                "measured": measured,
+                "window": window,
+                "bot": bot,
+                "trusted_authors": sorted(commenter_filter) if commenter_filter is not None else None,
+                "allowed_cross_repos": sorted(allowed_cross_repos),
+                "repos": repos,
+                "summary": doc,
+            },
+            indent=1,
         )
-    print(f"wrote {args.out}; now run python3 tools/scoreboard.py --write", file=sys.stderr)
+    )
+    print(f"raw collection (gitignored): {raw.relative_to(HERE)}", file=sys.stderr)
+
+    out_path = args.out if args.out is not None else RESULTS / "scoreboard.json"
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(doc, indent=2) + "\n")
+    _print_rows(doc)
+    print(f"wrote {out_path}; now run python3 tools/scoreboard.py --write", file=sys.stderr)
     return 0
 
 

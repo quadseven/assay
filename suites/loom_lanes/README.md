@@ -92,12 +92,13 @@ uv run python lanes_collect.py --repo <owner>/<repo-a> --repo <owner>/<repo-b> \
   --trusted-author <station-login> --out results/scoreboard.json
 uv run python ../../tools/scoreboard.py --write     # regenerate the README table
 
-# re-score a saved collection without asking GitHub again (reuses saved trusted_authors)
+# re-score and verify a saved collection offline (reuses saved trusted_authors and bot)
 uv run python lanes_collect.py --rescore results/collected-<date>.json
+uv run python lanes_collect.py --rescore results/collected-<date>.json --verify
 
-# override saved trusted_authors, or disable author filtering during --rescore
-uv run python lanes_collect.py --rescore results/collected-<date>.json --trusted-author <station-login>
-uv run python lanes_collect.py --rescore results/collected-<date>.json --all-authors
+# override saved trusted_authors, bot, or disable author filtering during --rescore
+uv run python lanes_collect.py --rescore results/collected-<date>.json --trusted-author <station-login> --out results/scoreboard.json
+uv run python lanes_collect.py --rescore results/collected-<date>.json --all-authors --out results/scoreboard.json
 ```
 
 `--allow-cross-repo` (repeatable, `OWNER/NAME`) allowlists additional
@@ -116,7 +117,17 @@ unallowlisted or private repositories; when `total` is non-zero, the rendered
 scoreboard appends a count-only omission note. Every `--repo` and
 `--allow-cross-repo` value must be a valid `owner/name` repository slug;
 invalid slugs are rejected. `--out` sets the scoreboard output path (default
-`results/scoreboard.json`).
+`results/scoreboard.json` on fresh runs).
+
+Fresh runs persist unfiltered raw inline review comments for scored in-window
+pull requests, `trusted_authors`, and the computed `summary` in gitignored
+`results/collected-<date>.json`; bot and `--trusted-author` filtering happen at
+scoring time in `lanes_score.py`. Running `--rescore` without `--out` or filter
+overrides against a snapshot that carries `summary` verifies offline that the
+recomputed summary matches the stored one (exiting non-zero with a diff on
+`stderr` on mismatch) without overwriting `results/scoreboard.json`. Pass
+`--verify` to enforce that check explicitly. Legacy snapshots lacking `summary`
+or using flattened review comments remain supported.
 
 `--trusted-author` is the login the station posts as (repeatable). On a public
 repo anyone can write a comment that reads like a claim; on fresh runs,
@@ -127,7 +138,8 @@ to disable filtering or `--trusted-author` to override the saved list; legacy
 snapshots lacking `trusted_authors` fall back to all authors with a warning
 to `stderr`. Combining `--trusted-author` with `--all-authors` fails.
 `--gh-workers` sets concurrent GitHub reads (default `6`). `--bot` names the
-review bot's login if it is not the default.
+review bot's login if it is not the default (and overrides the saved bot during
+`--rescore`).
 
 ## What these numbers are not
 
