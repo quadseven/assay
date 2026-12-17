@@ -126,6 +126,14 @@ uv run python suites/spark_serving/probe.py --url http://192.0.2.1:8000 --model 
 - `--checkpoint` (optional, default `None`): JSONL checkpoint file (via
   `tools/checkpoint.py`) for resuming interrupted contract/trial runs without
   re-running completed trials while preserving decode-throughput measurement.
+- `--out` (optional, default `None`): path to write a raw evidence JSON file
+  containing the probe summary, run configuration, complete untruncated OpenAI
+  API response bodies (plus HTTP 4xx error details and grading metadata) for
+  every executed contract trial, and raw decode-sample responses.
+- `--rescore` (optional, default `None`): path to a stored raw evidence JSON
+  file written by `--out`. Re-grades every contract offline via `contracts.py`
+  with zero network or model calls, exiting `0` when the recomputed summary
+  matches the stored summary and non-zero with a diff on mismatch.
 - HTTP error handling: authentication/authorization errors (`401`, `403`),
   transient HTTP errors (`408`, `429`, `5xx`), and transport errors propagate
   so broken credentials or an unhealthy server are never recorded as model
