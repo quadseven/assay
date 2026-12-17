@@ -429,7 +429,8 @@ class TestDeterministicScoring(unittest.TestCase):
 
     def test_missing_ticket_does_not_inflate_merged_no_fix_or_skew_fix_rounds(self):
         repos, window, bot = _load()
-        # Case 1: Drop ticket 11 (sole anthropic merged PR) -> merged=1, merged_no_fix=0, fix_rounds_per_merged=0.0.
+        # Case 1: Drop ticket 11 (sole anthropic merged PR) -> merged=1, merged_with_ticket=0,
+        # merged_unlinked=1, merged_no_fix=0, fix_rounds_per_merged=None.
         repos_missing_sole = copy.deepcopy(repos)
         repos_missing_sole[0]["tickets"] = [t for t in repos_missing_sole[0]["tickets"] if t["number"] != 11]
         rows_sole = {
@@ -437,11 +438,14 @@ class TestDeterministicScoring(unittest.TestCase):
         }
         anth = rows_sole[("anthropic", "claude-opus-5-5")]
         self.assertEqual(anth["merged"], 1)
+        self.assertEqual(anth["merged_with_ticket"], 0)
+        self.assertEqual(anth["merged_unlinked"], 1)
         self.assertEqual(anth["merged_no_fix"], 0)
-        self.assertEqual(anth["fix_rounds_per_merged"], 0.0)
+        self.assertIsNone(anth["fix_rounds_per_merged"])
 
         # Case 2: Drop ticket 6 from secret-repo (one of two codex merged PRs; the other had 2 fix rounds).
-        # Codex still has merged=2, merged_no_fix=0, and fix_rounds_per_merged=1.0 (2 / 2, dividing by merged).
+        # Codex has merged=2, merged_with_ticket=1, merged_unlinked=1, merged_no_fix=0,
+        # and fix_rounds_per_merged=2.0 (2 / 1, dividing by linked merges).
         repos_missing_one = copy.deepcopy(repos)
         repos_missing_one[1]["tickets"] = [t for t in repos_missing_one[1]["tickets"] if t["number"] != 6]
         rows_one = {
@@ -449,8 +453,10 @@ class TestDeterministicScoring(unittest.TestCase):
         }
         codex = rows_one[("codex", "gpt-6-luna")]
         self.assertEqual(codex["merged"], 2)
+        self.assertEqual(codex["merged_with_ticket"], 1)
+        self.assertEqual(codex["merged_unlinked"], 1)
         self.assertEqual(codex["merged_no_fix"], 0)
-        self.assertEqual(codex["fix_rounds_per_merged"], 1.0)
+        self.assertEqual(codex["fix_rounds_per_merged"], 2.0)
 
 
 class TestRescoreTrustPersistence(unittest.TestCase):
@@ -1331,6 +1337,269 @@ class TestReviewFetchFiltering(unittest.TestCase):
         )
 
 
+class TestCrossRepoOmissionProvenance(unittest.TestCase):
+    """Verify cross-repo omission provenance, linked-merge scoring, rescore, and privacy."""
+
+    @staticmethod
+    def _pr(number: int, issue_ref: str, *, created_at: str = "2026-10-10T10:00:00Z") -> dict:
+        return {
+            "number": number,
+            "title": f"PR {number}",
+            "headRefName": f"loom/{number}-work",
+            "body": (
+                f"Loom ticket example.widgets-{number}, lane codex, model gpt-6-luna.\nRefs {issue_ref}\n"
+            ),
+            "state": "MERGED",
+            "createdAt": created_at,
+            "mergedAt": "2026-10-10T11:00:00Z",
+            "url": f"https://github.com/example/widgets/pull/{number}",
+        }
+
+    @staticmethod
+    def _linked_ticket_with_two_fix_rounds() -> dict:
+        return {
+            "number": 10,
+            "title": "Local ticket",
+            "body": "",
+            "comments": [
+                {
+                    "author": {"login": "station-bot"},
+                    "body": "Claimed for lane codex (body sha256 0123456789ab)",
+                    "createdAt": "2026-10-10T09:30:00Z",
+                },
+                {
+                    "author": {"login": "station-bot"},
+                    "body": "Lane codex opened a pull request: https://github.com/example/widgets/pull/10",
+                    "createdAt": "2026-10-10T10:00:00Z",
+                },
+                {
+                    "author": {"login": "station-bot"},
+                    "body": "Lane codex pushed fixes to a pull request: https://github.com/example/widgets/pull/10",
+                    "createdAt": "2026-10-10T10:15:00Z",
+                },
+                {
+                    "author": {"login": "station-bot"},
+                    "body": "Lane codex pushed fixes to a pull request: https://github.com/example/widgets/pull/10",
+                    "createdAt": "2026-10-10T10:30:00Z",
+                },
+            ],
+            "createdAt": "2026-10-10T09:00:00Z",
+            "url": "https://github.com/example/widgets/issues/10",
+        }
+
+    def test_collect_repo_records_unallowlisted_visibility_failed_and_fetch_failed_omissions(self):
+        """collect_repo records structured omissions for all three reasons and warns without leaking slugs."""
+        prs = [
+            self._pr(1, "example/private-unlisted#71"),  # leak-guard-allow: placeholder repo
+            self._pr(2, "example/private-unlisted#71"),  # leak-guard-allow: placeholder repo
+            self._pr(3, "example/vis-broken#72"),  # leak-guard-allow: placeholder repo
+            self._pr(4, "example/fetch-broken#73"),  # leak-guard-allow: placeholder repo
+        ]
+
+        def fake_gh_json(*args):
+            if args == ("repo", "view", "--json", "isPrivate", "--", "example/widgets"):
+                return {"isPrivate": False}
+            if args == ("repo", "view", "--json", "isPrivate", "--", "example/vis-broken"):
+                raise SystemExit("HTTP 503: SECRET-VIS-ERR")
+            if args == ("repo", "view", "--json", "isPrivate", "--", "example/fetch-broken"):
+                return {"isPrivate": True}
+            if args[:2] == ("pr", "list"):
+                return prs
+            if args[:2] == ("issue", "list"):
+                return []
+            if args[:3] == ("issue", "view", "73"):
+                raise lanes_collect.gh_client.GitHubError("HTTP 503: SECRET-FETCH-ERR")
+            raise AssertionError(f"unexpected gh_json args: {args}")
+
+        stderr_buf = io.StringIO()
+        with (
+            patch.object(lanes_collect, "gh_json", side_effect=fake_gh_json),
+            patch.object(lanes_collect, "gh", return_value=""),
+            redirect_stderr(stderr_buf),
+        ):
+            collected = lanes_collect.collect_repo(
+                "example/widgets",
+                "2026-10-05T00:00:00Z",
+                "grug-tribe[bot]",
+                until="2026-10-12T00:00:00Z",
+                gh_workers=1,
+                allowed_cross_repos={"example/vis-broken", "example/fetch-broken"},
+            )
+
+        self.assertEqual(
+            collected["omitted_cross_repo_tickets"],
+            [
+                {"repo": "example/fetch-broken", "number": 73, "reason": "fetch_failed"},
+                {"repo": "example/private-unlisted", "number": 71, "reason": "unallowlisted"},
+                {"repo": "example/vis-broken", "number": 72, "reason": "visibility_failed"},
+            ],
+        )
+        warnings = stderr_buf.getvalue()
+        self.assertIn("--allow-cross-repo", warnings)
+        self.assertIn("1 unallowlisted cross-repo ticket(s) across 1 repo(s)", warnings)
+        self.assertNotIn("private-unlisted", warnings)
+        self.assertNotIn("71", warnings)
+
+    def test_three_pr_cross_repo_unallowlisted_and_503_keep_fix_rounds_per_merged_at_two(self):
+        """Three-PR cross-repo workload reports fix_rounds_per_merged=2.0 instead of 0.67 under omissions."""
+        window = ("2026-10-05T00:00:00Z", "2026-10-12T00:00:00Z")
+        prs = [
+            self._pr(10, "example/widgets#10"),  # leak-guard-allow: placeholder repo
+            self._pr(11, "example/secret-tracker#81"),  # leak-guard-allow: placeholder repo
+            self._pr(12, "example/secret-tracker#82"),  # leak-guard-allow: placeholder repo
+        ]
+        local_tickets = [self._linked_ticket_with_two_fix_rounds()]
+
+        def run_case(allow_cross: set[str], expected_reason: str) -> dict:
+            def fake_gh_json(*args):
+                if args == ("repo", "view", "--json", "isPrivate", "--", "example/widgets"):
+                    return {"isPrivate": False}
+                if args == ("repo", "view", "--json", "isPrivate", "--", "example/secret-tracker"):
+                    return {"isPrivate": True}
+                if args[:2] == ("pr", "list"):
+                    return prs
+                if args[:2] == ("issue", "list"):
+                    return list(local_tickets)
+                if args[:2] == ("issue", "view"):
+                    raise lanes_collect.gh_client.GitHubError("HTTP 503: SECRET-503-BODY")
+                raise AssertionError(f"unexpected gh_json args: {args}")
+
+            with (
+                patch.object(lanes_collect, "gh_json", side_effect=fake_gh_json),
+                patch.object(lanes_collect, "gh", return_value=""),
+                redirect_stderr(io.StringIO()),
+            ):
+                collected = lanes_collect.collect_repo(
+                    "example/widgets",
+                    window[0],
+                    "grug-tribe[bot]",
+                    until=window[1],
+                    gh_workers=1,
+                    allowed_cross_repos=allow_cross,
+                )
+            doc = lanes_score.publish([collected], window, "grug-tribe[bot]", "2026-10-12", STATION)
+            row = doc["rows"][0]
+            self.assertEqual(row["merged"], 3)
+            self.assertEqual(row["merged_with_ticket"], 1)
+            self.assertEqual(row["merged_unlinked"], 2)
+            self.assertEqual(row["merged_no_fix"], 0)
+            self.assertEqual(row["fix_rounds_per_merged"], 2.0)
+            self.assertEqual(doc["dropped_cross_repo_tickets"]["total"], 2)
+            self.assertEqual(doc["dropped_cross_repo_tickets"][expected_reason], 2)
+            return doc
+
+        doc_unallowlisted = run_case(set(), "unallowlisted")
+        doc_503 = run_case({"example/secret-tracker"}, "fetch_failed")
+        self.assertEqual(doc_unallowlisted["rows"], doc_503["rows"])
+
+    def test_main_persists_allowed_cross_repos_and_rescore_reproduces_provenance(self):
+        """main persists allowed_cross_repos and --rescore reproduces identical scoreboard and legacy defaults."""
+        window = ("2026-10-05T00:00:00Z", "2026-10-12T00:00:00Z")
+        collected_repo = {
+            "repo": "example/widgets",
+            "private": False,
+            "prs": [
+                self._pr(10, "example/widgets#10"),  # leak-guard-allow: placeholder repo
+                self._pr(11, "example/secret-tracker#81"),  # leak-guard-allow: placeholder repo
+            ],
+            "tickets": [self._linked_ticket_with_two_fix_rounds()],
+            "reviews": {},
+            "omitted_cross_repo_tickets": [
+                {"repo": "example/secret-tracker", "number": 81, "reason": "unallowlisted"}
+            ],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            out_collect = tmp_path / "scoreboard-collect.json"
+            out_rescore = tmp_path / "scoreboard-rescore.json"
+            out_legacy = tmp_path / "scoreboard-legacy.json"
+
+            with (
+                patch.object(lanes_collect, "HERE", tmp_path),
+                patch.object(lanes_collect, "RESULTS", tmp_path / "results"),
+                patch.object(lanes_collect, "collect_repo", return_value=collected_repo),
+                redirect_stdout(io.StringIO()),
+                redirect_stderr(io.StringIO()),
+            ):
+                rc = lanes_collect.main(
+                    [
+                        "--repo",
+                        "example/widgets",
+                        "--allow-cross-repo",
+                        "example/alpha-tracker",
+                        "--trusted-author",
+                        "station-bot",
+                        "--out",
+                        str(out_collect),
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            collected_file = next((tmp_path / "results").glob("collected-*.json"))
+            saved = json.loads(collected_file.read_text())
+            self.assertEqual(saved["allowed_cross_repos"], ["example/alpha-tracker", "example/widgets"])
+
+            saved["window"] = list(window)
+            collected_file.write_text(json.dumps(saved))
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                rc = lanes_collect.main(["--rescore", str(collected_file), "--out", str(out_rescore)])
+            self.assertEqual(rc, 0)
+            rescored = json.loads(out_rescore.read_text())
+            self.assertEqual(
+                rescored["dropped_cross_repo_tickets"],
+                {"total": 1, "unallowlisted": 1, "visibility_failed": 0, "fetch_failed": 0},
+            )
+            self.assertEqual(rescored["rows"][0]["fix_rounds_per_merged"], 2.0)
+
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                rc = lanes_collect.main(["--rescore", str(FIXTURE), "--out", str(out_legacy)])
+            self.assertEqual(rc, 0)
+            legacy_doc = json.loads(out_legacy.read_text())
+            self.assertEqual(
+                legacy_doc["dropped_cross_repo_tickets"],
+                {"total": 0, "unallowlisted": 0, "visibility_failed": 0, "fetch_failed": 0},
+            )
+
+    def test_omission_outputs_never_leak_private_slug_title_or_error_and_render_note(self):
+        """Published scoreboard and render_loom_lanes expose only counts and linked-merge denominators."""
+        sys.path.insert(0, str(ROOT / "tools"))
+        import scoreboard
+
+        window = ("2026-10-05T00:00:00Z", "2026-10-12T00:00:00Z")
+        repo = {
+            "repo": "example/widgets",
+            "private": False,
+            "prs": [
+                self._pr(10, "example/widgets#10"),  # leak-guard-allow: placeholder repo
+                self._pr(11, "example/secret-tracker#81"),  # leak-guard-allow: placeholder repo
+                self._pr(12, "example/secret-tracker#82"),  # leak-guard-allow: placeholder repo
+            ],
+            "tickets": [self._linked_ticket_with_two_fix_rounds()],
+            "reviews": {},
+            "omitted_cross_repo_tickets": [
+                {"repo": "example/secret-tracker", "number": 81, "reason": "unallowlisted"},
+                {"repo": "example/secret-tracker", "number": 82, "reason": "fetch_failed"},
+            ],
+        }
+        doc = lanes_score.publish([repo], window, "grug-tribe[bot]", "2026-10-12", STATION)
+        rendered = scoreboard.render_loom_lanes(doc)
+        payload = json.dumps(doc)
+        for needle in ("secret-tracker", "81", "82", "HTTP 503"):
+            self.assertNotIn(needle, payload)
+            self.assertNotIn(needle, rendered)
+        self.assertIn("| 0/1 (2 unlinked) | 2.0 |", rendered)
+        self.assertIn("Note: 2 cross-repo ticket(s) were omitted during collection", rendered)
+        self.assertIn("unallowlisted 1, fetch_failed 1", rendered)
+
+        clean_doc = copy.deepcopy(doc)
+        clean_doc["dropped_cross_repo_tickets"] = {
+            "total": 0,
+            "unallowlisted": 0,
+            "visibility_failed": 0,
+            "fetch_failed": 0,
+        }
+        self.assertNotIn("omitted during collection", scoreboard.render_loom_lanes(clean_doc))
+
+
 class TestDocumentationAlignment(unittest.TestCase):
     def test_readme_documents_cli_flags(self):
         readme = (ROOT / "suites" / "loom_lanes" / "README.md").read_text()
@@ -1342,6 +1611,9 @@ class TestDocumentationAlignment(unittest.TestCase):
             "--gh-workers",
             "--rescore",
             "--bot",
+            "merged_with_ticket",
+            "merged_unlinked",
+            "dropped_cross_repo_tickets",
         ):
             with self.subTest(flag=flag):
                 self.assertIn(flag, readme)

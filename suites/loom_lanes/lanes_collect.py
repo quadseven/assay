@@ -94,9 +94,12 @@ def _collect_missing_issue_keys(
     prs: list[dict],
     tickets: list[dict],
     allowed: set[str],
-) -> list[tuple[str, int]]:
+) -> tuple[list[tuple[str, int]], list[dict]]:
+    """Return missing issue keys to fetch and deduplicated unallowlisted omissions."""
     have = {(t.get("repo") or repo, int(t["number"])) for t in tickets}
+    seen_omitted: set[tuple[str, int]] = set()
     missing_issues: list[tuple[str, int]] = []
+    omitted: list[dict] = []
     for pr in prs:
         footer = lanes_score.parse_footer(pr.get("body"))
         issue = footer["issue"] if footer else None
@@ -105,13 +108,29 @@ def _collect_missing_issue_keys(
         issue_repo, issue_num = issue[0], int(issue[1])
         if not lanes_score.is_valid_repo_slug(issue_repo):
             continue
-        if issue_repo != repo and issue_repo not in allowed:
-            continue
         issue_key = (issue_repo, issue_num)
-        if issue_key not in have:
-            missing_issues.append(issue_key)
-            have.add(issue_key)
-    return missing_issues
+        if issue_key in have:
+            continue
+        if issue_repo != repo and issue_repo not in allowed:
+            if issue_key not in seen_omitted:
+                seen_omitted.add(issue_key)
+                omitted.append({"repo": issue_repo, "number": issue_num, "reason": "unallowlisted"})
+            continue
+        missing_issues.append(issue_key)
+        have.add(issue_key)
+    return missing_issues, omitted
+
+
+def _warn_unallowlisted_omissions(omitted: list[dict]) -> None:
+    """Emit a count-only warning on stderr when unallowlisted cross-repo tickets are skipped."""
+    if not omitted:
+        return
+    repo_count = len({item["repo"] for item in omitted})
+    print(
+        f"warning: skipped {len(omitted)} unallowlisted cross-repo ticket(s) "
+        f"across {repo_count} repo(s); pass --allow-cross-repo if they belong in this run",
+        file=sys.stderr,
+    )
 
 
 def _fetch_cross_repo_visibility(
@@ -138,29 +157,38 @@ def _fetch_missing_tickets(
     call,
     gh_workers: int,
     allowed_cross_repos: Iterable[str] | None = None,
+    omissions: list[dict] | None = None,
 ) -> list[dict]:
     allowed = _resolve_allowed_repos(repo, allowed_cross_repos)
-    missing_issues = _collect_missing_issue_keys(repo, prs, tickets, allowed)
+    missing_issues, unallowlisted = _collect_missing_issue_keys(repo, prs, tickets, allowed)
+    _warn_unallowlisted_omissions(unallowlisted)
+    recorded = list(unallowlisted)
     if not missing_issues:
+        if omissions is not None:
+            omissions.extend(sorted(recorded, key=lambda o: (o["reason"], o["repo"], o["number"])))
         return []
     cross_repos = sorted({issue_repo for issue_repo, _ in missing_issues if issue_repo != repo})
     cross_visibility = _fetch_cross_repo_visibility(cross_repos, call, gh_workers)
 
-    def _fetch_one(issue_key: tuple[str, int]) -> dict | None:
+    def _fetch_one(issue_key: tuple[str, int]) -> tuple[dict | None, dict | None]:
         issue_repo, num = issue_key
         if issue_repo != repo:
             if issue_repo not in cross_visibility:
-                return None
+                return None, {"repo": issue_repo, "number": num, "reason": "visibility_failed"}
             try:
                 ticket = call(gh_json, "issue", "view", str(num), "-R", issue_repo, "--json", fields)
             except (SystemExit, gh_client.GitHubError) as exc:
                 print(f"warning: skipping cross-repo ticket {issue_repo}#{num}: {exc}", file=sys.stderr)
-                return None
-            return {**ticket, "repo": issue_repo, "private": cross_visibility[issue_repo]}
-        return call(gh_json, "issue", "view", str(num), "-R", issue_repo, "--json", fields)
+                return None, {"repo": issue_repo, "number": num, "reason": "fetch_failed"}
+            return {**ticket, "repo": issue_repo, "private": cross_visibility[issue_repo]}, None
+        return call(gh_json, "issue", "view", str(num), "-R", issue_repo, "--json", fields), None
 
     fetched = gh_client.map_bounded(missing_issues, _fetch_one, max_workers=gh_workers)
-    return [ticket for ticket in fetched if ticket is not None]
+    tickets_out = [ticket for ticket, _ in fetched if ticket is not None]
+    recorded.extend(omission for _, omission in fetched if omission is not None)
+    if omissions is not None:
+        omissions.extend(sorted(recorded, key=lambda o: (o["reason"], o["repo"], o["number"])))
+    return tickets_out
 
 
 def _review_target_prs(prs: list[dict], since: str, until: str | None = None) -> list[dict]:
@@ -214,15 +242,26 @@ def _collect_tickets_and_reviews(
     call,
     gh_workers: int,
     allowed_cross_repos: Iterable[str] | None = None,
+    omissions: list[dict] | None = None,
 ) -> tuple[list[dict], dict[str, list[dict]]]:
     if gh_workers == 1:
         return (
-            _fetch_missing_tickets(repo, prs, tickets, fields, call, gh_workers, allowed_cross_repos),
+            _fetch_missing_tickets(
+                repo, prs, tickets, fields, call, gh_workers, allowed_cross_repos, omissions=omissions
+            ),
             _fetch_pr_reviews(repo, review_prs, bot, call, gh_workers),
         )
     with ThreadPoolExecutor(max_workers=2) as pool:
         missing_fut = pool.submit(
-            _fetch_missing_tickets, repo, prs, tickets, fields, call, gh_workers, allowed_cross_repos
+            _fetch_missing_tickets,
+            repo,
+            prs,
+            tickets,
+            fields,
+            call,
+            gh_workers,
+            allowed_cross_repos,
+            omissions,
         )
         reviews_fut = pool.submit(_fetch_pr_reviews, repo, review_prs, bot, call, gh_workers)
         try:
@@ -302,11 +341,28 @@ def collect_repo(
         )
     prs = [p for p in prs_raw if (p.get("headRefName") or "").startswith("loom/")]
     review_prs = _review_target_prs(prs, since, until)
+    omitted: list[dict] = []
     missing_tickets, reviews = _collect_tickets_and_reviews(
-        repo, prs, review_prs, tickets, fields, bot, _guarded, gh_workers, allowed_cross_repos=allowed
+        repo,
+        prs,
+        review_prs,
+        tickets,
+        fields,
+        bot,
+        _guarded,
+        gh_workers,
+        allowed_cross_repos=allowed,
+        omissions=omitted,
     )
     tickets.extend(missing_tickets)
-    return {"repo": repo, "private": private, "prs": prs, "tickets": tickets, "reviews": reviews}
+    return {
+        "repo": repo,
+        "private": private,
+        "prs": prs,
+        "tickets": tickets,
+        "reviews": reviews,
+        "omitted_cross_repo_tickets": omitted,
+    }
 
 
 def _validate_cli_slugs(ap: argparse.ArgumentParser, slugs: Iterable[str]) -> None:
@@ -421,6 +477,7 @@ def main(argv: list[str] | None = None) -> int:
                     "window": window,
                     "bot": bot,
                     "trusted_authors": sorted(commenter_filter) if commenter_filter is not None else None,
+                    "allowed_cross_repos": sorted(allowed_cross_repos),
                     "repos": repos,
                 },
                 indent=1,

@@ -47,8 +47,8 @@ One row per lane and model, over the window:
 |---|---|
 | tickets taken | distinct tickets the lane claimed in the window |
 | PRs | lane pull requests opened in the window |
-| merged, no fix round | of pull requests opened and merged in the window, how many needed no fix round |
-| fix rounds / merged | each `pushed fixes` on a pull request opened and merged in the window is one round |
+| merged, no fix round | of ticket-linked pull requests opened and merged in the window (`merged_with_ticket`), how many needed no fix round; unlinked merges (`merged_unlinked`) are counted in `merged` and shown separately |
+| fix rounds / merged | each `pushed fixes` on a ticket-linked pull request opened and merged in the window, divided by `merged_with_ticket` (`None` when `merged_with_ticket` is `0`) so omitted tickets do not deflate the rate |
 | failures | `Lane ... failed:` comments in the window, by class (below) |
 | claim to PR | median minutes from the lane's last claim to its `opened` comment |
 | findings / PR (high) | review-bot findings per pull request opened; high and critical in brackets |
@@ -103,11 +103,20 @@ uv run python lanes_collect.py --rescore results/collected-<date>.json --all-aut
 `--allow-cross-repo` (repeatable, `OWNER/NAME`) allowlists additional
 repositories for cross-repo ticket lookups. Missing referenced tickets are read
 only from repositories listed in `--repo` or `--allow-cross-repo`; references
-to unallowlisted repositories are skipped. When an allowlisted cross-repo or a
+to unallowlisted repositories are skipped with a count-only warning on `stderr`
+advising `--allow-cross-repo`. Fresh runs persist `allowed_cross_repos` and
+per-repo omission provenance (`unallowlisted`, `visibility_failed`,
+`fetch_failed`) in gitignored `results/collected-<date>.json` so `--rescore`
+reproduces the exact provenance. When an allowlisted cross-repo or a
 referenced cross-repo ticket cannot be loaded, the collector prints a warning
-to `stderr` and continues. Every `--repo` and `--allow-cross-repo` value must
-be a valid `owner/name` repository slug; invalid slugs are rejected. `--out`
-sets the scoreboard output path (default `results/scoreboard.json`).
+to `stderr` and continues. Published `results/scoreboard.json` records only
+aggregate omission counts in `dropped_cross_repo_tickets` (`total`,
+`unallowlisted`, `visibility_failed`, `fetch_failed`) and never names
+unallowlisted or private repositories; when `total` is non-zero, the rendered
+scoreboard appends a count-only omission note. Every `--repo` and
+`--allow-cross-repo` value must be a valid `owner/name` repository slug;
+invalid slugs are rejected. `--out` sets the scoreboard output path (default
+`results/scoreboard.json`).
 
 `--trusted-author` is the login the station posts as (repeatable). On a public
 repo anyone can write a comment that reads like a claim; on fresh runs,

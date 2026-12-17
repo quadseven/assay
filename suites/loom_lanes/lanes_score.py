@@ -54,6 +54,7 @@ SLOT_RE = re.compile(r"-[0-9]+$")
 
 UNKNOWN_MODEL = "unknown"
 HIGH = {"critical", "high"}
+OMISSION_REASONS = ("unallowlisted", "visibility_failed", "fetch_failed")
 
 # Failure classes, first match wins. Each pattern is a reason the lane runner
 # or the station actually writes; anything else is `other`, so a new reason
@@ -257,6 +258,8 @@ def _row(rows: dict, lane: str, model: str) -> dict:
             "tickets": set(),
             "prs_opened": 0,
             "merged": 0,
+            "merged_with_ticket": 0,
+            "merged_unlinked": 0,
             "merged_no_fix": 0,
             "fix_rounds_on_merged": 0,
             "failures": {},
@@ -372,10 +375,13 @@ def _add_pr(
     if merged_at and _in(merged_at, window):
         row["merged"] += 1
         if has_ticket:
+            row["merged_with_ticket"] += 1
             rounds = fix_rounds(events, ref)
             row["fix_rounds_on_merged"] += rounds
             if rounds == 0:
                 row["merged_no_fix"] += 1
+        else:
+            row["merged_unlinked"] += 1
     minutes = _claim_to_pr(events, ref, footer["lane"])
     if minutes is not None:
         row["claim_to_pr"].append(minutes)
@@ -391,6 +397,8 @@ def _result_rows(rows: dict) -> list[dict]:
     for (lane, model), row in sorted(rows.items()):
         opened = row["prs_opened"]
         merged = row["merged"]
+        merged_with_ticket = row["merged_with_ticket"]
+        merged_unlinked = row["merged_unlinked"]
         times = row["claim_to_pr"]
         out.append(
             {
@@ -399,8 +407,12 @@ def _result_rows(rows: dict) -> list[dict]:
                 "tickets_taken": len(row["tickets"]),
                 "prs_opened": opened,
                 "merged": merged,
+                "merged_with_ticket": merged_with_ticket,
+                "merged_unlinked": merged_unlinked,
                 "merged_no_fix": row["merged_no_fix"],
-                "fix_rounds_per_merged": round(row["fix_rounds_on_merged"] / merged, 2) if merged else None,
+                "fix_rounds_per_merged": (
+                    round(row["fix_rounds_on_merged"] / merged_with_ticket, 2) if merged_with_ticket else None
+                ),
                 "failures": dict(sorted(row["failures"].items())),
                 "median_minutes_claim_to_pr": round(statistics.median(times), 1) if times else None,
                 "findings_per_pr": round(row["findings"] / opened, 2) if opened else None,
@@ -429,6 +441,21 @@ def score(
     return _result_rows(rows)
 
 
+def _dropped_cross_repo_tickets(repos: list[dict]) -> dict[str, int]:
+    """Aggregate count-only cross-repo omission totals across repos."""
+    counts = {reason: 0 for reason in OMISSION_REASONS}
+    total = 0
+    for repo in repos:
+        for item in repo.get("omitted_cross_repo_tickets") or ():
+            if not isinstance(item, dict):
+                continue
+            reason = item.get("reason")
+            if reason in counts:
+                counts[reason] += 1
+                total += 1
+    return {"total": total, **counts}
+
+
 def publish(
     repos: list[dict], window: tuple[str, str], bot: str, measured: str, trusted: set[str] | None = None
 ) -> dict:
@@ -447,6 +474,7 @@ def publish(
             "public": sorted(r["repo"] for r in repos if not r["private"]),
             "private": sum(1 for r in repos if r["private"]),
         },
+        "dropped_cross_repo_tickets": _dropped_cross_repo_tickets(repos),
         "caveat": (
             "Measured from what Loom wrote on GitHub, not from a controlled run: lanes take "
             "different tickets, so a row compares a lane with its own workload, not with "
