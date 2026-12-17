@@ -230,13 +230,22 @@ def _minutes(start: str, end: str) -> float:
     return (b - a).total_seconds() / 60
 
 
-def _in(at: str, window: tuple[str, str]) -> bool:
+def in_window(at: str | None, start: str, end: str | None = None) -> bool:
+    """Return True when `at` parses as an ISO-8601 timestamp in `[start, end)` (or `>= start` when `end` is None)."""
     dt = _parse_ts(at)
-    start = _parse_ts(window[0])
-    end = _parse_ts(window[1])
-    if dt is None or start is None or end is None:
+    start_dt = _parse_ts(start)
+    if dt is None or start_dt is None:
         return False
-    return start <= dt < end
+    if end is None:
+        return dt >= start_dt
+    end_dt = _parse_ts(end)
+    if end_dt is None:
+        return False
+    return start_dt <= dt < end_dt
+
+
+def _in(at: str, window: tuple[str, str]) -> bool:
+    return in_window(at, window[0], window[1])
 
 
 def _row(rows: dict, lane: str, model: str) -> dict:

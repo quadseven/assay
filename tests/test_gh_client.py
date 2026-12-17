@@ -7,6 +7,7 @@ import json
 import subprocess
 import threading
 import time
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import gh_client
@@ -541,6 +542,9 @@ def test_prr_replay_concurrent_ordering_and_error_isolation():
 
 
 def _lanes_pr_list_response(repo: str) -> list[dict]:
+    now = datetime.now(UTC).replace(microsecond=0)
+    created_at = (now - timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    merged_at = (now - timedelta(hours=23)).strftime("%Y-%m-%dT%H:%M:%SZ")
     return [
         {
             "number": 1,
@@ -548,8 +552,8 @@ def _lanes_pr_list_response(repo: str) -> list[dict]:
             "headRefName": "loom/1-a",
             "body": f"Loom ticket {repo.replace('/', '.')}-5, lane codex, model m.",
             "state": "MERGED",
-            "createdAt": "2026-10-05T00:00:00Z",
-            "mergedAt": "2026-10-05T01:00:00Z",
+            "createdAt": created_at,
+            "mergedAt": merged_at,
             "url": f"https://github.com/{repo}/pull/1",
         },
         {
@@ -558,8 +562,8 @@ def _lanes_pr_list_response(repo: str) -> list[dict]:
             "headRefName": "loom/2-b",
             "body": f"Loom ticket {repo.replace('/', '.')}-6, lane codex, model m.",
             "state": "MERGED",
-            "createdAt": "2026-10-05T00:00:00Z",
-            "mergedAt": "2026-10-05T01:00:00Z",
+            "createdAt": created_at,
+            "mergedAt": merged_at,
             "url": f"https://github.com/{repo}/pull/2",
         },
     ]

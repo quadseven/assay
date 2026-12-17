@@ -163,6 +163,16 @@ def _fetch_missing_tickets(
     return [ticket for ticket in fetched if ticket is not None]
 
 
+def _review_target_prs(prs: list[dict], since: str, until: str | None = None) -> list[dict]:
+    """Return in-window PRs with a valid Loom footer whose reviews are consumed by scoring."""
+    return [
+        pr
+        for pr in prs
+        if lanes_score.in_window(pr.get("createdAt"), since, until)
+        and lanes_score.parse_footer(pr.get("body")) is not None
+    ]
+
+
 def _fetch_pr_reviews(
     repo: str,
     prs: list[dict],
@@ -170,14 +180,19 @@ def _fetch_pr_reviews(
     call,
     gh_workers: int,
 ) -> dict[str, list[dict]]:
+    jq_filter = (
+        f".[] | select(.user.login == {json.dumps(bot)}) "
+        "| {login: .user.login, body: .body, reply: .in_reply_to_id}"
+    )
+
     def _fetch_one(pr: dict) -> tuple[str, list[dict]]:
         out = call(
             gh,
             "api",
             "--paginate",
-            f"repos/{repo}/pulls/{pr['number']}/comments",
+            f"repos/{repo}/pulls/{pr['number']}/comments?per_page=100",
             "--jq",
-            ".[] | {login: .user.login, body: .body, reply: .in_reply_to_id}",
+            jq_filter,
         )
         items = [
             comment
@@ -192,6 +207,7 @@ def _fetch_pr_reviews(
 def _collect_tickets_and_reviews(
     repo: str,
     prs: list[dict],
+    review_prs: list[dict],
     tickets: list[dict],
     fields: str,
     bot: str,
@@ -202,13 +218,13 @@ def _collect_tickets_and_reviews(
     if gh_workers == 1:
         return (
             _fetch_missing_tickets(repo, prs, tickets, fields, call, gh_workers, allowed_cross_repos),
-            _fetch_pr_reviews(repo, prs, bot, call, gh_workers),
+            _fetch_pr_reviews(repo, review_prs, bot, call, gh_workers),
         )
     with ThreadPoolExecutor(max_workers=2) as pool:
         missing_fut = pool.submit(
             _fetch_missing_tickets, repo, prs, tickets, fields, call, gh_workers, allowed_cross_repos
         )
-        reviews_fut = pool.submit(_fetch_pr_reviews, repo, prs, bot, call, gh_workers)
+        reviews_fut = pool.submit(_fetch_pr_reviews, repo, review_prs, bot, call, gh_workers)
         try:
             return missing_fut.result(), reviews_fut.result()
         except BaseException:
@@ -222,6 +238,7 @@ def collect_repo(
     since: str,
     bot: str,
     *,
+    until: str | None = None,
     gh_workers: int = gh_client.DEFAULT_WORKERS,
     semaphore: threading.Semaphore | None = None,
     allowed_cross_repos: Iterable[str] | None = None,
@@ -284,8 +301,9 @@ def collect_repo(
             "results may be truncated — shorten --days or paginate"
         )
     prs = [p for p in prs_raw if (p.get("headRefName") or "").startswith("loom/")]
+    review_prs = _review_target_prs(prs, since, until)
     missing_tickets, reviews = _collect_tickets_and_reviews(
-        repo, prs, tickets, fields, bot, _guarded, gh_workers, allowed_cross_repos=allowed
+        repo, prs, review_prs, tickets, fields, bot, _guarded, gh_workers, allowed_cross_repos=allowed
     )
     tickets.extend(missing_tickets)
     return {"repo": repo, "private": private, "prs": prs, "tickets": tickets, "reviews": reviews}
@@ -387,6 +405,7 @@ def main(argv: list[str] | None = None) -> int:
                 r,
                 window[0],
                 bot,
+                until=window[1],
                 gh_workers=args.gh_workers,
                 semaphore=sem,
                 allowed_cross_repos=allowed_cross_repos,
