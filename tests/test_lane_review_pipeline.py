@@ -81,6 +81,7 @@ _STUBS = {
     "personas/code_reviewer/__init__.py": "",
     "personas/code_reviewer/dispatch.py": """
         from concurrent.futures import ThreadPoolExecutor
+        import os
         import types
         import httpx
         import llm_client
@@ -117,6 +118,7 @@ _STUBS = {
                 except httpx.ConnectError:
                     pass
             assert llm_client._load_openrouter_key() == ""
+            assert os.environ["AWS_ACCESS_KEY_ID"] == "replay"
             messages = [{"role": "user", "content": diff}]
             free = llm_client.BackendConfig(llm_client.Backend("free-pool"), "https://gw.invalid/free/v1", "f")
             if llm_client._call_backend(free, messages).status_code == 429:
@@ -198,6 +200,7 @@ def _replay(grug, tmp_path, corpus):
 
 
 def test_replay_is_isolated_and_scores_what_dispatch_published(grug, tmp_path):
+    orig_aws_key = os.environ.get("AWS_ACCESS_KEY_ID")
     verdicts, _cache = _replay(grug, tmp_path, [_fixture("a"), _fixture("b", "GOOD")])
     import llm_client
     from personas.code_reviewer import dispatch
@@ -208,7 +211,7 @@ def test_replay_is_isolated_and_scores_what_dispatch_published(grug, tmp_path):
     assert verdicts[0].blocked and verdicts[1].blocked
     # Replay never jumps the gateway queue ahead of live reviews.
     assert {h["X-Spark-Priority"] for h in llm_client.HEADERS} == {"batch"}
-    assert os.environ["AWS_ACCESS_KEY_ID"] == "replay"
+    assert os.environ.get("AWS_ACCESS_KEY_ID") == orig_aws_key
 
 
 def test_replay_reviews_keeps_the_published_findings_and_wall_time(grug, tmp_path):
@@ -352,12 +355,12 @@ def test_context_executor_cleans_up_reused_worker_thread():
 
 
 def test_review_detail_clears_current_run_on_return_and_error(grug, tmp_path):
-    lr_pipeline._prepare(grug, "https://gw.invalid")
     run_ok = lr_pipeline._Run(1, _fixture("ok"))
     run_err = lr_pipeline._Run(2, _fixture("err"))
     runs = {1: run_ok, 2: run_err}
 
     with (
+        lr_pipeline._prepared(grug, "https://gw.invalid"),
         lr_pipeline.ReplyCache(tmp_path / "replies.jsonl") as cache,
         lr_pipeline._patched("gw.invalid", runs, cache),
     ):
@@ -384,11 +387,11 @@ def test_review_detail_clears_current_run_on_return_and_error(grug, tmp_path):
 
 
 def test_patched_nested_executor_and_published_appends_are_thread_safe(grug, tmp_path):
-    lr_pipeline._prepare(grug, "https://gw.invalid")
     run = lr_pipeline._Run(1, _fixture("concurrent"))
     runs = {1: run}
 
     with (
+        lr_pipeline._prepared(grug, "https://gw.invalid"),
         lr_pipeline.ReplyCache(tmp_path / "replies.jsonl") as cache,
         lr_pipeline._patched("gw.invalid", runs, cache),
     ):
@@ -738,8 +741,8 @@ def test_reply_cache_digest_is_sensitive_to_model_and_sampling_config(grug, tmp_
 
 
 def test_seeded_deep_sampling_is_deterministic_across_worker_counts(grug, tmp_path):
-    lr_pipeline._prepare(grug, "https://gw.invalid")
-    from personas.code_reviewer import dispatch as cr
+    with lr_pipeline._prepared(grug, "https://gw.invalid"):
+        from personas.code_reviewer import dispatch as cr
 
     orig_dispatch = cr.dispatch_code_review
 
@@ -783,8 +786,8 @@ def test_review_normalizes_uppercase_and_enum_severities(grug, tmp_path):
         HIGH = "HIGH"
         CRITICAL = "CRITICAL"
 
-    lr_pipeline._prepare(grug, "https://gw.invalid")
-    from personas.code_reviewer import dispatch as cr
+    with lr_pipeline._prepared(grug, "https://gw.invalid"):
+        from personas.code_reviewer import dispatch as cr
 
     orig_dispatch = cr.dispatch_code_review
 
@@ -861,8 +864,8 @@ def test_lr_runner_seed_flag_defaults_to_zero_and_threads_to_pipeline(tmp_path, 
 
 
 def test_drive_uses_fixture_pr_number_and_falls_back_to_one_based_index(grug, tmp_path):
-    lr_pipeline._prepare(grug, "https://gw.invalid")
-    from personas.code_reviewer import dispatch as cr
+    with lr_pipeline._prepared(grug, "https://gw.invalid"):
+        from personas.code_reviewer import dispatch as cr
 
     orig_dispatch = cr.dispatch_code_review
     seen: dict[str, int] = {}
@@ -893,8 +896,8 @@ def test_drive_uses_fixture_pr_number_and_falls_back_to_one_based_index(grug, tm
 
 
 def test_duplicate_pr_numbers_are_isolated_under_concurrent_execution(grug, tmp_path):
-    lr_pipeline._prepare(grug, "https://gw.invalid")
-    from personas.code_reviewer import dispatch as cr
+    with lr_pipeline._prepared(grug, "https://gw.invalid"):
+        from personas.code_reviewer import dispatch as cr
 
     orig_dispatch = cr.dispatch_code_review
     barrier = threading.Barrier(2, timeout=5.0)
@@ -951,11 +954,11 @@ def test_duplicate_pr_numbers_are_isolated_under_concurrent_execution(grug, tmp_
 
 
 def test_fetch_diff_prefers_current_run_and_falls_back_to_run_of(grug, tmp_path):
-    lr_pipeline._prepare(grug, "https://gw.invalid")
     run_a = lr_pipeline._Run(1, {**_fixture("a"), "diff": "diff-a"})
     run_b = lr_pipeline._Run(1, {**_fixture("b"), "diff": "diff-b"})
 
     with (
+        lr_pipeline._prepared(grug, "https://gw.invalid"),
         lr_pipeline.ReplyCache(tmp_path / "replies.jsonl") as cache,
         lr_pipeline._patched("gw.invalid", {1: run_a}, cache),
     ):
@@ -975,3 +978,64 @@ def test_reply_cache_is_shared_from_tools_checkpoint():
     import checkpoint
 
     assert lr_pipeline.ReplyCache is checkpoint.ReplyCache
+
+
+def test_replay_pipeline_restores_environ_and_sys_path_on_normal_exit(grug, tmp_path, monkeypatch):
+    monkeypatch.setenv("AWS_PROFILE", "orig-profile")
+    monkeypatch.setenv("AWS_SESSION_TOKEN", "orig-token")
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "orig-key")
+    monkeypatch.setenv("GRUG_DATABASE_URL", "postgres://example.invalid/db")
+    monkeypatch.setenv("GRUG_CAVE_GATEWAY_URL", "https://orig.invalid")
+    monkeypatch.delenv("GRUG_REVIEW_BACKEND_PRIORITY", raising=False)
+
+    env_before = dict(os.environ)
+    path_before = list(sys.path)
+    shared = str(grug.resolve() / "services" / "_shared")
+
+    verdicts, _ = lr_pipeline.replay_pipeline(
+        grug, [_fixture("a")], gateway_url="https://gw.invalid", cache_dir=tmp_path / "c", workers=1
+    )
+
+    assert [v.error for v in verdicts] == [""]
+    assert dict(os.environ) == env_before
+    assert list(sys.path) == path_before
+    assert shared not in sys.path
+
+
+def test_replay_pipeline_restores_environ_and_sys_path_on_exception(grug, tmp_path, monkeypatch):
+    monkeypatch.setenv("AWS_PROFILE", "orig-profile")
+    monkeypatch.setenv("AWS_SESSION_TOKEN", "orig-token")
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "orig-key")
+    monkeypatch.setenv("GRUG_DATABASE_URL", "postgres://example.invalid/db")
+    monkeypatch.setenv("GRUG_CAVE_GATEWAY_URL", "https://orig.invalid")
+    monkeypatch.delenv("GRUG_REVIEW_BACKEND_PRIORITY", raising=False)
+
+    env_before = dict(os.environ)
+    path_before = list(sys.path)
+    shared = str(grug.resolve() / "services" / "_shared")
+    seen_during: dict[str, object] = {}
+
+    def exploding_corpus():
+        seen_during["aws_key"] = os.environ.get("AWS_ACCESS_KEY_ID")
+        seen_during["aws_profile"] = os.environ.get("AWS_PROFILE")
+        seen_during["database_url"] = os.environ.get("GRUG_DATABASE_URL")
+        seen_during["gateway_url"] = os.environ.get("GRUG_CAVE_GATEWAY_URL")
+        seen_during["shared_on_path"] = shared in sys.path
+        raise RuntimeError("corpus exploded")
+        yield  # pragma: no cover
+
+    with pytest.raises(RuntimeError, match="corpus exploded"):
+        lr_pipeline.replay_pipeline(
+            grug, exploding_corpus(), gateway_url="https://gw.invalid", cache_dir=tmp_path / "c", workers=1
+        )
+
+    assert seen_during == {
+        "aws_key": "replay",
+        "aws_profile": None,
+        "database_url": None,
+        "gateway_url": "https://gw.invalid",
+        "shared_on_path": True,
+    }
+    assert dict(os.environ) == env_before
+    assert list(sys.path) == path_before
+    assert shared not in sys.path

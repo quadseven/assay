@@ -284,23 +284,8 @@ def _lookup_run(runs: dict[int, _Run], number: int, lock: threading.Lock | None)
         return runs[number]
 
 
-@contextlib.contextmanager
-def _patched(
-    gateway_host: str,
-    runs: dict[int, _Run],
-    cache: ReplyCache,
-    *,
-    seed: int = 0,
-    runs_lock: threading.Lock | None = None,
-) -> Iterator[None]:
-    """Stand the fixtures in for GitHub, keep every other host offline, and
-    route model calls through the cache."""
-    import github_app_auth
+def _http_isolation_patches(gateway_host: str) -> list[tuple[object, str, object]]:
     import httpx
-    import llm_client
-    from adapters import install_store
-    from personas import review_publish
-    from personas.code_reviewer import dispatch as cr
 
     real_send = httpx.Client.send
 
@@ -309,8 +294,30 @@ def _patched(
             raise httpx.ConnectError(f"replay: {request.url.host} is offline", request=request)
         return real_send(self, request, *a, **k)
 
+    return [(httpx.Client, "send", guarded_send)]
+
+
+def _llm_cache_patches(cache: ReplyCache) -> list[tuple[object, str, object]]:
+    import llm_client
+
     cached_call = _make_cached_call(llm_client._call_backend, cache)
-    _seeded_random = _make_seeded_random(seed)
+    return [
+        (llm_client, "_call_backend", cached_call),
+        (llm_client, "_load_poolside_key", lambda: ""),
+        (llm_client, "_load_openrouter_key", lambda: ""),
+        (llm_client, "_load_opencode_go_key", lambda: ""),
+    ]
+
+
+def _github_and_store_patches(
+    runs: dict[int, _Run],
+    *,
+    runs_lock: threading.Lock | None = None,
+) -> list[tuple[object, str, object]]:
+    import github_app_auth
+    from adapters import install_store
+    from personas import review_publish
+    from personas.code_reviewer import dispatch as cr
 
     def run_of(number) -> _Run:
         return _lookup_run(runs, int(number), runs_lock)
@@ -340,12 +347,7 @@ def _patched(
             run.published.append(evaluation)
         return real_plan(evaluation, **k)
 
-    patches = [
-        (httpx.Client, "send", guarded_send),
-        (llm_client, "_call_backend", cached_call),
-        (llm_client, "_load_poolside_key", lambda: ""),
-        (llm_client, "_load_openrouter_key", lambda: ""),
-        (llm_client, "_load_opencode_go_key", lambda: ""),
+    return [
         (github_app_auth, "get_install_token", lambda *_a, **_k: "replay"),
         (cr, "with_install_token_retry", lambda _i, fn: fn("replay")),
         (review_publish, "with_install_token_retry", lambda _i, fn: fn("replay")),
@@ -359,18 +361,49 @@ def _patched(
         (cr, "ThreadPoolExecutor", _ContextThreadPoolExecutor),
         (install_store, "get_elder_last_reviewed", lambda **_k: None),
         (install_store, "put_elder_last_reviewed", lambda **_k: None),
-        *((random, name, _seeded_random(name)) for name in _RANDOM_METHODS),
+    ]
+
+
+def _random_patches(seed: int) -> list[tuple[object, str, object]]:
+    from personas.code_reviewer import dispatch as cr
+
+    seeded_random = _make_seeded_random(seed)
+    patches: list[tuple[object, str, object]] = [
+        (random, name, seeded_random(name)) for name in _RANDOM_METHODS
     ]
     if getattr(cr, "random", None) is random.random:
-        patches.append((cr, "random", _seeded_random("random")))
-    saved = [(obj, name, getattr(obj, name)) for obj, name, _ in patches]
-    try:
-        for obj, name, value in patches:
-            setattr(obj, name, value)
+        patches.append((cr, "random", seeded_random("random")))
+    return patches
+
+
+def _enter_patches(stack: contextlib.ExitStack, patches: Iterable[tuple[object, str, object]]) -> None:
+    for obj, name, value in patches:
+        prev = getattr(obj, name)
+        setattr(obj, name, value)
+        stack.callback(setattr, obj, name, prev)
+
+
+@contextlib.contextmanager
+def _patched(
+    gateway_host: str,
+    runs: dict[int, _Run],
+    cache: ReplyCache,
+    *,
+    seed: int = 0,
+    runs_lock: threading.Lock | None = None,
+) -> Iterator[None]:
+    """Stand the fixtures in for GitHub, keep every other host offline, and
+    route model calls through the cache."""
+    groups = (
+        _http_isolation_patches(gateway_host),
+        _llm_cache_patches(cache),
+        _github_and_store_patches(runs, runs_lock=runs_lock),
+        _random_patches(seed),
+    )
+    with contextlib.ExitStack() as stack:
+        for patches in groups:
+            _enter_patches(stack, patches)
         yield
-    finally:
-        for obj, name, value in saved:
-            setattr(obj, name, value)
 
 
 _CURRENT = threading.local()
@@ -457,18 +490,31 @@ def _review(run: _Run) -> lr_score.Verdict:
     )
 
 
-def _prepare(grug: Path, gateway_url: str) -> None:
-    os.environ.update(production_env(grug, gateway_url))
-    # No real cloud credential may be used, even by accident.
-    for var in ("AWS_PROFILE", "AWS_DEFAULT_PROFILE", "AWS_SESSION_TOKEN", "AWS_CONFIG_FILE"):
-        os.environ.pop(var, None)
-    os.environ.update(
-        {"AWS_ACCESS_KEY_ID": "replay", "AWS_SECRET_ACCESS_KEY": "replay", "AWS_DEFAULT_REGION": "us-east-1"}
-    )
-    os.environ.pop("GRUG_DATABASE_URL", None)
-    shared = str(grug.resolve() / "services" / "_shared")
-    if shared not in sys.path:
-        sys.path.insert(0, shared)
+@contextlib.contextmanager
+def _prepared(grug: Path, gateway_url: str) -> Iterator[None]:
+    saved_env = dict(os.environ)
+    saved_path = list(sys.path)
+    try:
+        os.environ.update(production_env(grug, gateway_url))
+        # No real cloud credential may be used, even by accident.
+        for var in ("AWS_PROFILE", "AWS_DEFAULT_PROFILE", "AWS_SESSION_TOKEN", "AWS_CONFIG_FILE"):
+            os.environ.pop(var, None)
+        os.environ.update(
+            {
+                "AWS_ACCESS_KEY_ID": "replay",
+                "AWS_SECRET_ACCESS_KEY": "replay",
+                "AWS_DEFAULT_REGION": "us-east-1",
+            }
+        )
+        os.environ.pop("GRUG_DATABASE_URL", None)
+        shared = str(grug.resolve() / "services" / "_shared")
+        if shared not in sys.path:
+            sys.path.insert(0, shared)
+        yield
+    finally:
+        os.environ.clear()
+        os.environ.update(saved_env)
+        sys.path[:] = saved_path
 
 
 def _drive(
@@ -480,11 +526,11 @@ def _drive(
     review,
     seed: int = 0,
 ):
-    _prepare(grug, gateway_url)
     runs: dict[int, _Run] = {}
     runs_lock = threading.Lock()
     host = urlparse(gateway_url).hostname or ""
     with (
+        _prepared(grug, gateway_url),
         ReplyCache(cache_dir / "replies.jsonl") as cache,
         _patched(host, runs, cache, seed=seed, runs_lock=runs_lock),
         ThreadPoolExecutor(max_workers=workers) as pool,
