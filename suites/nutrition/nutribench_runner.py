@@ -298,7 +298,8 @@ def _run_rows_bounded(
         return map_bounded(indexed, _eval_or_resume, max_workers=concurrency)
 
 
-def main() -> int:
+def _parse_args() -> tuple[argparse.ArgumentParser, argparse.Namespace]:
+    """Parse and validate CLI arguments for the base NutriBench runner."""
     p = argparse.ArgumentParser()
     p.add_argument("--model", default="llama3.2:3b")
     p.add_argument("--split", default="v2", choices=list(SPLIT_PATHS))
@@ -321,23 +322,108 @@ def main() -> int:
         "--no-think", dest="think", action="store_false", default=None, help="disable native thinking"
     )
     args = p.parse_args()
-
     if args.concurrency < 1:
         p.error("--concurrency must be >= 1")
     if args.output and not args.slice_file:
         p.error("--output requires --slice-file")
-    corpus = b""
+    return p, args
+
+
+def _load_inputs(
+    args: argparse.Namespace,
+    parser: argparse.ArgumentParser,
+) -> tuple[list[dict], bytes, str]:
+    """Load evaluation rows from --slice-file or a NutriBench parquet split."""
     if args.slice_file:
-        rows, corpus = _load_slice_file(args.slice_file, p)
-        source = f"slice-file={args.slice_file}"
-    else:
-        rows = load_split(args.split, args.max_rows)
-        source = f"split={args.split}"
+        rows, corpus = _load_slice_file(args.slice_file, parser)
+        return rows, corpus, f"slice-file={args.slice_file}"
+    return load_split(args.split, args.max_rows), b"", f"split={args.split}"
+
+
+def _record_and_print_row(
+    index: int,
+    total: int,
+    row: dict,
+    result: tuple[dict | None, float, str],
+    metrics: RunMetrics,
+    *,
+    responses: list[dict] | None = None,
+) -> None:
+    """Record one row's metrics and print its formatted progress line."""
+    parsed, elapsed, raw = result
+    if parsed is None:
+        if is_transport_error(raw):
+            metrics.record_error()
+            print(f"  {index:3d}/{total} HTTP-ERROR  {elapsed:5.1f}s  {raw[:80]}")
+            return
+        if responses is not None:
+            responses.append({"response": raw, "elapsed_s": elapsed})
+        metrics.record_parse_failure(elapsed)
+        print(f"  {index:3d}/{total} PARSE-FAIL  {elapsed:5.1f}s  {raw[:80]}")
+        return
+
+    if responses is not None:
+        responses.append({"response": raw, "elapsed_s": elapsed})
+    row_grade = grade_row(row, parsed, tol=TOLERANCE)
+    metrics.record_row(row_grade, elapsed)
+    line_status = [f"{axis[0]}={'ok' if row_grade.axes[axis].passed else 'X'}" for axis in AXES]
+    pred_energy = format_axis_value(row_grade.axes["energy"].predicted, ".0f")
+    pred_protein = format_axis_value(row_grade.axes["protein"].predicted, ".1f")
+    print(
+        f"  {index:3d}/{total} {' '.join(line_status)}  {elapsed:5.1f}s  "
+        f"| g={row['energy']:.0f} p={row['protein']:.1f} | pred g={pred_energy} p={pred_protein}"
+    )
+
+
+def _print_summary(model: str, target_label: object, metrics: RunMetrics) -> None:
+    """Print the formatted summary banner, pass rates, and latency stats."""
+    print()
+    print("=" * 60)
+    print(f"  RESULTS  --  {model} on {target_label}")
+    print("=" * 60)
+    print(f"  parse rate: {100 * metrics.parse_rate():.1f}%  ({metrics.parsed_rows}/{metrics.total_rows})")
+    for line in format_axis_summary_lines(metrics, tol=TOLERANCE):
+        print(line)
+    p95 = metrics.p95_latency()
+    mean_lat = metrics.mean_latency()
+    if p95 is not None and mean_lat is not None:
+        print(f"  p95 latency: {p95:.1f}s")
+        print(f"  mean latency: {mean_lat:.1f}s")
+    print()
+
+
+def _finalize_slice_output(
+    output: Path,
+    *,
+    model: str,
+    corpus: bytes,
+    responses: list[dict],
+    think: bool | None,
+    error_rows: int,
+) -> None:
+    """Write frozen slice responses unless transport errors occurred."""
+    if error_rows > 0:
+        print(
+            f"ERROR: refusing to write --output {output}: {error_rows} transport error(s) occurred",
+            file=sys.stderr,
+        )
+        return
+    _write_slice_output(
+        output,
+        model=model,
+        corpus=corpus,
+        responses=responses,
+        think=think,
+    )
+
+
+def main() -> int:
+    parser, args = _parse_args()
+    rows, corpus, source = _load_inputs(args, parser)
     print(f"\n=== NutriBench eval  --  model={args.model} {source} rows={len(rows)} ===\n")
 
     metrics = RunMetrics()
-    responses = []
-
+    responses: list[dict] | None = [] if args.output else None
     checkpoint_metadata = {
         "runner": "base",
         "model": args.model,
@@ -355,56 +441,19 @@ def main() -> int:
         checkpoint_path=args.checkpoint,
         checkpoint_metadata=checkpoint_metadata,
     )
-    for i, (row, (parsed, elapsed, raw)) in enumerate(zip(rows, results, strict=True)):
-        if parsed is None:
-            if is_transport_error(raw):
-                metrics.record_error()
-                print(f"  {i + 1:3d}/{len(rows)} HTTP-ERROR  {elapsed:5.1f}s  {raw[:80]}")
-            else:
-                if args.output:
-                    responses.append({"response": raw, "elapsed_s": elapsed})
-                metrics.record_parse_failure(elapsed)
-                print(f"  {i + 1:3d}/{len(rows)} PARSE-FAIL  {elapsed:5.1f}s  {raw[:80]}")
-            continue
-        if args.output:
-            responses.append({"response": raw, "elapsed_s": elapsed})
-        row_grade = grade_row(row, parsed, tol=TOLERANCE)
-        metrics.record_row(row_grade, elapsed)
-        line_status = [f"{axis[0]}={'ok' if row_grade.axes[axis].passed else 'X'}" for axis in AXES]
-        pred_energy = format_axis_value(row_grade.axes["energy"].predicted, ".0f")
-        pred_protein = format_axis_value(row_grade.axes["protein"].predicted, ".1f")
-        print(
-            f"  {i + 1:3d}/{len(rows)} {' '.join(line_status)}  {elapsed:5.1f}s  "
-            f"| g={row['energy']:.0f} p={row['protein']:.1f} | pred g={pred_energy} p={pred_protein}"
-        )
+    for i, (row, result) in enumerate(zip(rows, results, strict=True), start=1):
+        _record_and_print_row(i, len(rows), row, result, metrics, responses=responses)
 
-    print()
-    print("=" * 60)
-    print(f"  RESULTS  --  {args.model} on {args.slice_file or args.split}")
-    print("=" * 60)
-    print(f"  parse rate: {100 * metrics.parse_rate():.1f}%  ({metrics.parsed_rows}/{metrics.total_rows})")
-    for line in format_axis_summary_lines(metrics, tol=TOLERANCE):
-        print(line)
-    p95 = metrics.p95_latency()
-    mean_lat = metrics.mean_latency()
-    if p95 is not None and mean_lat is not None:
-        print(f"  p95 latency: {p95:.1f}s")
-        print(f"  mean latency: {mean_lat:.1f}s")
-    print()
-    if args.output:
-        if metrics.error_rows > 0:
-            print(
-                f"ERROR: refusing to write --output {args.output}: {metrics.error_rows} transport error(s) occurred",
-                file=sys.stderr,
-            )
-        else:
-            _write_slice_output(
-                args.output,
-                model=args.model,
-                corpus=corpus,
-                responses=responses,
-                think=args.think,
-            )
+    _print_summary(args.model, args.slice_file or args.split, metrics)
+    if args.output and responses is not None:
+        _finalize_slice_output(
+            args.output,
+            model=args.model,
+            corpus=corpus,
+            responses=responses,
+            think=args.think,
+            error_rows=metrics.error_rows,
+        )
     return 1 if metrics.error_rows > 0 else 0
 
 

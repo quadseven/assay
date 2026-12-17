@@ -1693,3 +1693,150 @@ def test_cloud_runner_checkpoint_metadata_mismatch_and_truncated_tail(monkeypatc
     assert cloud_runner.main() == 0
     assert seen_meals == ["meal 2"]
     assert "parse rate: 100.0%  (3/3)" in capsys.readouterr().out
+
+
+def test_has_all_axes_validates_required_keys():
+    """Verify _has_all_axes requires all four nutrition keys."""
+    assert cloud_runner._has_all_axes({"energy": 1, "protein": 2, "carb": 3, "fat": 4}) is True
+    assert cloud_runner._has_all_axes({"energy": 1, "protein": 2}) is False
+    assert cloud_runner._has_all_axes(None) is False
+
+
+def test_execute_cloud_call_builds_request_extracts_text_and_retries_transient(monkeypatch):
+    """Verify _execute_cloud_call retries transient 503 via httpx.MockTransport and extracts text."""
+    monkeypatch.setattr(core.time, "sleep", lambda _: None)
+    attempts = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            return httpx.Response(503, content=b"busy", request=request)
+        payload = {
+            "choices": [
+                {"message": {"content": '```json\n{"energy": 300, "protein": 25, "carb": 30, "fat": 8}\n```'}}
+            ]
+        }
+        return httpx.Response(200, json=payload, request=request)
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        text, elapsed = cloud_runner._execute_cloud_call(
+            http_client=client,
+            provider=core.PROVIDERS["openai"],
+            model="gpt-4o-mini",
+            api_key="example-auth",
+            system_prompt=cloud_runner.SYSTEM_PROMPT,
+            safe_meal="chicken salad",
+            enable_thinking=False,
+            retry_policy=core.RetryPolicy(
+                max_attempts=2, base_delay_s=0.01, max_delay_s=0.05, jitter_ratio=0.0
+            ),
+        )
+
+    assert attempts == 2
+    assert elapsed >= 0.0
+    assert text == '{"energy": 300, "protein": 25, "carb": 30, "fat": 8}'
+
+
+def test_annotate_cloud_span_formats_metadata_tags_and_truncation():
+    """Verify _annotate_cloud_span truncates long outputs and sets expected tags and metadata."""
+    captured: list[dict] = []
+
+    cloud_runner._annotate_cloud_span(
+        lambda **kwargs: captured.append(kwargs),
+        safe_meal="rice bowl",
+        provider=core.PROVIDERS["poolside"],
+        max_tokens=2500,
+        is_thinking=True,
+        ok=True,
+        raw_text="x" * 700,
+        elapsed=2.7,
+    )
+
+    assert len(captured) == 1
+    ann = captured[0]
+    assert ann["input_data"][0]["content"] == cloud_runner.SYSTEM_PROMPT[:200] + "..."
+    assert ann["input_data"][1] == {"role": "user", "content": "rice bowl"}
+    assert len(ann["output_data"][0]["content"]) == 500
+    assert ann["metadata"] == {
+        "temperature": 0,
+        "max_tokens": 2500,
+        "thinking_enabled": True,
+        "is_reasoning_model": True,
+    }
+    assert ann["tags"] == {
+        "eval": "nutribench",
+        "split": "v2",
+        "parse_ok": "true",
+        "elapsed_s_bucket": "2-3",
+    }
+
+
+def test_retry_cloud_generate_covers_success_partial_fallback_and_double_failure():
+    """Verify _retry_cloud_generate handles retry success, partial fallback, and double parse failure."""
+    provider = core.PROVIDERS["openai"]
+    annotations: list[dict] = []
+
+    def annotate(**kwargs):
+        annotations.append(kwargs)
+
+    # 1. Retry succeeds with complete JSON.
+    parsed, total_elapsed, raw = cloud_runner._retry_cloud_generate(
+        call_fn=lambda _prompt: ('{"energy": 400, "protein": 30, "carb": 40, "fat": 10}', 0.5),
+        annotate_fn=annotate,
+        provider=provider,
+        model="gpt-4o-mini",
+        first_parsed=None,
+        first_text="bad",
+        first_elapsed=1.0,
+    )
+    assert parsed == {"energy": 400, "protein": 30, "carb": 40, "fat": 10}
+    assert total_elapsed == pytest.approx(1.5)
+    assert annotations[-1]["ok"] is True
+
+    # 2. Retry parse fails, but partial first-attempt JSON is preserved.
+    parsed, total_elapsed, raw = cloud_runner._retry_cloud_generate(
+        call_fn=lambda _prompt: ("still not json", 0.4),
+        annotate_fn=annotate,
+        provider=provider,
+        model="gpt-4o-mini",
+        first_parsed={"energy": 250},
+        first_text='{"energy": 250}',
+        first_elapsed=1.0,
+    )
+    assert parsed == {"energy": 250}
+    assert raw == '{"energy": 250}'
+    assert total_elapsed == pytest.approx(1.4)
+    assert annotations[-1]["ok"] is False
+
+    # 3. Both initial and retry fail to parse.
+    parsed, total_elapsed, raw = cloud_runner._retry_cloud_generate(
+        call_fn=lambda _prompt: ("garbage", 0.3),
+        annotate_fn=annotate,
+        provider=provider,
+        model="gpt-4o-mini",
+        first_parsed=None,
+        first_text="bad",
+        first_elapsed=1.0,
+    )
+    assert parsed is None
+    assert raw == "parse_fail_after_retry: garbage"
+    assert total_elapsed == pytest.approx(1.3)
+    assert annotations[-1]["ok"] is False
+
+
+def test_format_think_label_and_print_cloud_summary(capsys):
+    """Verify _format_think_label and _print_cloud_summary render expected labels and stats."""
+    assert cloud_runner._format_think_label(core.PROVIDERS["openai"], enable_thinking=True) == "n/a"
+    assert cloud_runner._format_think_label(core.PROVIDERS["poolside"], enable_thinking=True) == "thinking"
+    assert cloud_runner._format_think_label(core.PROVIDERS["poolside"], enable_thinking=False) == "direct"
+
+    metrics = core.RunMetrics()
+    expected = {"energy": 400.0, "protein": 30.0, "carb": 40.0, "fat": 12.0}
+    metrics.record_row(core.grade_row(expected, expected), 1.2)
+    cloud_runner._print_cloud_summary("openai", "gpt-4o-mini", "v2", metrics)
+    out = capsys.readouterr().out
+    assert "RESULTS  --  openai/gpt-4o-mini on v2" in out
+    assert "parse rate: 100.0%  (1/1)" in out
+    assert "p95 latency: 1.2s" in out
+    assert "mean latency: 1.2s" in out
