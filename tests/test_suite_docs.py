@@ -382,10 +382,25 @@ def test_suite_scripts_ast_parity_with_readmes():
 
 def test_review_quality_readme_documents_runner_flags():
     readme = (ROOT / "suites" / "review_quality" / "README.md").read_text(encoding="utf-8")
-    expected_flags = ("--timeout", "--system-file", "--gh-workers", "--no-cache")
+    expected_flags = ("--timeout", "--system-file", "--gh-workers", "--no-cache", "--concurrency")
     missing = [flag for flag in expected_flags if flag not in readme]
     assert not missing, "suites/review_quality/README.md is missing rq_runner.py CLI flag(s): " + ", ".join(
         missing
+    )
+
+
+def test_review_quality_readme_documents_historical_replay_digests():
+    readme = (ROOT / "suites" / "review_quality" / "README.md").read_text(encoding="utf-8")
+    expected_tokens = (
+        "replay_digests.json",
+        "ReplayDigestError",
+        "rq_history.py",
+        "--allow-unverified",
+    )
+    missing = [token for token in expected_tokens if token not in readme]
+    assert not missing, (
+        "suites/review_quality/README.md is missing historical replay digest doc token(s): "
+        + ", ".join(missing)
     )
 
 
