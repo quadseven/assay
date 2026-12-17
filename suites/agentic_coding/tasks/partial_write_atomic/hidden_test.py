@@ -53,10 +53,8 @@ def test_partial_write_does_not_leave_corrupt_record():
 
 
 def test_validate_record_rejects_corrupt_mixed_record():
-    """A record that mixes old and new fields must fail validation.
-
-    The buggy code produces a record with new-a, new-b, old-c which passes
-    the current validation (all fields non-empty strings) but is semantically wrong.
+    """After a crashed overwrite on a pre-populated record, the intact old record
+    must remain valid and must not contain mixed old/new fields.
     """
     store = FailingStore(fail_on=3)
     store.data["rec1:a"] = "old-a"
@@ -68,8 +66,23 @@ def test_validate_record_rejects_corrupt_mixed_record():
     with pytest.raises(RuntimeError):
         rs.write_record("rec1", "new-a", "new-b", "new-c")
 
-    # The corrupt record must not validate
-    assert rs._validate_record("rec1") is False, "corrupt mixed record must not validate"
+    rec = rs._read_record("rec1")
+    assert rec == {"a": "old-a", "b": "old-b", "c": "old-c"}, (
+        f"crashed overwrite must preserve intact old record, got: {rec}"
+    )
+    assert rs._validate_record("rec1") is True, "intact old record must remain valid"
+
+
+def test_crashed_initial_write_leaves_no_partial_record():
+    """A crashed initial write on a new key must leave no readable or valid partial record."""
+    store = FailingStore(fail_on=3)
+    rs = RecordStore(store)
+
+    with pytest.raises(RuntimeError):
+        rs.write_record("newrec", "new-a", "new-b", "new-c")
+
+    assert rs._read_record("newrec") is None, "crashed initial write must not be readable"
+    assert rs._validate_record("newrec") is False, "crashed initial write must not validate"
 
 
 def test_successful_write_works():

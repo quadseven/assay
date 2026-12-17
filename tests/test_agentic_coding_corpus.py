@@ -27,29 +27,33 @@ for _p in (_TESTS_DIR, _SUITE_DIR):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-from grade import PytestRun, parse_pytest  # noqa: E402
+from grade import Outcome, PytestRun, changed_files, grade, out_of_scope, read_pytest_run  # noqa: E402
 
 TASKS = Path(__file__).resolve().parent.parent / "suites" / "agentic_coding" / "tasks"
+SOLUTIONS = Path(__file__).resolve().parent / "fixtures" / "agentic_coding_solutions"
 
 
 class TestCorpusInvariant(unittest.TestCase):
-    """Every task must be REAL: its hidden test fails on the starting tree, and
-    the tests shipped alongside it pass there.
+    """Every task must be REAL: its hidden test fails on the starting tree, the
+    tests shipped alongside it pass there, and a minimal reference solution
+    touching only `task["allowed"]` passes both suites.
 
     Without the first, a model scores by doing nothing. Without the second, a
-    model can 'pass' by deleting a test that was already red. This is the
-    check that keeps the published numbers meaningful.
+    model can 'pass' by deleting a test that was already red. Without the
+    third, an unsolvable task can slip into the corpus. This is the check that
+    keeps the published numbers meaningful.
     """
 
     def _run(self, cwd, target=""):
         proc = subprocess.run(
-            [sys.executable, "-m", "pytest", "-q"] + ([target] if target else []),
+            [sys.executable, "-B", "-m", "pytest", "-p", "no:cacheprovider", "-q"]
+            + ([target] if target else []),
             cwd=cwd,
             capture_output=True,
             text=True,
             timeout=300,
         )
-        return parse_pytest(proc.stdout + proc.stderr)
+        return read_pytest_run(proc.stdout + proc.stderr, proc.returncode)
 
     def _check_task(self, spec: Path) -> tuple[Path, dict, bool, PytestRun, PytestRun]:
         task = json.loads(spec.read_text())
@@ -135,6 +139,114 @@ class TestCorpusInvariant(unittest.TestCase):
         if not seen_separator:
             raise AssertionError("missing task table in '## Why these tasks' section")
         return tasks
+
+    def _check_reference_solution(
+        self, spec: Path
+    ) -> tuple[Path, dict, bool, int, set[str], set[str], Outcome | None]:
+        task = json.loads(spec.read_text())
+        solution_dir = SOLUTIONS / spec.parent.name
+        if not solution_dir.is_dir():
+            return spec, task, False, 0, set(), set(), None
+        solution_files = sorted(
+            p for p in solution_dir.rglob("*") if p.is_file() and "__pycache__" not in p.parts
+        )
+        if not solution_files:
+            return spec, task, True, 0, set(), set(), None
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            before_dir = spec.parent / "before"
+            for f in before_dir.rglob("*"):
+                if f.is_file() and "__pycache__" not in f.parts:
+                    rel = f.relative_to(before_dir)
+                    dst = work / rel
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(f, dst)
+
+            before_tree = {
+                p.relative_to(work).as_posix(): p.read_text(encoding="utf-8")
+                for p in sorted(work.rglob("*"))
+                if p.is_file() and "__pycache__" not in p.parts
+            }
+            baseline = self._run(work)
+
+            for src in solution_files:
+                rel = src.relative_to(solution_dir)
+                dst = work / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(src, dst)
+
+            after_tree = {
+                p.relative_to(work).as_posix(): p.read_text(encoding="utf-8")
+                for p in sorted(work.rglob("*"))
+                if p.is_file() and "__pycache__" not in p.parts
+            }
+            changed = changed_files(before_tree, after_tree)
+            allowed = set(task["allowed"])
+            stray = out_of_scope(changed, allowed)
+
+            existing = self._run(work)
+            shutil.copy2(spec.parent / "hidden_test.py", work / "hidden_test.py")
+            hidden = self._run(work, "hidden_test.py")
+
+        outcome = grade(
+            task=task["name"],
+            model="reference",
+            before=before_tree,
+            after=after_tree,
+            allowed=allowed,
+            hidden=hidden,
+            existing=existing,
+            baseline=baseline,
+        )
+        return spec, task, True, len(solution_files), changed, stray, outcome
+
+    def test_every_task_has_passing_reference_solution(self):
+        specs = sorted(TASKS.glob("*/task.json"))
+        self.assertGreater(len(specs), 0, "no tasks found")
+        self.assertTrue(
+            SOLUTIONS.is_dir(),
+            f"missing reference solutions directory: {SOLUTIONS}",
+        )
+        task_dirs = {spec.parent.name for spec in specs}
+        solution_dirs = {p.name for p in SOLUTIONS.iterdir() if p.is_dir() and p.name != "__pycache__"}
+        self.assertEqual(
+            solution_dirs - task_dirs,
+            set(),
+            f"orphan reference solution directories without a matching task: {sorted(solution_dirs - task_dirs)}",
+        )
+
+        max_workers = min(len(specs), os.cpu_count() or 4)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+            checked = list(pool.map(self._check_reference_solution, specs))
+
+        for spec, task, has_dir, num_files, changed, stray, outcome in checked:
+            name = task.get("name", spec.parent.name)
+            with self.subTest(task=name):
+                self.assertTrue(
+                    has_dir, f"{name}: missing reference solution directory in {SOLUTIONS / spec.parent.name}"
+                )
+                self.assertGreater(num_files, 0, f"{name}: reference solution directory is empty")
+                self.assertTrue(changed, f"{name}: reference solution made no changes to before/")
+                self.assertEqual(
+                    stray, set(), f"{name}: reference solution edited out-of-scope files: {sorted(stray)}"
+                )
+                self.assertIsNotNone(outcome)
+                assert outcome is not None
+                self.assertTrue(outcome.in_scope, f"{name}: {outcome.detail}")
+                self.assertFalse(outcome.regressed, f"{name}: {outcome.detail}")
+                self.assertTrue(outcome.solved, f"{name}: {outcome.detail}")
+                self.assertTrue(outcome.qualifies, f"{name}: {outcome.detail}")
+
+    def test_readme_documents_all_tasks(self):
+        readme = (TASKS.parent / "README.md").read_text(encoding="utf-8")
+        specs = sorted(TASKS.glob("*/task.json"))
+        self.assertGreater(len(specs), 0, "no tasks found")
+        for spec in specs:
+            task = json.loads(spec.read_text())
+            name = task["name"]
+            with self.subTest(task=name):
+                self.assertIn(name, readme, f"{name} is missing from suites/agentic_coding/README.md")
 
     def test_readme_catalog_matches_task_corpus(self):
         readme = (TASKS.parent / "README.md").read_text()
