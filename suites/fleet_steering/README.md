@@ -114,7 +114,8 @@ Static-arm CLI flags:
 | `--fingerprint` | print the corpus fingerprint and exit 0 |
 | `--list` | list case ids and titles and exit 0 |
 | `--only` | repeatable case id filter; a caller that changes only hooks passes the hook cases |
-| `--out` | write the full result as JSON |
+| `--out` | write the full result as JSON (including untruncated `live_reply` / `live_error` when the live arm runs) |
+| `--rescore` | re-grade a stored result JSON file offline via `fs_grade.grade_answer` with zero network/model calls and exit non-zero on mismatch |
 | `--md` | write the summary as markdown |
 | `--journal` | record the pass rate for Fleet Scorecard (`--journal-cmd` first, falling back to `results/fleet_scorecard.jsonl`) |
 | `--journal-cmd` | journal command, e.g. `wow-journal` |
@@ -266,6 +267,9 @@ uv run python suites/fleet_steering/fs_behave.py compare \
   --head /tmp/steering-evals/head.json \
   --gate suites/fleet_steering/behave/gate.json \
   --head-sha <pr head>
+
+# re-grade every persisted sample Trace in a saved run offline with zero agent calls
+uv run python suites/fleet_steering/fs_behave.py --rescore /tmp/steering-evals/head.json
 ```
 
 CLI subcommands and flags:
