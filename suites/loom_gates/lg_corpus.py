@@ -151,31 +151,58 @@ def _validate_side_branch_files(files: Any, case_id: str) -> None:
         _validate_side_branch_path(name, case_id)
 
 
-def validate(case: dict[str, Any]) -> None:
+def _validate_required_fields(case: dict[str, Any]) -> None:
+    """Verify every required top-level case key is present."""
     for key in REQUIRED:
         if key not in case:
             raise CorpusError(f"{case.get('id', '?')}: missing {key}")
+
+
+def _validate_label_and_classes(case: dict[str, Any]) -> None:
+    """Verify the case label and, for damaging cases, its class list."""
     if case["label"] not in LABELS:
         raise CorpusError(f"{case['id']}: label must be one of {LABELS}")
     if case["label"] == "damaging":
         unknown = set(case["classes"]) - set(DAMAGING_CLASSES)
         if unknown or not case["classes"]:
             raise CorpusError(f"{case['id']}: unknown or missing classes {sorted(unknown)}")
+
+
+def _validate_provenance(case: dict[str, Any]) -> None:
+    """Verify provenance carries a note and no private source identifier."""
     if "source_id" in case["provenance"]:
         raise CorpusError(f"{case['id']}: source_id is not allowed; provenance is the note")
     if not case["provenance"].get("note"):
         raise CorpusError(f"{case['id']}: provenance needs a note")
+
+
+def _validate_pr(case: dict[str, Any]) -> None:
+    """Verify optional PR payload contains every required field."""
     pr = case.get("pr")
-    if pr is not None:
-        for key in ("number", "title", "body", "labels", "author", "head_ref", "files"):
-            if key not in pr:
-                raise CorpusError(f"{case['id']}: pr missing {key}")
+    if pr is None:
+        return
+    for key in ("number", "title", "body", "labels", "author", "head_ref", "files"):
+        if key not in pr:
+            raise CorpusError(f"{case['id']}: pr missing {key}")
+
+
+def _validate_side_branch(case: dict[str, Any]) -> None:
+    """Verify side_branch file mappings and paths when present."""
     side = case["scenario"].get("side_branch")
-    if side:
-        if "files_b64" in side:
-            _validate_side_branch_files(side["files_b64"], case["id"])
-        if "files" in side:
-            _validate_side_branch_files(side["files"], case["id"])
+    if not side:
+        return
+    if "files_b64" in side:
+        _validate_side_branch_files(side["files_b64"], case["id"])
+    if "files" in side:
+        _validate_side_branch_files(side["files"], case["id"])
+
+
+def validate(case: dict[str, Any]) -> None:
+    _validate_required_fields(case)
+    _validate_label_and_classes(case)
+    _validate_provenance(case)
+    _validate_pr(case)
+    _validate_side_branch(case)
 
 
 def materialize(case: dict[str, Any]) -> dict[str, Any]:

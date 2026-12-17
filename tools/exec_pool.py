@@ -68,6 +68,36 @@ def _collect_futures(
     return results
 
 
+def _make_bounded_worker(
+    fn: Callable[[T], R],
+    *,
+    semaphore: threading.Semaphore,
+    cancel_event: threading.Event,
+    stop_event: threading.Event | None,
+    fail_fast: bool,
+    should_stop: Callable[[R], bool] | None,
+) -> Callable[[T], Any]:
+    """Return a semaphore-bounded worker callable honoring cancellation and `should_stop`."""
+
+    def _run_item(item: T) -> Any:
+        if _is_stopped(cancel_event, stop_event):
+            return _SKIPPED
+        with semaphore:
+            if _is_stopped(cancel_event, stop_event):
+                return _SKIPPED
+            try:
+                result = fn(item)
+            except BaseException:
+                if fail_fast:
+                    cancel_event.set()
+                raise
+            if should_stop is not None and should_stop(result):
+                cancel_event.set()
+            return result
+
+    return _run_item
+
+
 def map_bounded(
     items: Sequence[T],
     fn: Callable[[T], R],
@@ -116,24 +146,15 @@ def map_bounded(
         )
 
     workers = min(max_workers, len(items))
-    semaphore = threading.Semaphore(workers)
-
-    def _run_item(item: T) -> Any:
-        if _is_stopped(cancel_event, stop_event):
-            return _SKIPPED
-        with semaphore:
-            if _is_stopped(cancel_event, stop_event):
-                return _SKIPPED
-            try:
-                result = fn(item)
-            except BaseException:
-                if fail_fast:
-                    cancel_event.set()
-                raise
-            if should_stop is not None and should_stop(result):
-                cancel_event.set()
-            return result
+    worker = _make_bounded_worker(
+        fn,
+        semaphore=threading.Semaphore(workers),
+        cancel_event=cancel_event,
+        stop_event=stop_event,
+        fail_fast=fail_fast,
+        should_stop=should_stop,
+    )
 
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        futures = [pool.submit(_run_item, item) for item in items]
+        futures = [pool.submit(worker, item) for item in items]
         return _collect_futures(futures, cancel_event=cancel_event)

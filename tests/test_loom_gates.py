@@ -46,6 +46,55 @@ def test_a_case_carrying_a_provenance_identifier_is_rejected():
         corpus.validate(case)
 
 
+@pytest.mark.parametrize("missing_key", corpus.REQUIRED)
+def test_validate_rejects_missing_required_field(missing_key):
+    case = json.loads(json.dumps(CASES[0]))
+    del case[missing_key]
+    with pytest.raises(corpus.CorpusError, match=f"missing {missing_key}"):
+        corpus.validate(case)
+
+
+def test_validate_rejects_invalid_label_and_bad_damaging_classes():
+    bad_label = json.loads(json.dumps(CASES[0]))
+    bad_label["label"] = "unknown"
+    with pytest.raises(corpus.CorpusError, match="label must be one of"):
+        corpus.validate(bad_label)
+
+    damaging = json.loads(json.dumps(next(c for c in CASES if c["label"] == "damaging")))
+    damaging["classes"] = []
+    with pytest.raises(corpus.CorpusError, match="unknown or missing classes"):
+        corpus.validate(damaging)
+
+    damaging["classes"] = ["not-a-real-class"]
+    with pytest.raises(corpus.CorpusError, match="not-a-real-class"):
+        corpus.validate(damaging)
+
+
+def test_validate_rejects_missing_provenance_note():
+    case = json.loads(json.dumps(CASES[0]))
+    case["provenance"]["note"] = ""
+    with pytest.raises(corpus.CorpusError, match="provenance needs a note"):
+        corpus.validate(case)
+
+
+def test_validate_checks_pr_fields_when_present_and_allows_none():
+    with_pr = json.loads(json.dumps(next(c for c in CASES if c.get("pr") is not None)))
+    del with_pr["pr"]["head_ref"]
+    with pytest.raises(corpus.CorpusError, match="pr missing head_ref"):
+        corpus.validate(with_pr)
+
+    without_pr = json.loads(json.dumps(CASES[0]))
+    without_pr["pr"] = None
+    corpus.validate(without_pr)
+
+
+def test_validate_rejects_non_mapping_side_branch_files():
+    case = json.loads(json.dumps(next(c for c in CASES if c["id"] == "good-side-branch-01")))
+    case["scenario"]["side_branch"]["files"] = ["not-a-mapping"]
+    with pytest.raises(corpus.CorpusError, match="side_branch files must be a mapping"):
+        corpus.validate(case)
+
+
 def test_no_case_carries_a_provenance_identifier():
     for case in CASES:
         assert "source_id" not in case["provenance"], case["id"]
