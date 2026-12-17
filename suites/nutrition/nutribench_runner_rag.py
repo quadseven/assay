@@ -63,6 +63,8 @@ from nutribench_runner import (  # noqa: E402 -- must follow the sys.path insert
     NB_RESPONSE_SCHEMA,
     SPLIT_PATHS,
     _active_decoding_state,
+    _attach_corpus_freeze,
+    _check_corpus_or_exit,
     _DecodingState,
     _extract_ollama_reasoning,
     _post_json,
@@ -437,6 +439,12 @@ def _parse_args() -> argparse.Namespace:
         default=1,
         help="Maximum concurrent Ollama requests (default: 1)",
     )
+    p.add_argument(
+        "--allow-unfrozen",
+        action="store_true",
+        default=False,
+        help="Allow running when suites/nutrition/corpus.sha256 is missing or drifted (records frozen=false).",
+    )
     add_decoding_args(p)
     args = p.parse_args()
     if args.concurrency < 1:
@@ -554,6 +562,10 @@ def main() -> int:
     if args.rescore is not None:
         return rescore_artifact(args.rescore, expected_runner="rag")
 
+    corpus_verification = _check_corpus_or_exit(args.allow_unfrozen)
+    if corpus_verification is None:
+        return 2
+
     decoding_state = _DecodingState(decoding_config_from_args(args))
     initial_decoding = decoding_state.get()
     rows = load_split(args.split, args.max_rows)
@@ -608,26 +620,30 @@ def main() -> int:
 
     _print_rag_summary(args.model, args.split, metrics, candidate_counts)
     if args.output and evidence_rows is not None:
-        provenance = build_provenance(
-            suite="nutrition",
-            model=args.model,
-            decoding=decoding_state.get(),
-            endpoint_url=f"{OLLAMA_BASE_URL}/api/generate",
-            corpus_sha256=sha256_json(rows),
-            prompt_sha256=sha256_json(
-                {"prompt_template": build_rag_prompt("", ()), "schema": NB_RESPONSE_SCHEMA}
+        provenance = _attach_corpus_freeze(
+            build_provenance(
+                suite="nutrition",
+                model=args.model,
+                decoding=decoding_state.get(),
+                endpoint_url=f"{OLLAMA_BASE_URL}/api/generate",
+                corpus_sha256=sha256_json(rows),
+                prompt_sha256=sha256_json(
+                    {"prompt_template": build_rag_prompt("", ()), "schema": NB_RESPONSE_SCHEMA}
+                ),
+                runner_params={
+                    "runner": "rag",
+                    "split": args.split,
+                    "max_rows": args.max_rows,
+                    "concurrency": args.concurrency,
+                    "tolerance": TOLERANCE,
+                    "k_per_keyword": K_PER_KEYWORD,
+                    "max_candidates": MAX_CANDIDATES,
+                    "num_ctx": 8192,
+                    "num_predict": 200,
+                    "allow_unfrozen": bool(args.allow_unfrozen),
+                },
             ),
-            runner_params={
-                "runner": "rag",
-                "split": args.split,
-                "max_rows": args.max_rows,
-                "concurrency": args.concurrency,
-                "tolerance": TOLERANCE,
-                "k_per_keyword": K_PER_KEYWORD,
-                "max_candidates": MAX_CANDIDATES,
-                "num_ctx": 8192,
-                "num_predict": 200,
-            },
+            corpus_verification,
         )
         write_evidence_artifact(
             args.output,
@@ -640,6 +656,7 @@ def main() -> int:
                 "tolerance": TOLERANCE,
                 "k_per_keyword": K_PER_KEYWORD,
                 "max_candidates": MAX_CANDIDATES,
+                "frozen": corpus_verification.frozen,
             },
             rows=evidence_rows,
             summary=build_run_summary(metrics, candidate_counts=candidate_counts),

@@ -22,10 +22,10 @@ COMMITTED_FROZEN_CORPORA = (
     "pr_review",
     "lane_review",
     "agentic_coding",
+    "nutrition",
 )
 
 PENDING_CORPORA = (
-    "nutrition",
     "loom_lanes",
     "persona_chat",
     "spark_serving",

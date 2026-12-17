@@ -93,7 +93,9 @@ from nutribench_http import (  # noqa: E402 -- re-exported for backward compatib
 )
 from nutribench_runner import (  # noqa: E402 -- must follow the sys.path insert above
     SPLIT_PATHS,
+    _attach_corpus_freeze,
     _capture_call_evidence,
+    _check_corpus_or_exit,
     _DecodingState,
     _record_retry_event,
     _set_call_evidence,
@@ -772,6 +774,12 @@ def _parse_args() -> argparse.Namespace:
         default=None,
         help="JSONL checkpoint file for resuming interrupted runs",
     )
+    p.add_argument(
+        "--allow-unfrozen",
+        action="store_true",
+        default=False,
+        help="Allow running when suites/nutrition/corpus.sha256 is missing or drifted (records frozen=false).",
+    )
     add_decoding_args(p)
     args = p.parse_args()
     if args.concurrency < 1:
@@ -820,6 +828,10 @@ def main() -> int:
     args = _parse_args()
     if args.rescore is not None:
         return rescore_artifact(args.rescore, expected_runner="cloud")
+
+    corpus_verification = _check_corpus_or_exit(args.allow_unfrozen)
+    if corpus_verification is None:
+        return 2
 
     enable_thinking = not args.no_thinking
 
@@ -890,25 +902,29 @@ def main() -> int:
 
     _print_cloud_summary(provider.name, model, args.split, metrics)
     if args.output and evidence_rows is not None:
-        provenance = build_provenance(
-            suite="nutrition",
-            model=model,
-            decoding=decoding_state.get(),
-            endpoint_url=f"{provider.base_url.rstrip('/')}/chat/completions",
-            corpus_sha256=sha256_json(rows),
-            prompt_sha256=sha256_json(
-                {"system_prompt": SYSTEM_PROMPT, "strict_retry_prompt": STRICT_RETRY_PROMPT}
+        provenance = _attach_corpus_freeze(
+            build_provenance(
+                suite="nutrition",
+                model=model,
+                decoding=decoding_state.get(),
+                endpoint_url=f"{provider.base_url.rstrip('/')}/chat/completions",
+                corpus_sha256=sha256_json(rows),
+                prompt_sha256=sha256_json(
+                    {"system_prompt": SYSTEM_PROMPT, "strict_retry_prompt": STRICT_RETRY_PROMPT}
+                ),
+                runner_params={
+                    "runner": "cloud",
+                    "provider": provider.name,
+                    "split": args.split,
+                    "max_rows": args.max_rows,
+                    "concurrency": args.concurrency,
+                    "enable_thinking": enable_thinking,
+                    "max_tokens": select_cloud_max_tokens(provider, enable_thinking=enable_thinking),
+                    "tolerance": TOLERANCE,
+                    "allow_unfrozen": bool(args.allow_unfrozen),
+                },
             ),
-            runner_params={
-                "runner": "cloud",
-                "provider": provider.name,
-                "split": args.split,
-                "max_rows": args.max_rows,
-                "concurrency": args.concurrency,
-                "enable_thinking": enable_thinking,
-                "max_tokens": select_cloud_max_tokens(provider, enable_thinking=enable_thinking),
-                "tolerance": TOLERANCE,
-            },
+            corpus_verification,
         )
         write_evidence_artifact(
             args.output,
@@ -921,6 +937,7 @@ def main() -> int:
                 "max_rows": args.max_rows,
                 "enable_thinking": enable_thinking,
                 "tolerance": TOLERANCE,
+                "frozen": corpus_verification.frozen,
             },
             rows=evidence_rows,
             summary=build_run_summary(metrics),
