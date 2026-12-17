@@ -12,46 +12,30 @@ Only Python stdlib and `pytest` are used so `pyproject.toml` needs no new deps.
 from __future__ import annotations
 
 import re
-import tomllib
 from pathlib import Path
 
 import pytest
-
-ROOT = Path(__file__).resolve().parent.parent
+from _doc_guard import (
+    ROOT,
+    extract_sections,
+    load_pyproject_pythonpath,
+)
+from _doc_guard import (
+    discover_suite_dirs as _discover_suite_dirs_list,
+)
 
 _ROOT_README_ROW_RE = re.compile(r"^\|\s*\[`suites/([A-Za-z0-9_]+)/`\]\(suites/\1/\)\s*\|")
 _SUITES_README_ROW_RE = re.compile(r"^\|\s*\[`([A-Za-z0-9_]+)/`\]\(\1/(?:README\.md)?\)\s*\|")
 
 
 def _extract_section(markdown: str, heading: str) -> str:
-    """Return the body under `## <heading>`, ignoring fenced code blocks."""
-    lines: list[str] = []
-    in_section = False
-    fenced = False
-    for line in markdown.splitlines():
-        if line.startswith(("```", "~~~")):
-            fenced = not fenced
-        if not fenced and line.startswith("## "):
-            if in_section:
-                break
-            if line[3:].strip() == heading:
-                in_section = True
-            continue
-        if in_section:
-            lines.append(line)
-    return "\n".join(lines)
+    """Return the verbatim body under `## <heading>`, ignoring `## ` headings inside fenced code blocks."""
+    return extract_sections(markdown).get(heading, "")
 
 
 def discover_suite_dirs(root: Path = ROOT) -> set[str]:
     """Return the names of all suite directories under `suites/`."""
-    suites_dir = root / "suites"
-    if not suites_dir.is_dir():
-        return set()
-    return {
-        p.name
-        for p in suites_dir.iterdir()
-        if p.is_dir() and not p.name.startswith(".") and not p.name.startswith("__")
-    }
+    return set(_discover_suite_dirs_list(root))
 
 
 def suites_missing_readme(root: Path = ROOT) -> set[str]:
@@ -63,14 +47,24 @@ def suites_missing_readme(root: Path = ROOT) -> set[str]:
 
 def pyproject_suite_entries(root: Path = ROOT) -> set[str]:
     """Return top-level `suites/<name>` entries from `[tool.pytest.ini_options].pythonpath`."""
-    data = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
-    pythonpath = data.get("tool", {}).get("pytest", {}).get("ini_options", {}).get("pythonpath", [])
+    pythonpath = load_pyproject_pythonpath(root)
     suites: set[str] = set()
     for entry in pythonpath:
         parts = Path(entry).parts
         if len(parts) == 2 and parts[0] == "suites":
             suites.add(parts[1])
     return suites
+
+
+def pyproject_missing_nested_suite_entries(root: Path = ROOT) -> list[str]:
+    """Return nested `suites/<name>/...` pythonpath entries that do not exist as directories."""
+    missing: list[str] = []
+    for entry in load_pyproject_pythonpath(root):
+        parts = Path(entry).parts
+        if len(parts) > 2 and parts[0] == "suites":
+            if not (root / entry).is_dir():
+                missing.append(entry)
+    return sorted(missing)
 
 
 def root_readme_suites(root: Path = ROOT) -> set[str]:
@@ -120,6 +114,9 @@ def find_inventory_errors(root: Path = ROOT) -> list[str]:
             errors.append(f"Suites missing from {label}: {', '.join(missing)}")
         if extra:
             errors.append(f"Stale suites in {label} not found under suites/: {', '.join(extra)}")
+
+    for nested in pyproject_missing_nested_suite_entries(root):
+        errors.append(f"Nonexistent nested suites pythonpath directory in pyproject.toml: {nested}")
     return errors
 
 
@@ -139,11 +136,14 @@ def _write_synthetic_repo(
     suite_dirs: list[str],
     missing_readme_for: set[str] | None = None,
     pyproject_suites: list[str] | None = None,
+    nested_pypaths: list[str] | None = None,
+    create_nested_dirs: bool = True,
     root_readme_list: list[str] | None = None,
     suites_readme_list: list[str] | None = None,
 ) -> None:
     missing_readme_for = missing_readme_for or set()
     pyproject_suites = suite_dirs if pyproject_suites is None else pyproject_suites
+    nested_pypaths = ["suites/alpha/scripts"] if nested_pypaths is None else nested_pypaths
     root_readme_list = suite_dirs if root_readme_list is None else root_readme_list
     suites_readme_list = suite_dirs if suites_readme_list is None else suites_readme_list
 
@@ -154,7 +154,11 @@ def _write_synthetic_repo(
         if name not in missing_readme_for:
             (suite_dir / "README.md").write_text(f"# {name}\n", encoding="utf-8")
 
-    pypaths = [f"suites/{name}" for name in pyproject_suites] + ["suites/alpha/scripts", "tools"]
+    if create_nested_dirs:
+        for nested in nested_pypaths:
+            (root / nested).mkdir(parents=True, exist_ok=True)
+
+    pypaths = [f"suites/{name}" for name in pyproject_suites] + nested_pypaths + ["tools"]
     pypaths_toml = ", ".join(f'"{p}"' for p in pypaths)
     (root / "pyproject.toml").write_text(
         f"[tool.pytest.ini_options]\npythonpath = [{pypaths_toml}]\n",
@@ -219,3 +223,14 @@ def test_parity_fails_when_stale_suite_listed_in_inventory_source(
     _write_synthetic_repo(tmp_path, suite_dirs=["alpha"], **{extra_kwarg: ["alpha", "ghost"]})
     errors = find_inventory_errors(tmp_path)
     assert any(expected_label in err and "ghost" in err for err in errors), errors
+
+
+def test_parity_fails_when_nested_suite_pythonpath_does_not_exist(tmp_path: Path):
+    _write_synthetic_repo(
+        tmp_path,
+        suite_dirs=["alpha"],
+        nested_pypaths=["suites/alpha/nonexistent_scripts"],
+        create_nested_dirs=False,
+    )
+    errors = find_inventory_errors(tmp_path)
+    assert any("suites/alpha/nonexistent_scripts" in err for err in errors), errors

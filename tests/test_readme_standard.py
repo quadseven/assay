@@ -17,12 +17,25 @@ from __future__ import annotations
 import ast
 import json
 import re
-import shlex
 import tempfile
 import unittest
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
+from _doc_guard import (
+    EXCLUDED_CONFIG_ENV_VARS,
+    EXCLUDED_CONFIG_PATHS,
+    PUBLIC_REPOS,
+    ROOT,
+    contains_setting_token,
+    extract_literal_env_reads,
+    extract_provider_env_keys,
+    extract_required_cli_flags,
+    extract_sections,
+    iter_entrypoint_files,
+    iter_shell_commands,
+    parse_shell_block,
+)
+
 README = ROOT / "README.md"
 CI_YML = ROOT / ".github" / "workflows" / "ci.yml"
 
@@ -35,18 +48,6 @@ SECTIONS = (
     "Status",
     "Contributing",
 )
-
-# The public repositories the README may link to.
-PUBLIC_REPOS = {"assay", "infra-public"}
-
-# Non-user / internal environment variables excluded from the README config gate.
-# - LOOM_GATES_CONTAINER: internal guard set by the loom_gates container image (lg_guard.py).
-# - PATH: standard OS binary search path.
-EXCLUDED_CONFIG_ENV_VARS = frozenset({"LOOM_GATES_CONTAINER", "PATH"})
-
-# Internal container adapter scripts invoked by lg_replay.py inside the container,
-# not direct user entrypoints.
-EXCLUDED_CONFIG_PATHS = ("suites/loom_gates/adapters/",)
 
 # Optional (non-`required=True`) CLI flags documented in root README.md Configuration
 # that static AST required-flag traversal cannot infer automatically.
@@ -65,122 +66,22 @@ RUNTIME_OPTIONAL_FLAGS = (
     "--trials",
 )
 
-_PROVIDER_KEY_FIELDS = frozenset({"api_key_env", "key_env"})
-
 
 def _iter_entrypoint_files(root: Path = ROOT) -> list[Path]:
     """Return sorted Python files under suites/ and tools/, excluding internal adapters."""
-    files: list[Path] = []
-    for base in ("suites", "tools"):
-        base_dir = root / base
-        if not base_dir.is_dir():
-            continue
-        for path in sorted(base_dir.rglob("*.py")):
-            rel = path.relative_to(root).as_posix()
-            if any(rel.startswith(prefix) for prefix in EXCLUDED_CONFIG_PATHS):
-                continue
-            files.append(path)
-    return files
-
-
-def _is_os_environ(node: ast.AST) -> bool:
-    return (
-        isinstance(node, ast.Attribute)
-        and node.attr == "environ"
-        and isinstance(node.value, ast.Name)
-        and node.value.id == "os"
-    )
+    return iter_entrypoint_files(root, excluded_prefixes=EXCLUDED_CONFIG_PATHS)
 
 
 def _extract_literal_env_reads(tree: ast.AST) -> set[str]:
-    """Extract literal environment variable names read via os.environ or os.getenv."""
-    found: set[str] = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
-            # os.getenv("KEY", ...)
-            if (
-                node.func.attr == "getenv"
-                and isinstance(node.func.value, ast.Name)
-                and node.func.value.id == "os"
-                and node.args
-                and isinstance(node.args[0], ast.Constant)
-                and isinstance(node.args[0].value, str)
-            ):
-                found.add(node.args[0].value)
-            # os.environ.get("KEY", ...)
-            elif (
-                node.func.attr == "get"
-                and _is_os_environ(node.func.value)
-                and node.args
-                and isinstance(node.args[0], ast.Constant)
-                and isinstance(node.args[0].value, str)
-            ):
-                found.add(node.args[0].value)
-        # os.environ["KEY"] (read only, not assignment or del)
-        elif (
-            isinstance(node, ast.Subscript)
-            and isinstance(node.ctx, ast.Load)
-            and _is_os_environ(node.value)
-            and isinstance(node.slice, ast.Constant)
-            and isinstance(node.slice.value, str)
-        ):
-            found.add(node.slice.value)
-        # "KEY" in os.environ / "KEY" not in os.environ
-        elif (
-            isinstance(node, ast.Compare)
-            and isinstance(node.left, ast.Constant)
-            and isinstance(node.left.value, str)
-        ):
-            for op, comp in zip(node.ops, node.comparators, strict=True):
-                if isinstance(op, (ast.In, ast.NotIn)) and _is_os_environ(comp):
-                    found.add(node.left.value)
-    return found
+    return extract_literal_env_reads(tree)
 
 
 def _extract_required_cli_flags(tree: ast.AST) -> set[str]:
-    """Extract CLI flags from add_argument(..., required=True) calls."""
-    found: set[str] = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
-            if node.func.attr == "add_argument" and any(
-                kw.arg == "required" and isinstance(kw.value, ast.Constant) and kw.value.value is True
-                for kw in node.keywords
-            ):
-                flags = [
-                    arg.value
-                    for arg in node.args
-                    if isinstance(arg, ast.Constant)
-                    and isinstance(arg.value, str)
-                    and arg.value.startswith("-")
-                ]
-                if flags:
-                    long_flags = [f for f in flags if f.startswith("--")]
-                    found.add(long_flags[0] if long_flags else flags[0])
-    return found
+    return extract_required_cli_flags(tree)
 
 
 def _extract_provider_env_keys(tree: ast.AST) -> set[str]:
-    """Extract env var names from structured provider key tables (`api_key_env` / `key_env`)."""
-    found: set[str] = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Call):
-            for kw in node.keywords:
-                if (
-                    kw.arg in _PROVIDER_KEY_FIELDS
-                    and isinstance(kw.value, ast.Constant)
-                    and isinstance(kw.value.value, str)
-                ):
-                    found.add(kw.value.value)
-        elif isinstance(node, ast.Dict):
-            for key, value in zip(node.keys, node.values, strict=True):
-                if (
-                    isinstance(key, ast.Constant)
-                    and key.value in _PROVIDER_KEY_FIELDS
-                    and isinstance(value, ast.Constant)
-                    and isinstance(value.value, str)
-                ):
-                    found.add(value.value)
-    return found
+    return extract_provider_env_keys(tree)
 
 
 def _discover_config_settings(root: Path = ROOT) -> dict[str, list[str]]:
@@ -200,7 +101,35 @@ def _discover_config_settings(root: Path = ROOT) -> dict[str, list[str]]:
 def _find_missing_config_settings(config_body: str, root: Path = ROOT) -> list[tuple[str, list[str]]]:
     """Return sorted (setting, paths) pairs discovered in code but absent from config_body."""
     discovered = _discover_config_settings(root)
-    return [(setting, paths) for setting, paths in sorted(discovered.items()) if setting not in config_body]
+    return [
+        (setting, paths)
+        for setting, paths in sorted(discovered.items())
+        if not contains_setting_token(config_body, setting)
+    ]
+
+
+def _find_walkthrough_path_errors(readme_text: str, root: Path = ROOT) -> list[str]:
+    """Verify every Python script and `$EDITOR` path in the scoreboard walkthrough resolves."""
+    errors: list[str] = []
+    if "### Adding a model to the scoreboard" not in readme_text:
+        return ["Missing `### Adding a model to the scoreboard` section"]
+    section = readme_text.split("### Adding a model to the scoreboard", 1)[1]
+    match = re.search(r"```bash\n(.*?)```", section, re.S)
+    if not match:
+        return ["Missing bash block in `### Adding a model to the scoreboard`"]
+    block = match.group(1)
+
+    for cmd in iter_shell_commands(block, root=root):
+        if cmd.tokens and cmd.tokens[0] == "$EDITOR" and len(cmd.tokens) >= 2:
+            target = (cmd.cwd / cmd.tokens[1]).resolve()
+            if not target.is_file():
+                errors.append(f"Missing $EDITOR target `{cmd.tokens[1]}` from `{cmd.cwd}`: {cmd.raw_command}")
+
+    for inv in parse_shell_block(block, root / "README.md", 1, root=root):
+        if inv.script_arg is not None and (inv.script_path is None or not inv.script_path.is_file()):
+            errors.append(f"Missing walkthrough script `{inv.script_arg}` from `{inv.cwd}`: {inv.command}")
+
+    return errors
 
 
 def _find_ai_review_markers(root: Path = ROOT) -> list[tuple[str, int, str]]:
@@ -221,22 +150,8 @@ def _find_ai_review_markers(root: Path = ROOT) -> list[tuple[str, int, str]]:
 
 
 def _sections(text: str) -> dict[str, str]:
-    """Map each `## ` heading to the body under it, in file order.
-
-    Fenced code is skipped so a `## ` inside an example is not a heading.
-    """
-    out: dict[str, list[str]] = {}
-    current = None
-    fenced = False
-    for line in text.splitlines():
-        if line.startswith(("```", "~~~")):
-            fenced = not fenced
-        if not fenced and line.startswith("## "):
-            current = line[3:].strip()
-            out[current] = []
-        elif current is not None:
-            out[current].append(line)
-    return {k: "\n".join(v) for k, v in out.items()}
+    """Map each `## ` heading to the body under it, in file order."""
+    return extract_sections(text)
 
 
 class ReadmeStandardTest(unittest.TestCase):
@@ -296,8 +211,14 @@ class ReadmeStandardTest(unittest.TestCase):
         settings = sorted(set(_discover_config_settings(ROOT)) | set(RUNTIME_OPTIONAL_FLAGS))
         for setting in settings:
             with self.subTest(setting=setting):
-                self.assertIn(setting, body)
-                self.assertIn(setting, self._source_text())
+                self.assertTrue(
+                    contains_setting_token(body, setting),
+                    f"{setting!r} not matched at token boundary in README.md Configuration",
+                )
+                self.assertTrue(
+                    contains_setting_token(self._source_text(), setting),
+                    f"{setting!r} not matched at token boundary in suite/tool sources",
+                )
 
     def test_agentic_scope_agrees_with_catalog_and_measurements(self):
         count = len(list((ROOT / "suites/agentic_coding/tasks").glob("*/task.json")))
@@ -311,13 +232,11 @@ class ReadmeStandardTest(unittest.TestCase):
 
     def test_cloud_required_arguments_are_documented(self):
         source = ast.parse((ROOT / "suites/nutrition/nutribench_runner_cloud.py").read_text(encoding="utf-8"))
-        for call in ast.walk(source):
-            if isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute):
-                if call.func.attr == "add_argument" and any(
-                    key.arg == "required" and isinstance(key.value, ast.Constant) and key.value.value is True
-                    for key in call.keywords
-                ):
-                    self.assertIn(call.args[0].value, self.sections["Configuration"])
+        for flag in sorted(_extract_required_cli_flags(source)):
+            self.assertTrue(
+                contains_setting_token(self.sections["Configuration"], flag),
+                f"{flag!r} not matched at token boundary in README.md Configuration",
+            )
 
     def test_discovered_config_settings_are_documented(self):
         missing = _find_missing_config_settings(self.sections.get("Configuration", ""), ROOT)
@@ -365,15 +284,79 @@ class ReadmeStandardTest(unittest.TestCase):
             hits = _find_ai_review_markers(tmp_root)
             self.assertEqual(hits, [("README.md", 2, "<!-- AI-REVIEW test -->")])
 
+    def test_token_boundary_matching_rejects_prefix_and_suffix_collisions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_root = Path(tmp)
+            script = tmp_root / "suites" / "demo" / "demo_runner.py"
+            script.parent.mkdir(parents=True)
+            script.write_text(
+                "import argparse\n"
+                "ap = argparse.ArgumentParser()\n"
+                'ap.add_argument("--root", required=True)\n'
+                'ap.add_argument("--out", required=True)\n',
+                encoding="utf-8",
+            )
+            missing = _find_missing_config_settings("Use `--base-root` and `--out-dir`.", tmp_root)
+            self.assertEqual(
+                missing,
+                [
+                    ("--out", ["suites/demo/demo_runner.py"]),
+                    ("--root", ["suites/demo/demo_runner.py"]),
+                ],
+            )
+            self.assertEqual(
+                _find_missing_config_settings("Use `--root` and `--out`.", tmp_root),
+                [],
+            )
+
+    def test_extract_sections_preserves_fenced_blocks_and_ignores_fenced_headings(self):
+        md = (
+            "# Title\n\n"
+            "## How it works\n\n"
+            "```mermaid\n"
+            "graph LR\n"
+            "  A --> B\n"
+            "```\n\n"
+            "```bash\n"
+            "## Not a section heading\n"
+            "echo hi\n"
+            "```\n\n"
+            "After fence.\n\n"
+            "## Next\n\n"
+            "Next body.\n"
+        )
+        sections = extract_sections(md)
+        self.assertEqual(list(sections), ["How it works", "Next"])
+        body = sections["How it works"]
+        self.assertEqual(body.count("```mermaid"), 1)
+        self.assertIn("```bash\n## Not a section heading\necho hi\n```", body)
+        self.assertIn("After fence.", body)
+        self.assertEqual(sections["Next"].strip(), "Next body.")
+
     def test_scoreboard_walkthrough_paths_follow_its_directory_changes(self):
-        section = self.text.split("### Adding a model to the scoreboard", 1)[1]
-        block = re.search(r"```bash\n(.*?)```", section, re.S).group(1)
-        cwd = ROOT
-        for line in block.splitlines():
-            if line.startswith("cd "):
-                cwd = (cwd / shlex.split(line.rstrip(chr(92)))[1]).resolve()
-            elif line.startswith(("python3 ", "$EDITOR ")):
-                self.assertTrue((cwd / shlex.split(line.rstrip(chr(92)))[1]).is_file(), line)
+        errors = _find_walkthrough_path_errors(self.text, ROOT)
+        self.assertEqual(errors, [], "\n".join(errors))
+
+    def test_scoreboard_walkthrough_guard_catches_broken_uv_run_python_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_root = Path(tmp)
+            (tmp_root / "suites" / "demo" / "results").mkdir(parents=True)
+            (tmp_root / "suites" / "demo" / "results" / "scoreboard.json").write_text("{}", encoding="utf-8")
+            (tmp_root / "tools").mkdir(parents=True)
+            (tmp_root / "tools" / "scoreboard.py").write_text("", encoding="utf-8")
+            readme = (
+                "### Adding a model to the scoreboard\n\n"
+                "```bash\n"
+                "cd suites/demo\n"
+                "uv run python missing_runner.py --flag val\n"
+                "cd ../..\n"
+                "$EDITOR suites/demo/results/scoreboard.json\n"
+                "uv run python tools/scoreboard.py --write\n"
+                "```\n"
+            )
+            errors = _find_walkthrough_path_errors(readme, tmp_root)
+            self.assertEqual(len(errors), 1, errors)
+            self.assertIn("missing_runner.py", errors[0])
 
     def _source_text(self) -> str:
         if not hasattr(self, "_src"):

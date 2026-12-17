@@ -176,7 +176,8 @@ gitignored so downloaded parquet dumps are never committed):
   `food` split, ODbL, ~6.9GB): place the parquet dump at
   `suites/nutrition/data/food.parquet`, or set `OFF_PARQUET_PATH` to your local
   parquet path. Optionally set `OFF_INDEX_PATH` to override where `off_parquet.py`
-  stores its lazily built SQLite FTS5 trigram sidecar index.
+  stores its lazily built SQLite FTS5 trigram sidecar index, or set
+  `OFF_PARQUET_OPTIONAL=1` only to permit empty retrieval when the dump is absent.
 
 ```bash
 # From the repo root, once:
