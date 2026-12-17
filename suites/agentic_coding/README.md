@@ -47,16 +47,19 @@ benchmark has not been measured on the work it would actually be given here.
 | `vacuous_pass` | "All N criteria ticked" over **zero** criteria. Two independent guards on a real fleet passed an issue for exactly this reason, both green, both measuring an empty set. The only task here with no domain knowledge in the way. |
 | `two_error_paths` | The hardest invariant from an internal refactor PR. The shipped tests **pass on the broken code**, so a model that only runs them reports success. |
 | `partial_write_atomic` | Atomic multi-field write in `record_store.py`. A crash mid-write leaves a mixed old/new record that still passes validation unless written atomically via a version field or temp-key swap. |
-| `public_anchor_json_nan` | Public anchor for non-finite float sanitization in `serializer.py`. Python's `json.dumps` fails on IEEE 754 `NaN`/`Inf` from sensor readings; sanitize non-finite floats to `null` while leaving finite floats unchanged. |
+| `public_anchor_json_nan` | Public anchor for non-finite float sanitization in `serializer.py`. CPython's `json.dumps` defaults to `allow_nan=True` and emits non-standard `NaN`/`Infinity` tokens (or fails under `allow_nan=False`); sanitize non-finite floats to `null` while leaving finite floats unchanged. |
 | `stale_read_version` | Cache invalidation ordering in `cache.py`. Incrementing the version counter before writing the new value lets a concurrent reader fetch and cache stale data under the new version. |
 
 ## The corpus invariant
 
 `tests/test_agentic_coding_corpus.py` enforces, for every task, that the
-shipped tests pass on the starting tree and the hidden test **fails** on it.
-Without the first, a model can score by deleting an already-red test. Without
-the second, it can score by doing nothing. This is what keeps the published
-numbers meaningful, and it runs in CI.
+shipped tests pass on the starting tree, the hidden test **fails** on it, and
+the reference solution under `tests/fixtures/agentic_coding_solutions/` passes
+both suites without editing outside `task["allowed"]`. Without the first, a
+model can score by deleting an already-red test. Without the second, it can
+score by doing nothing. Without the third, an unsolvable task can slip into
+the corpus. This is what keeps the published numbers meaningful, and it runs
+in CI.
 
 ## Reproduce it
 

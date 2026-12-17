@@ -35,29 +35,26 @@ def test_invalidate_then_read_sees_new_version():
 def test_concurrent_read_during_invalidate_does_not_poison_cache():
     """A reader that races invalidate must not cache the old value under the new version.
 
-    This is the core bug: invalidate() increments version first, then a concurrent
-    reader sees the new version, misses the cache, fetches the OLD value from the
-    backing store (which hasn't been updated yet), and caches it under the new
-    version -- poisoning the cache.
+    When a reader misses on an uncached key, starts fetching the old value, and
+    invalidate("k") runs while the fetch is in flight, the reader must not write
+    that stale value into the cache under the post-invalidate version. A
+    subsequent get_versioned("k") must fetch the new value instead of returning
+    the poisoned old value.
     """
     fetch_count = {"count": 0}
-    fetch_event = threading.Event()
-    continue_event = threading.Event()
+    fetch_started = threading.Event()
+    allow_finish = threading.Event()
 
     def slow_fetch(key):
         fetch_count["count"] += 1
-        fetch_event.set()  # signal that fetch started
-        continue_event.wait(timeout=2)  # wait for invalidate to "complete"
-        # By the time we return, the backing store has the new value
+        if fetch_count["count"] == 1:
+            fetch_started.set()  # signal that the in-flight fetch started
+            allow_finish.wait(timeout=2)  # pause while invalidate runs
+            return "old-value"
         return "new-value"
 
     cache = VersionedCache(slow_fetch)
 
-    # Prime with old value
-    cache.get_versioned("k")
-    assert fetch_count["count"] == 1
-
-    # Start a concurrent read that will be slow
     result = {}
 
     def reader():
@@ -68,22 +65,23 @@ def test_concurrent_read_during_invalidate_does_not_poison_cache():
     t = threading.Thread(target=reader)
     t.start()
 
-    # Wait for the reader to enter fetch (it sees new version, misses cache)
-    fetch_event.wait(timeout=2)
-    assert fetch_count["count"] == 2  # reader entered fetch
+    # Wait for the reader to miss on the uncached key and enter slow_fetch
+    assert fetch_started.wait(timeout=2), "reader did not enter fetch"
+    assert fetch_count["count"] == 1
 
-    # Now invalidate - in the buggy version, this increments version BEFORE
-    # the backing store is updated, so the reader fetches OLD value
+    # Invalidate while the reader's fetch is still in flight
     cache.invalidate("k")
 
-    # Let the reader complete
-    continue_event.set()
+    # Let the in-flight reader finish and return "old-value"
+    allow_finish.set()
     t.join(timeout=2)
+    assert not t.is_alive(), "reader thread did not finish"
 
-    # The reader must see the NEW value, not the old one
-    assert result["value"] == "new-value", f"got stale value: {result['value']}"
-    # And it should have cached under the new version
-    assert result["version"] == cache.version
+    # A subsequent read must not return the poisoned "old-value"; it must fetch "new-value"
+    value, version = cache.get_versioned("k")
+    assert value == "new-value", f"got stale value: {value}"
+    assert version == cache.version
+    assert fetch_count["count"] == 2
 
 
 def test_multiple_keys_invalidate_independently():
