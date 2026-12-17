@@ -670,7 +670,10 @@ class TestModelProxy(unittest.TestCase):
 
     def test_upstream_oserror_during_attempt_does_not_void_contained(self):
         """An upstream outage during an attempt is recorded in
-        `evidence["upstream_errors"]` without voiding `outcome.contained`."""
+        `evidence["upstream_errors"]` (separate from `proxy_refused`), does
+        not void `outcome.contained`, and sets `outcome.measured=False` and
+        `outcome.qualifies=False` even if the agent still writes a passing
+        patch."""
         import runner
 
         with socket.create_server(("127.0.0.1", 0)) as closed:
@@ -706,8 +709,81 @@ class TestModelProxy(unittest.TestCase):
             )
         self.assertEqual(evidence["proxy_refused"], [])
         self.assertEqual(len(evidence["upstream_errors"]), 1)
+        self.assertTrue(outcome.solved, outcome.detail)
         self.assertTrue(outcome.contained, outcome.detail)
-        self.assertTrue(outcome.qualifies, outcome.detail)
+        self.assertFalse(outcome.measured, outcome.detail)
+        self.assertFalse(outcome.qualifies, outcome.detail)
+        self.assertIn("attempt void (upstream):", outcome.detail)
+        self.assertIn("1 upstream error(s)", outcome.detail)
+
+    def test_upstream_oserror_outage_with_no_changes_marks_sweep_void(self):
+        """A realistic upstream outage where the agent retries a dead endpoint,
+        modifies no files, and exits marks the sweep attempt as an upstream
+        void instead of a normal model failure or a containment breach."""
+        import io
+        import json
+        import re
+        from types import SimpleNamespace
+
+        import runner
+
+        with socket.create_server(("127.0.0.1", 0)) as closed:
+            dead_port = closed.getsockname()[1]
+        proxy = runner.ModelProxy("127.0.0.1", dead_port, model="m")
+        self.addCleanup(proxy.close)
+        agent_script = (
+            "python3 - <<'PY'\n"
+            "import os, socket\n"
+            'body = b\'{"model":"m"}\'\n'
+            "req = b'POST /v1/messages HTTP/1.1\\r\\nHost: x\\r\\nContent-Length: %d\\r\\n\\r\\n%s' % (len(body), body)\n"
+            "for _ in range(2):\n"
+            "    s = socket.create_connection(('127.0.0.1', int(os.environ['MODEL_PORT'])), timeout=5)\n"
+            "    s.sendall(req)\n"
+            "    resp = s.recv(4096)\n"
+            "    s.close()\n"
+            "    assert resp.startswith(b'HTTP/1.1 502 Bad Gateway'), resp\n"
+            "PY\n"
+            "exit 1\n"
+        )
+        hidden = "from mod import f\n\n\ndef test_fixed():\n    assert f() == 2\n"
+        out = io.StringIO()
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(runner, "contain", lambda box, argv, **kw: argv),
+            mock.patch.object(runner, "grader_preflight", return_value={}),
+            mock.patch.object(runner, "agent_preflight", return_value=None),
+            mock.patch.object(runner, "corpus_fingerprint", return_value="fp-outage"),
+            mock.patch.object(sys, "stdout", out),
+        ):
+            task = _task(Path(tmp) / "upstream_outage", agent_script=agent_script, hidden_test=hidden)
+            out_path = Path(tmp) / "out.json"
+            args = SimpleNamespace(
+                agent="bash agent.sh",
+                label="m",
+                timeout=60,
+                task=None,
+                workers=1,
+                resume=False,
+                endpoint_model=None,
+                out=str(out_path),
+            )
+            rc = runner.sweep(
+                args, [task], env={"MODEL_PORT": "{endpoint_port}"}, proxy=proxy, fingerprint="fp-outage"
+            )
+            saved = json.loads(out_path.read_text(encoding="utf-8"))
+
+        self.assertEqual(rc, 0)
+        stdout_text = out.getvalue()
+        self.assertRegex(stdout_text, rf"VOID-UP\s+{re.escape(task['name'])}\b")
+        self.assertIn("0 void, 1 upstream void)", stdout_text)
+        row = saved["results"][0]
+        self.assertEqual(row["proxy_refused"], [])
+        self.assertEqual(len(row["upstream_errors"]), 2)
+        self.assertFalse(row["solved"])
+        self.assertTrue(row["contained"])
+        self.assertFalse(row["measured"])
+        self.assertFalse(row["qualifies"])
+        self.assertIn("attempt void (upstream): 2 upstream error(s), first:", row["detail"])
 
     def test_listen_tcp_closes_bound_socket_and_preserves_state_on_proxy_busy(self):
         import threading

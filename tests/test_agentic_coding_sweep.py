@@ -600,6 +600,41 @@ class TestParallelWorkerSweepAndResume(unittest.TestCase):
             with self.subTest(mode=mode):
                 self._assert_fatal_abort_mode(mode)
 
+    def test_sweep_summary_distinguishes_containment_and_upstream_voids_and_defaults_measured(self):
+        import io
+
+        import runner
+
+        rows = [
+            # Older saved/resumed row lacking "measured" defaults to True.
+            {"qualifies": True, "solved": True, "in_scope": True, "regressed": False, "contained": True},
+            # Containment void (even if measured=False too, counted once under containment void).
+            {
+                "qualifies": False,
+                "solved": True,
+                "in_scope": True,
+                "regressed": False,
+                "contained": False,
+                "measured": False,
+            },
+            # Upstream outage void: contained=True, measured=False.
+            {
+                "qualifies": False,
+                "solved": False,
+                "in_scope": True,
+                "regressed": False,
+                "contained": True,
+                "measured": False,
+            },
+        ]
+        out = io.StringIO()
+        with mock.patch.object(sys, "stdout", out):
+            runner._print_sweep_summary("m", rows)
+        self.assertEqual(
+            out.getvalue().strip(),
+            "m: 1/3 qualify (2 solved, 0 out of scope, 0 regressed, 1 void, 1 upstream void)",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
