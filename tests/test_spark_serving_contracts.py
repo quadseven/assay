@@ -1359,3 +1359,142 @@ def test_probe_workers_cli_validation_and_forwarding(monkeypatch, capsys):
     assert rc == 0
     assert captured == {"workers": 3, "fail_fast": False}
     assert json.loads(capsys.readouterr().out)["qualifies"] is True
+
+
+def test_probe_checkpoint_writes_resumes_and_preserves_decode_and_order(monkeypatch, tmp_path):
+    """Verify --checkpoint skips completed trials on resume, retries transient errors, and runs decode."""
+    import probe
+
+    ckpt_path = tmp_path / "spark.checkpoint.jsonl"
+    first_contract_calls = 0
+
+    def fake_post_first(url, body, timeout=180.0, *, client=None):
+        nonlocal first_contract_calls
+        content = body["messages"][0]["content"]
+        if isinstance(content, list):
+            raise httpx.ConnectError("connection reset mid-run")
+        first_contract_calls += 1
+        return _passing_response(body, completion_tokens=20)
+
+    monkeypatch.setattr(probe, "_post", fake_post_first)
+    monkeypatch.setattr(probe, "_solid_png_data_uri", _stub_png_uri)
+
+    with pytest.raises(httpx.ConnectError):
+        probe.probe(
+            "http://example.invalid",
+            "m",
+            trials=2,
+            context_tokens=200,
+            fail_fast=True,
+            checkpoint=ckpt_path,
+        )
+    assert first_contract_calls == 4  # 2 json_object + 2 tool_calling completed before vision error
+
+    resume_contract_calls = 0
+    resume_decode_calls = 0
+
+    def fake_post_resume(url, body, timeout=180.0, *, client=None):
+        nonlocal resume_contract_calls, resume_decode_calls
+        content = body["messages"][0]["content"]
+        is_decode = (
+            "response_format" not in body
+            and "tools" not in body
+            and not isinstance(content, list)
+            and _extract_sentinel_from_prompt(content) is None
+        )
+        if is_decode:
+            resume_decode_calls += 1
+        else:
+            resume_contract_calls += 1
+        return _passing_response(body, completion_tokens=25)
+
+    monkeypatch.setattr(probe, "_post", fake_post_resume)
+    result = probe.probe(
+        "http://example.invalid",
+        "m",
+        trials=2,
+        context_tokens=200,
+        fail_fast=True,
+        checkpoint=ckpt_path,
+    )
+    assert resume_contract_calls == 4  # only vision (2) + context (2) ran on resume
+    assert resume_decode_calls == probe._DEFAULT_DECODE_SAMPLES
+    assert [c["name"] for c in result["contracts"]] == list(probe.ALL_CONTRACTS)
+    assert result["qualifies"] is True
+    assert result["timings"]["decode_tokens"] == 25
+
+
+def test_probe_checkpoint_concurrent_cli_mismatch_and_truncated_tail(monkeypatch, tmp_path, capsys):
+    """Verify CLI --checkpoint forwarding, concurrent resume, metadata mismatch, and truncated-tail recovery."""
+    import checkpoint as checkpoint_mod
+    import probe
+
+    ckpt_path = tmp_path / "spark_concurrent.checkpoint.jsonl"
+    contract_calls: list[str] = []
+
+    def fake_post(url, body, timeout=180.0, *, client=None):
+        content = body["messages"][0]["content"]
+        if "response_format" in body:
+            contract_calls.append("json_object")
+        elif "tools" in body:
+            contract_calls.append("tool_calling")
+        elif isinstance(content, list):
+            contract_calls.append("vision")
+        elif _extract_sentinel_from_prompt(content) is not None:
+            contract_calls.append("context")
+        return _passing_response(body, completion_tokens=12)
+
+    monkeypatch.setattr(probe, "_post", fake_post)
+    monkeypatch.setattr(probe, "_solid_png_data_uri", _stub_png_uri)
+
+    rc = probe.main(
+        [
+            "--url",
+            "http://example.invalid",
+            "--model",
+            "m",
+            "--trials",
+            "2",
+            "--context-tokens",
+            "200",
+            "--no-fail-fast",
+            "--workers",
+            "2",
+            "--checkpoint",
+            str(ckpt_path),
+        ]
+    )
+    assert rc == 0
+    first_out = json.loads(capsys.readouterr().out)
+    assert first_out["qualifies"] is True
+    assert len(contract_calls) == 8
+
+    # Metadata mismatch must fail with CheckpointError.
+    with pytest.raises(checkpoint_mod.CheckpointError, match="metadata mismatch"):
+        probe.probe(
+            "http://example.invalid",
+            "other-model",
+            trials=2,
+            context_tokens=200,
+            fail_fast=False,
+            workers=2,
+            checkpoint=ckpt_path,
+        )
+
+    # Simulate a truncated trailing line after dropping the final recorded trial.
+    lines = ckpt_path.read_text(encoding="utf-8").splitlines()
+    ckpt_path.write_text("\n".join(lines[:-1]) + '\n{"type":"item","key":"context:1"', encoding="utf-8")
+
+    contract_calls.clear()
+    resumed = probe.probe(
+        "http://example.invalid",
+        "m",
+        trials=2,
+        context_tokens=200,
+        fail_fast=False,
+        workers=2,
+        checkpoint=ckpt_path,
+    )
+    assert len(contract_calls) == 1
+    assert resumed["qualifies"] is True
+    assert [c["name"] for c in resumed["contracts"]] == list(probe.ALL_CONTRACTS)

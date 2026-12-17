@@ -48,7 +48,11 @@ import httpx
 _HERE = Path(__file__).resolve().parent
 if str(_HERE) not in sys.path:
     sys.path.insert(0, str(_HERE))
+_TOOLS = str(Path(__file__).resolve().parents[2] / "tools")
+if _TOOLS not in sys.path:
+    sys.path.insert(0, _TOOLS)
 
+from checkpoint import RunCheckpoint  # noqa: E402 -- must follow the sys.path insert above
 from nutribench_core import (  # noqa: E402 -- must follow the sys.path insert above
     AXES,
     DEFAULT_RETRY_POLICY,
@@ -380,6 +384,7 @@ def _iter_row_results(
     enable_thinking: bool,
     concurrency: int,
     client: httpx.Client,
+    checkpoint: RunCheckpoint | None = None,
 ) -> Iterator[tuple[dict | None, float, str]]:
     """Evaluate rows serially or via a bounded ThreadPoolExecutor in original row order."""
 
@@ -393,7 +398,24 @@ def _iter_row_results(
             client=client,
         )
 
-    return map_bounded_ordered(_eval_row, rows, concurrency=concurrency)
+    if checkpoint is None:
+        return map_bounded_ordered(_eval_row, rows, concurrency=concurrency)
+
+    indexed = list(enumerate(rows))
+
+    def _eval_or_resume(pair: tuple[int, dict]) -> tuple[dict | None, float, str]:
+        idx, row = pair
+        key = str(idx)
+        cached = checkpoint.get(key)
+        if isinstance(cached, dict) and "raw" in cached and "elapsed" in cached:
+            raw = str(cached["raw"])
+            return parse_json(raw), float(cached["elapsed"]), raw
+        parsed, elapsed, raw = _eval_row(row)
+        if not is_transport_error(raw):
+            checkpoint.record(key, {"raw": raw, "elapsed": elapsed})
+        return parsed, elapsed, raw
+
+    return map_bounded_ordered(_eval_or_resume, indexed, concurrency=concurrency)
 
 
 def _record_and_print_row(
@@ -439,6 +461,12 @@ def main() -> int:
         action="store_true",
         help="Disable hidden-CoT for reasoning models (Poolside `enable_thinking=False`)",
     )
+    p.add_argument(
+        "--checkpoint",
+        type=Path,
+        default=None,
+        help="JSONL checkpoint file for resuming interrupted runs",
+    )
     args = p.parse_args()
     if args.concurrency < 1:
         p.error("--concurrency must be >= 1")
@@ -470,8 +498,22 @@ def main() -> int:
         max_connections=max(100, args.concurrency),
         max_keepalive_connections=max(20, args.concurrency),
     )
+    checkpoint_metadata = {
+        "runner": "cloud",
+        "provider": provider.name,
+        "model": model,
+        "split": args.split,
+        "enable_thinking": enable_thinking,
+        "rows": len(rows),
+    }
 
-    with httpx.Client(limits=limits) as client:
+    with contextlib.ExitStack() as stack:
+        client = stack.enter_context(httpx.Client(limits=limits))
+        ckpt = (
+            stack.enter_context(RunCheckpoint(args.checkpoint, metadata=checkpoint_metadata))
+            if args.checkpoint is not None
+            else None
+        )
         results = _iter_row_results(
             rows,
             provider=provider,
@@ -480,6 +522,7 @@ def main() -> int:
             enable_thinking=enable_thinking,
             concurrency=args.concurrency,
             client=client,
+            checkpoint=ckpt,
         )
         for i, (row, result) in enumerate(zip(rows, results, strict=True), start=1):
             _record_and_print_row(i, len(rows), row, result, metrics)

@@ -34,6 +34,7 @@ import subprocess
 import sys
 from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -41,6 +42,12 @@ import fs_corpus
 import fs_engine
 import fs_grade
 import fs_paths
+
+_TOOLS = str(Path(__file__).resolve().parents[2] / "tools")
+if _TOOLS not in sys.path:
+    sys.path.insert(0, _TOOLS)
+
+from checkpoint import RunCheckpoint  # noqa: E402 -- must follow the sys.path insert above
 
 HERE = Path(__file__).resolve().parent
 DEFAULT_BASELINE = HERE / "baseline.json"
@@ -102,7 +109,13 @@ def _run_live_case(
     args: argparse.Namespace,
     key: str | None,
     transport: Callable[..., dict],
+    checkpoint: RunCheckpoint | None = None,
 ) -> tuple[str, list]:
+    case_id = case["id"]
+    if checkpoint is not None:
+        cached = checkpoint.get(case_id)
+        if isinstance(cached, dict) and isinstance(cached.get("reply"), str):
+            return case_id, fs_grade.grade_answer(case, cached["reply"])
     messages = fs_engine.build_messages(case, context_for(case, index))
     try:
         reply = fs_engine.complete(
@@ -115,10 +128,12 @@ def _run_live_case(
         )
     except Exception as exc:  # noqa: BLE001 - one bad reply must not hide the rest
         return (
-            case["id"],
+            case_id,
             [fs_grade.CheckResult("engine", False, f"engine call failed: {type(exc).__name__}: {exc}")],
         )
-    return case["id"], fs_grade.grade_answer(case, reply)
+    if checkpoint is not None:
+        checkpoint.record(case_id, {"reply": reply})
+    return case_id, fs_grade.grade_answer(case, reply)
 
 
 def run_live(
@@ -130,14 +145,28 @@ def run_live(
         return {}
     file_index = index if isinstance(index, fs_grade.FileIndex) else fs_grade.FileIndex(index)
     jobs = max(1, int(getattr(args, "jobs", 4)))
-    with fs_engine.HttpConnectionPool() as pool:
+    checkpoint_path = getattr(args, "checkpoint", None)
+    with ExitStack() as stack:
+        pool = stack.enter_context(fs_engine.HttpConnectionPool())
+        checkpoint: RunCheckpoint | None = None
+        if checkpoint_path is not None:
+            metadata = {
+                "suite": "fleet_steering",
+                "engine_url": args.engine_url,
+                "engine_model": args.engine_model,
+                "cases": [case["id"] for case in live_cases],
+            }
+            checkpoint = stack.enter_context(RunCheckpoint(checkpoint_path, metadata=metadata))
         if jobs == 1 or len(live_cases) == 1:
-            pairs = [_run_live_case(case, file_index, args, key, pool.post) for case in live_cases]
+            pairs = [
+                _run_live_case(case, file_index, args, key, pool.post, checkpoint=checkpoint)
+                for case in live_cases
+            ]
         else:
             workers = min(jobs, len(live_cases))
             with ThreadPoolExecutor(max_workers=workers) as executor:
                 futures = [
-                    executor.submit(_run_live_case, case, file_index, args, key, pool.post)
+                    executor.submit(_run_live_case, case, file_index, args, key, pool.post, checkpoint)
                     for case in live_cases
                 ]
                 pairs = [future.result() for future in futures]
@@ -257,6 +286,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         type=int,
         default=4,
         help="concurrent live-arm requests (default: 4; values below 1 clamp to 1)",
+    )
+    ap.add_argument(
+        "--checkpoint",
+        type=Path,
+        default=None,
+        help="JSONL checkpoint file for resuming interrupted live-arm runs",
     )
     return ap.parse_args(argv)
 

@@ -1232,3 +1232,95 @@ def test_readme_documents_fs_runner_cli_flags(monkeypatch):
     # Guard against false passes: removing a tracked flag must be detected.
     without_min_cases = re.sub(r"(?<![\w-])--min-cases(?![\w-])", "--removed", readme)
     assert "--min-cases" in _missing_runner_cli_docs(without_min_cases, flags)
+
+
+def test_run_live_checkpoint_writes_resumes_and_preserves_order_and_verdicts(tmp_path):
+    """Verify --checkpoint persists completed live cases, skips them on resume, and retries engine errors."""
+    cases = _synthetic_live_cases(4)
+    index = _index(_file("fleet", "RULES.md", "rule\n"))
+    ckpt_path = tmp_path / "fleet.checkpoint.jsonl"
+    seen_first: list[str] = []
+
+    def handler_first(prompt: str, _req_num: int):
+        seen_first.append(prompt)
+        if prompt == "prompt-02":
+            return 503, {"error": "overloaded"}, False, False
+        return 200, _reply_body(prompt.replace("prompt-", "answer-")), False, False
+
+    with _mock_keepalive_server(handler_first) as (_srv, url):
+        args = fs_runner.parse_args(
+            ["--engine-url", url, "--engine-model", "m", "--jobs", "2", "--checkpoint", str(ckpt_path)]
+        )
+        first_live = fs_runner.run_live(cases, index, args)
+
+    assert len(seen_first) == 4
+    assert first_live["case-02"][0].kind == "engine"
+    assert first_live["case-02"][0].ok is False
+    assert ckpt_path.exists()
+
+    seen_resume: list[str] = []
+
+    def handler_resume(prompt: str, _req_num: int):
+        seen_resume.append(prompt)
+        return 200, _reply_body(prompt.replace("prompt-", "answer-")), False, False
+
+    with _mock_keepalive_server(handler_resume) as (_srv, resume_url):
+        # Reuse the exact URL recorded in checkpoint metadata via a direct transport patch.
+        resume_args = fs_runner.parse_args(
+            ["--engine-url", url, "--engine-model", "m", "--jobs", "2", "--checkpoint", str(ckpt_path)]
+        )
+        with fs_engine.HttpConnectionPool() as pool:
+            orig_complete = fs_engine.complete
+
+            def redirected_complete(_u, model, messages, *, key=None, timeout=120, transport=None):
+                return orig_complete(
+                    resume_url, model, messages, key=key, timeout=timeout, transport=pool.post
+                )
+
+            mp = pytest.MonkeyPatch()
+            mp.setattr(fs_engine, "complete", redirected_complete)
+            try:
+                resumed_live = fs_runner.run_live(cases, index, resume_args)
+            finally:
+                mp.undo()
+
+    assert seen_resume == ["prompt-02"]
+    assert list(resumed_live.keys()) == [c["id"] for c in cases]
+    assert all(check.ok for checks in resumed_live.values() for check in checks)
+
+
+def test_run_live_checkpoint_metadata_mismatch_and_truncated_tail(tmp_path):
+    """Verify CheckpointError on metadata mismatch and crash-safe truncated-tail recovery."""
+    import checkpoint as checkpoint_mod
+
+    cases = _synthetic_live_cases(3)
+    index = _index(_file("fleet", "RULES.md", "rule\n"))
+    ckpt_path = tmp_path / "fleet.checkpoint.jsonl"
+    calls: list[str] = []
+
+    def handler(prompt: str, _req_num: int):
+        calls.append(prompt)
+        return 200, _reply_body(prompt.replace("prompt-", "answer-")), False, False
+
+    with _mock_keepalive_server(handler) as (_srv, url):
+        args = fs_runner.parse_args(
+            ["--engine-url", url, "--engine-model", "model-a", "--jobs", "1", "--checkpoint", str(ckpt_path)]
+        )
+        fs_runner.run_live(cases, index, args)
+        assert len(calls) == 3
+
+        bad_args = fs_runner.parse_args(
+            ["--engine-url", url, "--engine-model", "model-b", "--jobs", "1", "--checkpoint", str(ckpt_path)]
+        )
+        with pytest.raises(checkpoint_mod.CheckpointError, match="metadata mismatch"):
+            fs_runner.run_live(cases, index, bad_args)
+
+        # Drop the final item and append a truncated JSON tail to simulate a mid-write crash.
+        lines = ckpt_path.read_text(encoding="utf-8").splitlines()
+        ckpt_path.write_text("\n".join(lines[:-1]) + '\n{"type":"item","key":"case-02"', encoding="utf-8")
+
+        calls.clear()
+        resumed = fs_runner.run_live(cases, index, args)
+        assert calls == ["prompt-02"]
+        assert list(resumed.keys()) == [c["id"] for c in cases]
+        assert all(check.ok for checks in resumed.values() for check in checks)

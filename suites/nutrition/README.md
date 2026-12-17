@@ -212,7 +212,7 @@ OLLAMA_BASE_URL=http://localhost:11434 \
 
 # Cloud arm. Uses bounded concurrent requests (--concurrency defaults to 4;
 # pass --concurrency 1 for serial execution). Pass --no-thinking to disable
-# hidden-CoT on reasoning models.
+# hidden-CoT on reasoning models, and --checkpoint <path> to resume interrupted runs.
 POOLSIDE_API_KEY=<your Poolside API key> \
   uv run python nutribench_runner_cloud.py \
     --provider poolside --model poolside/laguna-xs.2 --split v2 --max-rows 30 \

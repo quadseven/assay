@@ -16,6 +16,7 @@ here on time alone.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import math
 import sys
@@ -32,6 +33,7 @@ if _TOOLS not in sys.path:
     sys.path.insert(0, _TOOLS)
 
 import exec_pool  # noqa: E402
+from checkpoint import RunCheckpoint  # noqa: E402
 from http_client import validate_http_url  # noqa: E402
 
 _DEFAULT_WORKERS = 1
@@ -230,6 +232,68 @@ def _run_prompt(
     }
 
 
+def _run_prompts(
+    selected_prompts: Sequence[str],
+    *,
+    url: str,
+    model: str,
+    timeout: float,
+    max_tokens: int,
+    max_chars: int,
+    workers: int,
+    fail_fast: bool,
+    checkpoint_path: Path | None = None,
+) -> list[dict]:
+    """Execute selected persona prompts with bounded workers and optional checkpoint resume."""
+    should_stop = (lambda entry: "error" in entry or not entry["qualifies"]) if fail_fast else None
+    checkpoint_metadata = {
+        "suite": "persona_chat",
+        "model": model,
+        "url": url,
+        "max_chars": max_chars,
+        "max_tokens": max_tokens,
+        "prompts": list(selected_prompts),
+    }
+    with contextlib.ExitStack() as stack:
+        client = stack.enter_context(httpx.Client())
+        ckpt = (
+            stack.enter_context(RunCheckpoint(checkpoint_path, metadata=checkpoint_metadata))
+            if checkpoint_path is not None
+            else None
+        )
+
+        def _eval_prompt(name: str) -> dict:
+            if ckpt is not None:
+                cached = ckpt.get(name)
+                if (
+                    isinstance(cached, dict)
+                    and cached.get("name") == name
+                    and "error" not in cached
+                    and "qualifies" in cached
+                ):
+                    return dict(cached)
+            entry = _run_prompt(
+                name,
+                url=url,
+                model=model,
+                timeout=timeout,
+                max_tokens=max_tokens,
+                max_chars=max_chars,
+                client=client,
+            )
+            if ckpt is not None and "error" not in entry:
+                ckpt.record(name, entry)
+            return entry
+
+        return exec_pool.map_bounded(
+            selected_prompts,
+            _eval_prompt,
+            max_workers=workers,
+            fail_fast=fail_fast,
+            should_stop=should_stop,
+        )
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--url", required=True)
@@ -266,6 +330,12 @@ def main(argv: list[str] | None = None) -> int:
         default=_DEFAULT_WORKERS,
         help="Maximum concurrent prompt requests (default: 1).",
     )
+    ap.add_argument(
+        "--checkpoint",
+        type=Path,
+        default=None,
+        help="JSONL checkpoint file for resuming interrupted runs.",
+    )
     args = ap.parse_args(argv)
     if not math.isfinite(args.timeout) or args.timeout <= 0:
         ap.error("--timeout must be a finite number > 0")
@@ -278,23 +348,17 @@ def main(argv: list[str] | None = None) -> int:
         except ValueError as e:
             ap.error(str(e))
 
-    should_stop = (lambda entry: "error" in entry or not entry["qualifies"]) if args.fail_fast else None
-    with httpx.Client() as client:
-        prompt_results = exec_pool.map_bounded(
-            selected_prompts,
-            lambda name: _run_prompt(
-                name,
-                url=args.url,
-                model=args.model,
-                timeout=args.timeout,
-                max_tokens=args.max_tokens,
-                max_chars=args.max_chars,
-                client=client,
-            ),
-            max_workers=args.workers,
-            fail_fast=args.fail_fast,
-            should_stop=should_stop,
-        )
+    prompt_results = _run_prompts(
+        selected_prompts,
+        url=args.url,
+        model=args.model,
+        timeout=args.timeout,
+        max_tokens=args.max_tokens,
+        max_chars=args.max_chars,
+        workers=args.workers,
+        fail_fast=args.fail_fast,
+        checkpoint_path=args.checkpoint,
+    )
 
     report: dict = {"model": args.model, "url": args.url, "prompts": prompt_results}
     report["summary"] = _build_summary(report["prompts"], selected_prompts)
