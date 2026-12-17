@@ -22,6 +22,7 @@ import sys
 import time
 import traceback
 import uuid
+from collections.abc import Sequence
 from pathlib import Path
 
 import httpx
@@ -38,6 +39,7 @@ import gh_client  # noqa: E402
 
 URL = "https://opencode.ai/zen/go/v1/chat/completions"
 TIMEOUT_S = 45.0
+CORPUS_VERSIONS = ("v1", "v2")
 SYSTEM = (
     'You review code diffs. Reply ONLY with JSON {"findings":[{"path":str,"line":int,"rule":str,'
     '"severity":"low|medium|high|critical","message":str}]}. Report real bugs; empty list only if there are none.'
@@ -135,9 +137,12 @@ async def run(
     cases: list[rq_corpus.Case],
     system: str = SYSTEM,
     warmup: bool = False,
+    corpus_version: str = "v1",
 ) -> list[dict]:
     if concurrency < 1:
         raise ValueError("concurrency must be >= 1")
+    if corpus_version not in CORPUS_VERSIONS:
+        raise ValueError(f"unknown corpus version: {corpus_version!r}")
     sem = asyncio.Semaphore(concurrency)
 
     async def one(name: str, case: rq_corpus.Case, rep: int) -> dict:
@@ -153,6 +158,7 @@ async def run(
             failure=out.get("failure"),
             locations=case.locations,
             whole_pr=case.whole_pr,
+            version=corpus_version,
         )
         cost = ((out.get("in_tok") or 0) * p_in + (out.get("out_tok") or 0) * p_out) / 1e6
         return {
@@ -161,6 +167,7 @@ async def run(
             "kind": case.kind,
             "size": case.size,
             "rep": rep,
+            "corpus_version": corpus_version,
             "status": g.status,
             "caught": g.caught,
             "fp": g.false_positives,
@@ -339,7 +346,72 @@ def chain_spec(rec: rq_recommend.Recommendation) -> list[dict]:
     return specs
 
 
-def report(rows: list[dict], chain_out: str = "") -> str:
+def load_corpus(corpus_version: str, sizes: Sequence[str]) -> list[rq_corpus.Case]:
+    """Build synthetic cases for `corpus_version`, verifying the v2 sidecar digest before filtering."""
+    if corpus_version not in CORPUS_VERSIONS:
+        raise ValueError(f"unknown corpus version: {corpus_version!r}")
+    if corpus_version == "v2":
+        full_cases = rq_corpus.build_corpus_v2()
+        rq_corpus.verify_v2_digest(full_cases)
+    else:
+        full_cases = rq_corpus.build_corpus()
+    return [c for c in full_cases if c.size in sizes]
+
+
+def load_rows(path: Path) -> list[dict]:
+    """Load stored run rows from a JSON array file or newline-delimited JSONL file."""
+    text = path.read_text(encoding="utf-8").strip()
+    if not text:
+        return []
+    try:
+        if text.startswith("["):
+            data = json.loads(text)
+            if not isinstance(data, list) or not all(isinstance(r, dict) for r in data):
+                raise SystemExit(f"--rows: expected a JSON array of row objects in {path}")
+            return data
+        rows = [json.loads(line) for line in text.splitlines() if line.strip()]
+    except ValueError as exc:
+        raise SystemExit(f"--rows: invalid JSON in {path}: {exc}") from exc
+    if not all(isinstance(r, dict) for r in rows):
+        raise SystemExit(f"--rows: expected JSON objects in {path}")
+    return rows
+
+
+def _row_version(row: dict) -> str | None:
+    """Extract the corpus version signal from one row, rejecting unknown or conflicting metadata."""
+    explicit = row.get("corpus_version")
+    if explicit is not None and explicit not in CORPUS_VERSIONS:
+        raise ValueError(f"unknown corpus_version in rows: {explicit!r}")
+    case_id = str(row.get("case") or "")
+    if case_id.startswith("v2-"):
+        inferred = "v2"
+    elif case_id and not case_id.startswith("hist-"):
+        inferred = "v1"
+    else:
+        inferred = None
+    if explicit is not None and inferred is not None and explicit != inferred:
+        raise ValueError(f"conflicting row metadata: corpus_version={explicit!r}, case={case_id!r}")
+    return explicit or inferred
+
+
+def infer_corpus_version(rows: Sequence[dict]) -> str:
+    """Infer `v1` or `v2` from stored rows, raising ValueError on mixed or conflicting versions."""
+    versions = {ver for row in rows if (ver := _row_version(row)) is not None}
+    if len(versions) > 1:
+        raise ValueError("mixed corpus versions in rows (v1 and v2); pass --corpus-version explicitly")
+    return next(iter(versions), "v1")
+
+
+def resolve_rows_version(rows: Sequence[dict], explicit_version: str | None = None) -> str:
+    """Resolve the policy version for `--rows`, inferring from rows unless explicitly forced."""
+    if explicit_version is not None:
+        if explicit_version not in CORPUS_VERSIONS:
+            raise ValueError(f"unknown corpus version: {explicit_version!r}")
+        return explicit_version
+    return infer_corpus_version(rows)
+
+
+def report(rows: list[dict], chain_out: str = "", policy: str = "v1") -> str:
     """The per-model table, then the recommended chain derived from it.
 
     With `chain_out`, the chain is also written there as JSON for a reviewer's
@@ -347,7 +419,7 @@ def report(rows: list[dict], chain_out: str = "") -> str:
     """
     summary = summarize(rows)
     try:
-        rec = rq_recommend.recommend(summary, free_models([s["model"] for s in summary]))
+        rec = rq_recommend.recommend(summary, free_models([s["model"] for s in summary]), policy=policy)
     except rq_recommend.NoChain as exc:
         return render(summary) + "\n" + f"no recommendation: {exc}\n"
     if chain_out:
@@ -374,6 +446,12 @@ def _args() -> argparse.Namespace:
         "with --models naming the served model ids. Such models are free, so no plan-share check applies.",
     )
     ap.add_argument("--timeout", type=float, default=TIMEOUT_S, help="hard per-call deadline in seconds")
+    ap.add_argument(
+        "--corpus-version",
+        choices=CORPUS_VERSIONS,
+        default=None,
+        help="corpus, grading, and recommendation version (default: v1; inferred from rows in --rows mode unless set)",
+    )
     ap.add_argument(
         "--sizes", default=",".join(rq_corpus.SIZES), help="comma list of corpus sizes to run (10k,40k)"
     )
@@ -439,8 +517,14 @@ def main() -> None:
     global URL, TIMEOUT_S
     args = _args()
     if args.rows:
-        print(report(json.loads(Path(args.rows).read_text()), args.chain_out))
+        rows = load_rows(Path(args.rows))
+        try:
+            policy = resolve_rows_version(rows, args.corpus_version)
+        except ValueError as exc:
+            raise SystemExit(f"--rows: {exc}") from exc
+        print(report(rows, args.chain_out, policy=policy))
         return
+    corpus_version = args.corpus_version or "v1"
     TIMEOUT_S = args.timeout
     names = [m.strip() for m in args.models.split(",") if m.strip()]
     if args.base_url:
@@ -449,14 +533,25 @@ def main() -> None:
             MODELS.setdefault(served, (served, {}, 0.0, 0.0, None))
     apply_prices(args.price)
     key = os.environ.get("OPENCODE_GO_API_KEY", "") if args.base_url else os.environ["OPENCODE_GO_API_KEY"]
-    sizes = args.sizes.split(",")
-    cases = [c for c in rq_corpus.build_corpus() if c.size in sizes]
+    sizes = [s.strip() for s in args.sizes.split(",") if s.strip()]
+    cases = load_corpus(corpus_version, sizes)
     if args.historical:
         cases += rq_history.load_cases(gh_workers=args.gh_workers, no_cache=args.no_cache)
     _check_plan(names, args.reps, cases, args.max_plan_share)
     system = Path(args.system_file).read_text() if args.system_file else SYSTEM
-    rows = asyncio.run(run(names, args.reps, args.concurrency, key, cases, system, warmup=args.warmup))
-    text = report(rows, args.chain_out)
+    rows = asyncio.run(
+        run(
+            names,
+            args.reps,
+            args.concurrency,
+            key,
+            cases,
+            system,
+            warmup=args.warmup,
+            corpus_version=corpus_version,
+        )
+    )
+    text = report(rows, args.chain_out, policy=corpus_version)
     print(text)
     if args.out:
         Path(args.out).mkdir(parents=True, exist_ok=True)
