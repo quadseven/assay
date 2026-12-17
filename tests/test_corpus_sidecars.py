@@ -32,6 +32,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import ac_corpus
+import corpus_freeze
 import corpus_hash
 import fs_behave
 import fs_corpus
@@ -52,10 +53,11 @@ class CorpusSpec:
     """Specification for one committed `corpus.sha256`-pinned corpus."""
 
     name: str
-    kind: str  # "file" | "dir" | "tree"
+    kind: str  # "file" | "files" | "dir" | "tree"
     target_rel: str
     sidecar_rel: str
     readme_entry: str
+    target_rels: tuple[str, ...] = ()
     pattern: str = "*.json"
     hex_length: int = corpus_hash.SHA256_HEX_LEN
     exclude_dirs: tuple[str, ...] = ()
@@ -112,6 +114,17 @@ CORPUS_SPECS: tuple[CorpusSpec, ...] = (
         exclude_dirs=tuple(sorted(ac_corpus.BYPRODUCT_DIRS)),
         exclude_files=tuple(sorted(ac_corpus.BYPRODUCT_FILES)),
     ),
+    CorpusSpec(
+        name="nutrition",
+        kind="files",
+        target_rel="suites/nutrition/eval_prompts_nutribench.csv",
+        target_rels=(
+            "suites/nutrition/eval_prompts_nutribench.csv",
+            "suites/nutrition/eval_prompts_realworld.csv",
+        ),
+        sidecar_rel="suites/nutrition/corpus.sha256",
+        readme_entry="suites/nutrition/",
+    ),
 )
 
 
@@ -120,6 +133,8 @@ def compute_spec_digest(spec: CorpusSpec, root: Path = ROOT) -> str:
     target = root / spec.target_rel
     if spec.kind == "file":
         return corpus_hash.hash_file(target)
+    if spec.kind == "files":
+        return corpus_freeze.hash_files(spec.target_rels, repo_root=root)
     if spec.kind == "dir":
         return corpus_hash.hash_directory(target, spec.pattern)
     if spec.kind == "tree":
@@ -203,6 +218,15 @@ def _copy_spec_to_temp(spec: CorpusSpec, dest_root: Path) -> Path:
         dst_target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(src_target, dst_target)
         return dst_target
+
+    if spec.kind == "files":
+        copied: list[Path] = []
+        for rel in spec.target_rels:
+            dst = dest_root / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(ROOT / rel, dst)
+            copied.append(dst)
+        return copied[0]
 
     shutil.copytree(src_target, dst_target)
     if spec.kind == "dir":

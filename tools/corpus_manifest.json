@@ -71,8 +71,8 @@
         "suites/nutrition/eval_prompts_realworld.csv"
       ],
       "sidecar": "suites/nutrition/corpus.sha256",
-      "status": "pending",
-      "description": "Committed CSV prompt slices for nutrition (sidecar pending)."
+      "status": "frozen",
+      "description": "Committed CSV prompt slices for nutrition."
     },
     {
       "name": "loom_lanes",

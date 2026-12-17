@@ -60,6 +60,8 @@ from nutribench_core import (  # noqa: E402 -- must follow the sys.path insert a
 from nutribench_runner import (  # noqa: E402 -- must follow the sys.path insert above
     SPLIT_PATHS,
     _active_decoding_state,
+    _attach_corpus_freeze,
+    _check_corpus_or_exit,
     _DecodingState,
     _extract_ollama_reasoning,
     _post_json,
@@ -201,6 +203,12 @@ def _parse_args() -> argparse.Namespace:
         help="Maximum concurrent Ollama requests (default: 1)",
     )
     p.add_argument("--show-reasoning", action="store_true", help="Print first 200 chars of reasoning per row")
+    p.add_argument(
+        "--allow-unfrozen",
+        action="store_true",
+        default=False,
+        help="Allow running when suites/nutrition/corpus.sha256 is missing or drifted (records frozen=false).",
+    )
     add_decoding_args(p)
     args = p.parse_args()
     if args.concurrency < 1:
@@ -329,6 +337,10 @@ def main() -> int:
     if args.rescore is not None:
         return rescore_artifact(args.rescore, expected_runner="cot")
 
+    corpus_verification = _check_corpus_or_exit(args.allow_unfrozen)
+    if corpus_verification is None:
+        return 2
+
     decoding_state = _DecodingState(decoding_config_from_args(args))
     initial_decoding = decoding_state.get()
     rows = _load_cot_inputs(args)
@@ -372,23 +384,29 @@ def main() -> int:
 
     _print_cot_summary(args.model, args.split, metrics, reasoning_tokens)
     if args.output and evidence_rows is not None:
-        provenance = build_provenance(
-            suite="nutrition",
-            model=args.model,
-            decoding=decoding_state.get(),
-            endpoint_url=f"{OLLAMA_BASE_URL}/api/generate",
-            corpus_sha256=sha256_json(rows),
-            prompt_sha256=sha256_json({"system_prompt": COT_SYSTEM_PROMPT, "schema": COT_RESPONSE_SCHEMA}),
-            runner_params={
-                "runner": "cot",
-                "split": args.split,
-                "max_rows": args.max_rows,
-                "concurrency": args.concurrency,
-                "show_reasoning": args.show_reasoning,
-                "tolerance": TOLERANCE,
-                "num_ctx": 4096,
-                "num_predict": 800,
-            },
+        provenance = _attach_corpus_freeze(
+            build_provenance(
+                suite="nutrition",
+                model=args.model,
+                decoding=decoding_state.get(),
+                endpoint_url=f"{OLLAMA_BASE_URL}/api/generate",
+                corpus_sha256=sha256_json(rows),
+                prompt_sha256=sha256_json(
+                    {"system_prompt": COT_SYSTEM_PROMPT, "schema": COT_RESPONSE_SCHEMA}
+                ),
+                runner_params={
+                    "runner": "cot",
+                    "split": args.split,
+                    "max_rows": args.max_rows,
+                    "concurrency": args.concurrency,
+                    "show_reasoning": args.show_reasoning,
+                    "tolerance": TOLERANCE,
+                    "num_ctx": 4096,
+                    "num_predict": 800,
+                    "allow_unfrozen": bool(args.allow_unfrozen),
+                },
+            ),
+            corpus_verification,
         )
         write_evidence_artifact(
             args.output,
@@ -399,6 +417,7 @@ def main() -> int:
                 "split": args.split,
                 "max_rows": args.max_rows,
                 "tolerance": TOLERANCE,
+                "frozen": corpus_verification.frozen,
             },
             rows=evidence_rows,
             summary=build_run_summary(metrics, reasoning_words=reasoning_tokens),

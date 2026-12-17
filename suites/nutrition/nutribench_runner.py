@@ -63,6 +63,7 @@ _TOOLS = str(Path(__file__).resolve().parents[2] / "tools")
 if _TOOLS not in sys.path:
     sys.path.insert(0, _TOOLS)
 
+import corpus_freeze  # noqa: E402 -- must follow the sys.path insert above
 from checkpoint import RunCheckpoint  # noqa: E402 -- must follow the sys.path insert above
 from exec_pool import map_bounded  # noqa: E402 -- must follow the sys.path insert above
 from http_client import post_json, validate_http_url  # noqa: E402 -- must follow the sys.path insert above
@@ -593,6 +594,40 @@ def _run_rows_bounded(
         return map_bounded(indexed, _eval_or_resume, max_workers=concurrency)
 
 
+def _verify_nutrition_corpus(
+    *,
+    allow_unfrozen: bool = False,
+    manifest_path: Path | None = None,
+    repo_root: Path | None = None,
+) -> corpus_freeze.VerificationResult:
+    """Verify the frozen nutrition corpus sidecar unless `--allow-unfrozen` is set."""
+    return corpus_freeze.verify_corpus(
+        "nutrition",
+        manifest_path=manifest_path,
+        repo_root=repo_root,
+        allow_unfrozen=allow_unfrozen,
+    )
+
+
+def _check_corpus_or_exit(allow_unfrozen: bool) -> corpus_freeze.VerificationResult | None:
+    """Verify the nutrition corpus before running; print error and return None on failure."""
+    try:
+        return _verify_nutrition_corpus(allow_unfrozen=allow_unfrozen)
+    except (corpus_freeze.CorpusFreezeError, corpus_freeze.ManifestError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return None
+
+
+def _attach_corpus_freeze(
+    provenance: dict[str, object],
+    verification: corpus_freeze.VerificationResult,
+) -> dict[str, object]:
+    """Record corpus freeze verification status on a provenance metadata dict."""
+    provenance["frozen"] = verification.frozen
+    provenance["corpus_freeze"] = verification.to_dict()
+    return provenance
+
+
 def _parse_args() -> tuple[argparse.ArgumentParser, argparse.Namespace]:
     """Parse and validate CLI arguments for the base NutriBench runner."""
     p = argparse.ArgumentParser()
@@ -625,6 +660,12 @@ def _parse_args() -> tuple[argparse.ArgumentParser, argparse.Namespace]:
     )
     p.add_argument(
         "--no-think", dest="think", action="store_false", default=None, help="disable native thinking"
+    )
+    p.add_argument(
+        "--allow-unfrozen",
+        action="store_true",
+        default=False,
+        help="Allow running when suites/nutrition/corpus.sha256 is missing or drifted (records frozen=false).",
     )
     add_decoding_args(p)
     args = p.parse_args()
@@ -770,12 +811,88 @@ def _finalize_slice_output(
     )
 
 
+def _write_base_output(
+    args: argparse.Namespace,
+    *,
+    corpus: bytes,
+    rows: list[dict],
+    source: str,
+    responses: list[dict] | None,
+    evidence_rows: list[dict[str, object]] | None,
+    metrics: RunMetrics,
+    decoding: DecodingConfig,
+    corpus_verification: corpus_freeze.VerificationResult,
+) -> None:
+    """Persist base-runner slice or evidence output with provenance and freeze status."""
+    runner_params: dict[str, object] = {
+        "runner": "base",
+        "concurrency": args.concurrency,
+        "tolerance": TOLERANCE,
+        "num_ctx": 2048,
+        "num_predict": 200,
+        "allow_unfrozen": bool(args.allow_unfrozen),
+    }
+    if args.slice_file:
+        runner_params["slice_file"] = str(args.slice_file)
+    else:
+        runner_params["split"] = args.split
+        runner_params["max_rows"] = args.max_rows
+    if args.think is not None:
+        runner_params["think"] = args.think
+    provenance = _attach_corpus_freeze(
+        build_provenance(
+            suite="nutrition",
+            model=args.model,
+            decoding=decoding,
+            endpoint_url=f"{OLLAMA_BASE_URL}/api/generate",
+            corpus_sha256=sha256_bytes(corpus) if args.slice_file else sha256_json(rows),
+            prompt_sha256=sha256_json({"system_prompt": SYSTEM_PROMPT, "schema": NB_RESPONSE_SCHEMA}),
+            runner_params=runner_params,
+        ),
+        corpus_verification,
+    )
+    if responses is not None:
+        _finalize_slice_output(
+            args.output,
+            model=args.model,
+            corpus=corpus,
+            responses=responses,
+            think=args.think,
+            error_rows=metrics.error_rows,
+            provenance=provenance,
+        )
+        return
+    if evidence_rows is not None:
+        run_config: dict[str, object] = {
+            "split": args.split,
+            "max_rows": args.max_rows,
+            "tolerance": TOLERANCE,
+            "frozen": corpus_verification.frozen,
+        }
+        if args.think is not None:
+            run_config["think"] = args.think
+        write_evidence_artifact(
+            args.output,
+            runner_name="base",
+            model=args.model,
+            source=source,
+            run_config=run_config,
+            rows=evidence_rows,
+            summary=build_run_summary(metrics),
+            provenance=provenance,
+        )
+
+
 def main() -> int:
     parser, args = _parse_args()
     if args.rescore is not None:
         if args.slice_file is not None:
             return _rescore_legacy_slice(args.rescore, args.slice_file, parser)
         return rescore_artifact(args.rescore, expected_runner="base")
+
+    corpus_verification = _check_corpus_or_exit(args.allow_unfrozen)
+    if corpus_verification is None:
+        return 2
 
     decoding_state = _DecodingState(decoding_config_from_args(args))
     initial_decoding = decoding_state.get()
@@ -821,57 +938,17 @@ def main() -> int:
 
     _print_summary(args.model, args.slice_file or args.split, metrics)
     if args.output:
-        runner_params: dict[str, object] = {
-            "runner": "base",
-            "concurrency": args.concurrency,
-            "tolerance": TOLERANCE,
-            "num_ctx": 2048,
-            "num_predict": 200,
-        }
-        if args.slice_file:
-            runner_params["slice_file"] = str(args.slice_file)
-        else:
-            runner_params["split"] = args.split
-            runner_params["max_rows"] = args.max_rows
-        if args.think is not None:
-            runner_params["think"] = args.think
-        provenance = build_provenance(
-            suite="nutrition",
-            model=args.model,
+        _write_base_output(
+            args,
+            corpus=corpus,
+            rows=rows,
+            source=source,
+            responses=responses,
+            evidence_rows=evidence_rows,
+            metrics=metrics,
             decoding=decoding_state.get(),
-            endpoint_url=f"{OLLAMA_BASE_URL}/api/generate",
-            corpus_sha256=sha256_bytes(corpus) if args.slice_file else sha256_json(rows),
-            prompt_sha256=sha256_json({"system_prompt": SYSTEM_PROMPT, "schema": NB_RESPONSE_SCHEMA}),
-            runner_params=runner_params,
+            corpus_verification=corpus_verification,
         )
-        if responses is not None:
-            _finalize_slice_output(
-                args.output,
-                model=args.model,
-                corpus=corpus,
-                responses=responses,
-                think=args.think,
-                error_rows=metrics.error_rows,
-                provenance=provenance,
-            )
-        elif evidence_rows is not None:
-            run_config: dict[str, object] = {
-                "split": args.split,
-                "max_rows": args.max_rows,
-                "tolerance": TOLERANCE,
-            }
-            if args.think is not None:
-                run_config["think"] = args.think
-            write_evidence_artifact(
-                args.output,
-                runner_name="base",
-                model=args.model,
-                source=source,
-                run_config=run_config,
-                rows=evidence_rows,
-                summary=build_run_summary(metrics),
-                provenance=provenance,
-            )
     return 1 if metrics.error_rows > 0 else 0
 
 

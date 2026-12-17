@@ -42,7 +42,7 @@ import json
 import re
 import sys
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 # 3-letter ISO 3166-1 alpha-3  --  defensive whitelist before any country
 # value lands in an f-string SQL filter (codex review internal ref 453 round 1, A).
@@ -53,7 +53,7 @@ _ISO3_RE = re.compile(r"^[A-Z]{3}$")
 # Stable expected hash for the canonical seed=17 run, asserted by the
 # `--verify` mode and a unit test (codex review internal ref 453 round 1, B).
 # Update only when the canonical fixture intentionally changes.
-EXPECTED_SEED_17_FIRST_HASH = "b56444159f5d0007"
+EXPECTED_SEED_17_FIRST_HASH = "4b97874b3141cde6"
 
 # Allow only the explicitly-supported total_rows values to keep the
 # stratification plan well-defined (codex review internal ref 453 round 1, D).
@@ -123,21 +123,26 @@ def _build_plan(total: int) -> list[StratumPlan]:
 
 def _row_hash(meal_description: str, energy: float, protein: float, carb: float, fat: float) -> str:
     """Stable identity hash for one row. Detects fixture drift across runs."""
-    blob = f"{meal_description}|{energy:.2f}|{protein:.2f}|{carb:.2f}|{fat:.2f}"
+    vals = (0.0 + float(energy), 0.0 + float(protein), 0.0 + float(carb), 0.0 + float(fat))
+    blob = f"{meal_description}|{vals[0]!r}|{vals[1]!r}|{vals[2]!r}|{vals[3]!r}"
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:16]
 
 
 def _portable_source(source_glob: str) -> str:
-    """Record the source glob relative to the repo root.
+    """Record the source glob relative to the repo root using POSIX separators.
 
     The checked-in sidecar is a public artifact. Storing the raw absolute
     path leaks the regenerating machine's filesystem layout (and did: the
     original sidecar carried an operator home directory).
     """
+    normalized = source_glob.replace("\\", "/")
+    if len(normalized) >= 2 and normalized[1] == ":":
+        return PurePosixPath(normalized).name or normalized
     try:
-        return str(Path(source_glob).resolve().relative_to(_REPO_ROOT))
+        resolved = Path(normalized).expanduser().resolve()
+        return resolved.relative_to(_REPO_ROOT.resolve()).as_posix()
     except ValueError:
-        return Path(source_glob).name
+        return PurePosixPath(normalized).name or normalized
 
 
 def sample(*, seed: int, total_rows: int, source_glob: str) -> tuple[list[dict], dict]:

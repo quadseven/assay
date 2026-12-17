@@ -38,7 +38,11 @@ The slice is committed (`eval_prompts_nutribench.csv`) with a sidecar
 (`.metadata.json`) recording seed 17, the strata, and a per-row hash.
 `tests/test_sample_nutribench.py::test_csv_matches_sidecar_metadata`
 recomputes those hashes on every run, so the corpus cannot drift underneath
-the published numbers.
+the published numbers. Both committed CSV slices (`eval_prompts_nutribench.csv`
+and `eval_prompts_realworld.csv`) are also pinned by `corpus.sha256`; every
+nutrition runner verifies this sidecar via `tools/corpus_freeze.py` before
+executing and fails closed on drift unless `--allow-unfrozen` is passed (which
+records `"frozen": false` in output provenance metadata).
 
 ### Arms
 
