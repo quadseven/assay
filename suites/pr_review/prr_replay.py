@@ -53,7 +53,6 @@ from __future__ import annotations
 
 import argparse
 import functools
-import inspect
 import json
 import os
 import queue
@@ -78,17 +77,6 @@ HERE = Path(__file__).resolve().parent
 LANE_REVIEW = HERE.parent / "lane_review"
 DEFAULT_CACHE = HERE.parents[1] / ".cache" / "pr_review"
 _HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+\d+(?:,\d+)? @@", re.M)
-
-
-def _accepts_semaphore(fn: Callable[..., object]) -> bool:
-    try:
-        param = inspect.signature(fn).parameters.get("semaphore")
-    except (TypeError, ValueError):
-        return False
-    return param is not None and param.kind in (
-        inspect.Parameter.POSITIONAL_OR_KEYWORD,
-        inspect.Parameter.KEYWORD_ONLY,
-    )
 
 
 def compare_diff(
@@ -123,13 +111,12 @@ def pr_text(
     disk = cache if cache is not None else gh_client.DiskCache()
 
     def _fetch() -> dict:
-        if semaphore is None:
-            pr = corpus.gh_json("api", f"repos/{repo}/pulls/{number}")
-        elif _accepts_semaphore(corpus.gh_json):
-            pr = corpus.gh_json("api", f"repos/{repo}/pulls/{number}", semaphore=semaphore)
-        else:
-            with semaphore:
-                pr = corpus.gh_json("api", f"repos/{repo}/pulls/{number}")
+        pr = gh_client.call_with_semaphore(
+            corpus.gh_json,
+            "api",
+            f"repos/{repo}/pulls/{number}",
+            semaphore=semaphore,
+        )
         return {"title": pr.get("title") or "", "body": pr.get("body") or ""}
 
     return disk.get_or_fetch(("pr_text", repo, str(number)), _fetch, no_cache=no_cache)
@@ -218,17 +205,6 @@ _FETCH_ERROR = object()
 _FETCH_DONE = object()
 
 
-def _guarded_call(semaphore: threading.Semaphore, fn, *args):
-    with semaphore:
-        return fn(*args)
-
-
-def _call_with_semaphore(semaphore: threading.Semaphore, fn, *args):
-    if _accepts_semaphore(fn):
-        return fn(*args, semaphore=semaphore)
-    return _guarded_call(semaphore, fn, *args)
-
-
 def _fetch_pair(
     case: dict,
     fetch_diff: Callable[..., str],
@@ -243,9 +219,20 @@ def _fetch_pair(
         return diff, text
     with ThreadPoolExecutor(max_workers=2) as pair_pool:
         diff_fut = pair_pool.submit(
-            _call_with_semaphore, semaphore, fetch_diff, case["repo"], case["base_sha"], case["head_sha"]
+            gh_client.call_with_semaphore,
+            fetch_diff,
+            case["repo"],
+            case["base_sha"],
+            case["head_sha"],
+            semaphore=semaphore,
         )
-        text_fut = pair_pool.submit(_call_with_semaphore, semaphore, fetch_text, case["repo"], case["pr"])
+        text_fut = pair_pool.submit(
+            gh_client.call_with_semaphore,
+            fetch_text,
+            case["repo"],
+            case["pr"],
+            semaphore=semaphore,
+        )
         try:
             diff = diff_fut.result()
             if not diff.strip():

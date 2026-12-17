@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import json
 import subprocess
 import threading
@@ -50,6 +51,108 @@ def test_map_bounded_handles_empty_and_invalid_workers():
     assert gh_client.map_bounded([], lambda x: x, max_workers=4) == []
     with pytest.raises(ValueError, match="max_workers"):
         gh_client.map_bounded([1], lambda x: x, max_workers=0)
+
+
+# --- gh_client: semaphore inspection & forwarding ----------------------------
+
+
+def test_accepts_semaphore_detects_explicit_params_and_partials():
+    def kw_only(x, *, semaphore=None):
+        return (x, semaphore)
+
+    def pos_or_kw(x, semaphore=None):
+        return (x, semaphore)
+
+    def explicit_with_kwargs(x, *, semaphore=None, **kwargs):
+        return (x, semaphore, kwargs)
+
+    def pos_only(semaphore, /):
+        return semaphore
+
+    def legacy(x):
+        return x
+
+    def bare_kwargs(*args, **kwargs):
+        return (args, kwargs)
+
+    assert gh_client.accepts_semaphore(kw_only)
+    assert gh_client.accepts_semaphore(pos_or_kw)
+    assert gh_client.accepts_semaphore(explicit_with_kwargs)
+    assert gh_client.accepts_semaphore(functools.partial(kw_only, 1))
+    assert gh_client.accepts_semaphore(functools.partial(pos_or_kw, 1))
+    assert gh_client.accepts_semaphore(functools.partial(explicit_with_kwargs, 1, flag=True))
+
+    assert not gh_client.accepts_semaphore(pos_only)
+    assert not gh_client.accepts_semaphore(legacy)
+    assert not gh_client.accepts_semaphore(functools.partial(legacy, 1))
+    assert not gh_client.accepts_semaphore(bare_kwargs)
+    assert not gh_client.accepts_semaphore(object())
+
+
+def test_call_with_semaphore_forwards_or_guards_and_handles_none():
+    sem = threading.Semaphore(1)
+    seen: list[tuple[object, ...]] = []
+
+    def aware(a, *, flag=False, semaphore=None, **extra):
+        # Permit must NOT be pre-acquired when forwarded; the callable owns it.
+        permit_free = semaphore.acquire(blocking=False) if semaphore is not None else None
+        if permit_free:
+            semaphore.release()
+        seen.append((a, flag, semaphore, extra, permit_free))
+        return "aware"
+
+    # semaphore=None calls directly without forwarding semaphore.
+    assert gh_client.call_with_semaphore(aware, "x", flag=True, note="n") == "aware"
+    assert seen[-1] == ("x", True, None, {"note": "n"}, None)
+
+    # semaphore provided to aware function: forwarded without pre-acquiring.
+    assert gh_client.call_with_semaphore(aware, "y", semaphore=sem, flag=True, note="m") == "aware"
+    assert seen[-1] == ("y", True, sem, {"note": "m"}, True)
+
+    # functools.partial wrapping an aware function also receives semaphore.
+    partial_aware = functools.partial(aware, flag=True)
+    assert gh_client.call_with_semaphore(partial_aware, "z", semaphore=sem) == "aware"
+    assert seen[-1] == ("z", True, sem, {}, True)
+
+    # Legacy stub without semaphore is guarded with `with semaphore:`.
+    held_during_legacy: list[bool] = []
+
+    def legacy_stub(a, *, flag=False):
+        held_during_legacy.append(not sem.acquire(blocking=False))
+        return (a, flag)
+
+    assert gh_client.call_with_semaphore(legacy_stub, "u", semaphore=None, flag=True) == ("u", True)
+    assert held_during_legacy == [False]
+    sem.release()  # release the probe acquire from the semaphore=None call
+
+    assert gh_client.call_with_semaphore(legacy_stub, "v", semaphore=sem, flag=True) == ("v", True)
+    assert held_during_legacy[-1] is True
+    # Permit is released after the call returns.
+    assert sem.acquire(blocking=False)
+    sem.release()
+
+    # Bare **kwargs stub without explicit semaphore is also guarded (not bypassed).
+    held_during_kwargs: list[bool] = []
+
+    def kwargs_stub(*args, **kwargs):
+        assert "semaphore" not in kwargs
+        held_during_kwargs.append(not sem.acquire(blocking=False))
+        return (args, kwargs)
+
+    assert gh_client.call_with_semaphore(kwargs_stub, "k", semaphore=sem, extra=1) == (("k",), {"extra": 1})
+    assert held_during_kwargs == [True]
+    assert sem.acquire(blocking=False)
+    sem.release()
+
+    # Permit is released even when the guarded legacy stub raises.
+    def failing_legacy():
+        assert not sem.acquire(blocking=False)
+        raise RuntimeError("boom")
+
+    with pytest.raises(RuntimeError, match="boom"):
+        gh_client.call_with_semaphore(failing_legacy, semaphore=sem)
+    assert sem.acquire(blocking=False)
+    sem.release()
 
 
 # --- gh_client: atomic disk cache --------------------------------------------
