@@ -5,14 +5,18 @@ Pure graders, so no model, no subprocess, and no capability probes.
 
 from __future__ import annotations
 
+import argparse
+import re
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 _SUITE_DIR = str(Path(__file__).resolve().parent.parent / "suites" / "agentic_coding")
 if _SUITE_DIR not in sys.path:
     sys.path.insert(0, _SUITE_DIR)
 
+import runner  # noqa: E402
 from grade import (  # noqa: E402
     Outcome,
     PytestRun,
@@ -295,6 +299,53 @@ class TestGrade(unittest.TestCase):
         self.assertFalse(got.contained)
         self.assertFalse(got.qualifies)
         self.assertIn("hidden_test.py: symlink", got.detail)
+
+
+def _runner_cli_flags() -> set[str]:
+    """Return every CLI option flag registered by `runner._parse_args()`."""
+    captured: list[argparse.ArgumentParser] = []
+
+    def _capture_parser(parser: argparse.ArgumentParser, *_args, **_kwargs) -> argparse.Namespace:
+        captured.append(parser)
+        return argparse.Namespace()
+
+    with mock.patch.object(argparse.ArgumentParser, "parse_args", _capture_parser):
+        runner._parse_args()
+
+    if len(captured) != 1:
+        raise AssertionError(f"expected runner._parse_args() to build 1 parser, got {len(captured)}")
+    flags: set[str] = set()
+    for action in captured[0]._actions:
+        for opt in action.option_strings:
+            if opt not in ("-h", "--help"):
+                flags.add(opt)
+    return flags
+
+
+class TestReadmeRunnerSync(unittest.TestCase):
+    """Keep `suites/agentic_coding/README.md` aligned with `runner.py`."""
+
+    def test_readme_documents_allowed_requests_and_cli_flags(self):
+        """Every proxy endpoint in ALLOWED_REQUESTS and every CLI flag in _parse_args appears in the README."""
+        readme = (Path(_SUITE_DIR) / "README.md").read_text(encoding="utf-8")
+
+        for method, path in sorted(runner.ALLOWED_REQUESTS):
+            pattern = rf"(?<![A-Za-z0-9_/-]){re.escape(path)}(?![A-Za-z0-9_/-])"
+            self.assertRegex(
+                readme,
+                pattern,
+                f"suites/agentic_coding/README.md is missing ALLOWED_REQUESTS endpoint {method} {path}",
+            )
+
+        flags = _runner_cli_flags()
+        self.assertTrue({"--task", "--env"}.issubset(flags), f"expected repeatable flags in {sorted(flags)}")
+        for flag in sorted(flags):
+            pattern = rf"(?<![A-Za-z0-9_-]){re.escape(flag)}(?![A-Za-z0-9_-])"
+            self.assertRegex(
+                readme,
+                pattern,
+                f"suites/agentic_coding/README.md is missing CLI flag {flag}",
+            )
 
 
 if __name__ == "__main__":
