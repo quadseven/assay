@@ -36,6 +36,7 @@ _TOOLS = str(Path(__file__).resolve().parents[2] / "tools")
 if _TOOLS not in sys.path:
     sys.path.insert(0, _TOOLS)
 
+import corpus_freeze  # noqa: E402
 import exec_pool  # noqa: E402
 from checkpoint import RunCheckpoint  # noqa: E402
 from http_client import validate_http_url  # noqa: E402
@@ -325,6 +326,21 @@ def _stdout_prompt_entry(entry: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+def _verify_corpus(
+    *,
+    allow_unfrozen: bool = False,
+    manifest_path: Path | None = None,
+    repo_root: Path | None = None,
+) -> corpus_freeze.VerificationResult:
+    """Verify the frozen persona_chat corpus sidecar unless `--allow-unfrozen` is set."""
+    return corpus_freeze.verify_corpus(
+        "persona_chat",
+        manifest_path=manifest_path,
+        repo_root=repo_root,
+        allow_unfrozen=allow_unfrozen,
+    )
+
+
 def _write_evidence(
     out_path: Path | str,
     *,
@@ -337,6 +353,7 @@ def _write_evidence(
     max_tokens: int,
     fail_fast: bool,
     provenance: Mapping[str, Any] | None = None,
+    frozen: bool = True,
 ) -> None:
     """Persist complete untruncated raw evidence and run summary to JSON."""
     target = Path(out_path)
@@ -346,6 +363,7 @@ def _write_evidence(
         "suite": "persona_chat",
         "model": model,
         "url": url,
+        "frozen": frozen,
         "run_config": {
             "max_chars": max_chars,
             "max_tokens": max_tokens,
@@ -635,6 +653,12 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="Re-grade a stored raw evidence JSON file offline and exit non-zero on summary mismatch.",
     )
+    ap.add_argument(
+        "--allow-unfrozen",
+        action="store_true",
+        default=False,
+        help="Allow running when suites/persona_chat/corpus.sha256 is missing or drifted (records frozen=false).",
+    )
     return ap
 
 
@@ -648,6 +672,8 @@ def _validate_rescore_args(ap: argparse.ArgumentParser, args: argparse.Namespace
         ap.error("--checkpoint cannot be used with --rescore")
     if args.prompts is not None:
         ap.error("--prompts cannot be used with --rescore")
+    if args.allow_unfrozen:
+        ap.error("--allow-unfrozen cannot be used with --rescore")
 
 
 def _validate_live_args(
@@ -679,6 +705,11 @@ def main(argv: list[str] | None = None) -> int:
         _validate_rescore_args(ap, args)
         return rescore(args.rescore)
     selected_prompts, decoding = _validate_live_args(ap, args)
+    try:
+        corpus_verification = _verify_corpus(allow_unfrozen=args.allow_unfrozen)
+    except (corpus_freeze.CorpusFreezeError, corpus_freeze.ManifestError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
 
     decoding_out: list[DecodingConfig] = []
     prompt_results = _run_prompts(
@@ -709,8 +740,11 @@ def main(argv: list[str] | None = None) -> int:
             "workers": args.workers,
             "fail_fast": args.fail_fast,
             "selected_prompts": list(selected_prompts),
+            "allow_unfrozen": bool(args.allow_unfrozen),
         },
     )
+    provenance["frozen"] = corpus_verification.frozen
+    provenance["corpus_freeze"] = corpus_verification.to_dict()
 
     summary = _build_summary(prompt_results, selected_prompts)
     if args.out is not None:
@@ -725,10 +759,12 @@ def main(argv: list[str] | None = None) -> int:
             max_tokens=args.max_tokens,
             fail_fast=args.fail_fast,
             provenance=provenance,
+            frozen=corpus_verification.frozen,
         )
     report: dict = {
         "model": args.model,
         "url": args.url,
+        "frozen": corpus_verification.frozen,
         "prompts": [_stdout_prompt_entry(p) for p in prompt_results],
         "summary": summary,
         "provenance": provenance,

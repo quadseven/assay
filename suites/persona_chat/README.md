@@ -103,6 +103,7 @@ all four qualifying).
 | `--checkpoint` | `None` | Optional JSONL checkpoint file (via `tools/checkpoint.py`) for resuming interrupted runs without re-running completed prompts. |
 | `--out` | `None` | Optional JSON path to persist complete raw evidence (untruncated `reply`, `reasoning`, raw `payload`, `run_config`, `verdicts`, and `summary`) for offline auditing and re-grading. |
 | `--rescore` | `None` | Path to a raw evidence JSON file written by `--out`. Re-grades every prompt offline via `persona_contracts.py` with zero network or model calls, exiting `0` on match and non-zero with a diff on mismatch. |
+| `--allow-unfrozen` | `False` | Allow running when `suites/persona_chat/corpus.sha256` is missing or drifted (records `"frozen": false` in output metadata). |
 
 ### Response validation, output, and exit codes
 

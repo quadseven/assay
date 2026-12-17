@@ -29,12 +29,24 @@ What it reads, all of it written by Loom itself:
 
 from __future__ import annotations
 
+import argparse
 import difflib
 import json
 import re
 import statistics
+import sys
 from collections.abc import Iterable
 from datetime import UTC, datetime
+from pathlib import Path
+
+_TOOLS = str(Path(__file__).resolve().parents[2] / "tools")
+if _TOOLS not in sys.path:
+    sys.path.insert(0, _TOOLS)
+
+import corpus_freeze  # noqa: E402
+
+HERE = Path(__file__).resolve().parent
+DEFAULT_FIXTURE = HERE / "fixtures" / "collected.json"
 
 _OWNER_RE = r"[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?"
 _REPO_NAME_RE = r"[A-Za-z0-9._][A-Za-z0-9._-]*"
@@ -564,3 +576,89 @@ def summary_diff(stored: dict, recomputed: dict) -> str:
     return "".join(
         difflib.unified_diff(stored_lines, recomputed_lines, fromfile="stored", tofile="recomputed")
     )
+
+
+def verify_corpus(
+    *,
+    allow_unfrozen: bool = False,
+    manifest_path: Path | None = None,
+    repo_root: Path | None = None,
+) -> corpus_freeze.VerificationResult:
+    """Verify the frozen loom_lanes corpus sidecar unless `--allow-unfrozen` is set."""
+    return corpus_freeze.verify_corpus(
+        "loom_lanes",
+        manifest_path=manifest_path,
+        repo_root=repo_root,
+        allow_unfrozen=allow_unfrozen,
+    )
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(description="Score a saved loom_lanes collection offline.")
+    ap.add_argument(
+        "--input",
+        type=Path,
+        default=DEFAULT_FIXTURE,
+        help="Path to a collected loom_lanes JSON file (default: fixtures/collected.json).",
+    )
+    ap.add_argument("--bot", default=None, help="Override review bot login.")
+    ap.add_argument(
+        "--trusted-author",
+        dest="commenter_filter",
+        action="append",
+        default=None,
+        help="Count only ticket comments by this login; repeatable.",
+    )
+    ap.add_argument(
+        "--all-authors",
+        action="store_true",
+        default=False,
+        help="Disable trusted-author filtering.",
+    )
+    ap.add_argument("--out", type=Path, default=None, help="Optional JSON output path.")
+    ap.add_argument(
+        "--allow-unfrozen",
+        action="store_true",
+        default=False,
+        help="Allow running when suites/loom_lanes/corpus.sha256 is missing or drifted (records frozen=false).",
+    )
+    return ap
+
+
+def main(argv: list[str] | None = None) -> int:
+    """CLI entry point: verify corpus freeze, score a collection offline, and emit JSON."""
+    ap = _build_parser()
+    args = ap.parse_args(argv)
+    if args.commenter_filter and args.all_authors:
+        ap.error("cannot combine --trusted-author with --all-authors")
+    try:
+        verification = verify_corpus(allow_unfrozen=args.allow_unfrozen)
+    except (corpus_freeze.CorpusFreezeError, corpus_freeze.ManifestError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+    try:
+        saved = json.loads(args.input.read_text(encoding="utf-8"))
+        commenter_filter = set(args.commenter_filter) if args.commenter_filter else None
+        use_saved_trusted = not (args.commenter_filter or args.all_authors)
+        doc = rescore_collection(
+            saved,
+            bot=args.bot,
+            trusted=commenter_filter,
+            use_saved_trusted=use_saved_trusted,
+        )
+    except (OSError, json.JSONDecodeError, ValueError, KeyError, TypeError) as exc:
+        print(f"ERROR: failed to score {args.input}: {exc}", file=sys.stderr)
+        return 1
+    doc["frozen"] = verification.frozen
+    doc["corpus_freeze"] = verification.to_dict()
+    rendered = json.dumps(doc, indent=2) + "\n"
+    if args.out is not None:
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        args.out.write_text(rendered, encoding="utf-8")
+    else:
+        print(rendered, end="")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

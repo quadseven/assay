@@ -140,6 +140,9 @@ uv run python suites/spark_serving/probe.py --url http://192.0.2.1:8000 --model 
   file written by `--out`. Re-grades every contract offline via `contracts.py`
   with zero network or model calls, exiting `0` when the recomputed summary
   matches the stored summary and non-zero with a diff on mismatch.
+- `--allow-unfrozen` (optional, default `false`): explicitly permit running
+  when `suites/spark_serving/corpus.sha256` is missing or drifted (records
+  `frozen: false` in the probe output and provenance).
 - HTTP error handling: authentication/authorization errors (`401`, `403`),
   transient HTTP errors (`408`, `429`, `5xx`), and transport errors propagate
   so broken credentials or an unhealthy server are never recorded as model
@@ -153,7 +156,7 @@ uv run python suites/spark_serving/probe.py --url http://192.0.2.1:8000 --model 
   reaching the vision probe aborts at runtime instead of recording
   `vision: held=False` against the model.
 
-The probe prints a JSON object to stdout with the following 10 top-level fields:
+The probe prints a JSON object to stdout with the following 11 top-level fields:
 
 - `contract_version`: integer contract schema version (`CONTRACT_VERSION = 3`)
 - `model`: the `--model` value passed on the command line
@@ -162,6 +165,9 @@ The probe prints a JSON object to stdout with the following 10 top-level fields:
 - `context_tokens`: the `--context-tokens` target used for the `context` probe
 - `seed`: the `--seed` value passed on the command line (`0` by default, or
   `null` when `--seed none` is passed with `--allow-nondeterministic`)
+- `frozen`: boolean (`true` when `suites/spark_serving/corpus.sha256` verified
+  cleanly; `false` when `--allow-unfrozen` overrode a missing or drifted
+  sidecar)
 - `qualifies`: boolean (`true` only when all four contracts run and hold across
   all trials; `false` on partial `--contracts` runs or any failure)
 - `contracts`: list of aggregated verdict objects (`name`, `held`, `detail`) for

@@ -80,8 +80,8 @@
       "mode": "file",
       "inputs": ["suites/loom_lanes/fixtures/collected.json"],
       "sidecar": "suites/loom_lanes/corpus.sha256",
-      "status": "pending",
-      "description": "Collected fixture for loom_lanes (sidecar pending)."
+      "status": "frozen",
+      "description": "Collected fixture for loom_lanes."
     },
     {
       "name": "persona_chat",
@@ -89,8 +89,8 @@
       "mode": "python",
       "inputs": ["suites/persona_chat/persona_prompts.py"],
       "sidecar": "suites/persona_chat/corpus.sha256",
-      "status": "pending",
-      "description": "Python-defined persona prompts for persona_chat (sidecar pending)."
+      "status": "frozen",
+      "description": "Python-defined persona prompts for persona_chat."
     },
     {
       "name": "spark_serving",
@@ -98,8 +98,8 @@
       "mode": "python",
       "inputs": ["suites/spark_serving/contracts.py"],
       "sidecar": "suites/spark_serving/corpus.sha256",
-      "status": "pending",
-      "description": "Python-defined serving contracts for spark_serving (sidecar pending)."
+      "status": "frozen",
+      "description": "Python-defined serving contracts for spark_serving."
     },
     {
       "name": "review_quality",
