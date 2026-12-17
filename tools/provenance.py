@@ -493,7 +493,10 @@ def sanitize_url(url: str) -> str:
     stripped = url.strip()
     if not stripped:
         return ""
-    parsed = urllib.parse.urlsplit(stripped)
+    try:
+        parsed = urllib.parse.urlsplit(stripped)
+    except ValueError:
+        return stripped if REDACTED in stripped else REDACTED
     if not parsed.scheme or not parsed.netloc:
         return sanitize_text(stripped)
     hostname = parsed.hostname or ""

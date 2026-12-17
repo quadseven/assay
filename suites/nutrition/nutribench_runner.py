@@ -88,6 +88,16 @@ from nutribench_core import (  # noqa: E402 -- re-exported for backward compatib
     within_tolerance as within_tolerance,
 )
 from nutribench_http import get_http_client  # noqa: E402 -- must follow the sys.path insert above
+from provenance import (  # noqa: E402 -- must follow the sys.path insert above
+    DecodingConfig,
+    add_decoding_args,
+    build_provenance,
+    call_with_decoding_fallback,
+    decoding_config_from_args,
+    make_decoding_config,
+    sha256_bytes,
+    sha256_json,
+)
 
 # Re-exported for sibling nutrition runners (nutribench_provider, _cot, _rag).
 _validate_http_url = validate_http_url
@@ -97,16 +107,63 @@ log = logging.getLogger("assay.nutrition.nutribench")
 _CALL_EVIDENCE_LOCAL = threading.local()
 
 
+class _DecodingState:
+    """Thread-safe holder for the effective DecodingConfig across a runner's rows."""
+
+    def __init__(self, initial: DecodingConfig) -> None:
+        self._lock = threading.Lock()
+        self._config = initial
+
+    def get(self) -> DecodingConfig:
+        with self._lock:
+            return self._config
+
+    def update(self, effective: DecodingConfig) -> DecodingConfig:
+        with self._lock:
+            cur = self._config
+            if effective == cur:
+                return cur
+            reasons = [r for r in (cur.reason, effective.reason) if r]
+            deduped: list[str] = []
+            for item in reasons:
+                for part in (p.strip() for p in item.split(";") if p.strip()):
+                    if part not in deduped:
+                        deduped.append(part)
+            self._config = DecodingConfig(
+                temperature=cur.temperature,
+                seed=cur.seed,
+                allow_nondeterministic=cur.allow_nondeterministic,
+                seed_applied=cur.seed_applied and effective.seed_applied,
+                temperature_applied=cur.temperature_applied and effective.temperature_applied,
+                reason="; ".join(deduped) if deduped else None,
+            )
+            return self._config
+
+
 @contextlib.contextmanager
-def _capture_call_evidence() -> Iterator[dict[str, object]]:
+def _capture_call_evidence(
+    decoding_state: _DecodingState | None = None,
+) -> Iterator[dict[str, object]]:
     """Capture per-call reasoning and retry records thread-safely without changing helper signatures."""
     prev = getattr(_CALL_EVIDENCE_LOCAL, "active", None)
+    prev_state = getattr(_CALL_EVIDENCE_LOCAL, "decoding_state", None)
     collector: dict[str, object] = {"reasoning": "", "retries": []}
     _CALL_EVIDENCE_LOCAL.active = collector
+    if decoding_state is not None:
+        _CALL_EVIDENCE_LOCAL.decoding_state = decoding_state
     try:
         yield collector
     finally:
         _CALL_EVIDENCE_LOCAL.active = prev
+        _CALL_EVIDENCE_LOCAL.decoding_state = prev_state
+
+
+def _active_decoding_state(explicit: _DecodingState | None = None) -> _DecodingState | None:
+    """Return the explicit or thread-local active _DecodingState, if any."""
+    if explicit is not None:
+        return explicit
+    state = getattr(_CALL_EVIDENCE_LOCAL, "decoding_state", None)
+    return state if isinstance(state, _DecodingState) else None
 
 
 def _record_retry_event(event: Mapping[str, object]) -> None:
@@ -226,13 +283,22 @@ def _post_json(
 
 
 def ollama_generate_nb(
-    *, model: str, meal_description: str, think: bool | None = None
+    *,
+    model: str,
+    meal_description: str,
+    think: bool | None = None,
+    decoding: DecodingConfig | None = None,
+    decoding_state: _DecodingState | None = None,
 ) -> tuple[dict | None, float, str]:
     """Hit the local Ollama host with the NutriBench prompt + tight schema.
 
     Returns (parsed_dict, wall_clock_s, raw_response_text). parsed_dict
     is None if response is unparseable.
     """
+    state = _active_decoding_state(decoding_state)
+    active_decoding = (
+        state.get() if state is not None else (decoding if decoding is not None else make_decoding_config())
+    )
     body = {
         "model": model,
         # no-dd-sa:python-security/prompt-injection -- offline benchmark; meal_description from frozen NutriBench parquet
@@ -240,7 +306,6 @@ def ollama_generate_nb(
         "stream": False,
         "format": NB_RESPONSE_SCHEMA,
         "options": {
-            "temperature": 0,
             "num_ctx": 2048,
             "num_predict": 200,
         },
@@ -251,10 +316,18 @@ def ollama_generate_nb(
     validate_http_url(url)
     t0 = time.time()
     try:
-        data = _post_json(url, body, timeout=OLLAMA_TIMEOUT)
+        data, effective_decoding = call_with_decoding_fallback(
+            lambda req: _post_json(url, req, timeout=OLLAMA_TIMEOUT),
+            body,
+            active_decoding,
+            api="ollama",
+        )
     except Exception as e:
         log.warning("Ollama request failed: %s", e)
         return None, time.time() - t0, f"http_error: {e}"
+    if state is not None:
+        effective_decoding = state.update(effective_decoding)
+    _set_call_evidence("decoding", effective_decoding)
     elapsed = time.time() - t0
     text = data.get("response") or ""
     _set_call_evidence("reasoning", _extract_ollama_reasoning(data, text))
@@ -315,16 +388,19 @@ def _write_slice_output(
     corpus: bytes,
     responses: list[dict],
     think: bool | None,
+    provenance: Mapping[str, object] | None = None,
 ) -> None:
     if any(is_transport_error(entry.get("response")) for entry in responses):
         raise ValueError("refusing to write transport error into frozen slice output")
-    record = {
+    record: dict[str, object] = {
         "model": model,
         "corpus_sha256": hashlib.sha256(corpus).hexdigest(),
         "responses": responses,
     }
     if think is not None:
         record["think"] = think
+    if provenance is not None:
+        record["provenance"] = dict(provenance)
     output.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
 
 
@@ -337,6 +413,7 @@ def write_evidence_artifact(
     run_config: Mapping[str, object],
     rows: Sequence[Mapping[str, object]],
     summary: Mapping[str, object],
+    provenance: Mapping[str, object] | None = None,
 ) -> None:
     """Persist complete untruncated NutriBench raw evidence and summary to JSON."""
     target = Path(output)
@@ -351,6 +428,8 @@ def write_evidence_artifact(
         "rows": [dict(entry) for entry in rows],
         "summary": dict(summary),
     }
+    if provenance is not None:
+        document["provenance"] = dict(provenance)
     target.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
 
 
@@ -437,12 +516,13 @@ def _run_rows_with_evidence(
     concurrency: int,
     checkpoint_path: Path | None = None,
     checkpoint_metadata: dict[str, object] | None = None,
+    decoding_state: _DecodingState | None = None,
 ) -> list[tuple[tuple[dict | None, float, str], dict[str, object]]]:
     """Run ``eval_fn(idx, row)`` capturing per-call evidence, with optional checkpoint resume."""
 
     def _run_one(pair: tuple[int, dict]) -> tuple[tuple[dict | None, float, str], dict[str, object]]:
         idx, row = pair
-        with _capture_call_evidence() as ev:
+        with _capture_call_evidence(decoding_state) as ev:
             result = eval_fn(idx, row)
         return result, ev
 
@@ -546,11 +626,16 @@ def _parse_args() -> tuple[argparse.ArgumentParser, argparse.Namespace]:
     p.add_argument(
         "--no-think", dest="think", action="store_false", default=None, help="disable native thinking"
     )
+    add_decoding_args(p)
     args = p.parse_args()
     if args.concurrency < 1:
         p.error("--concurrency must be >= 1")
     if args.rescore and args.output:
         p.error("--rescore cannot be combined with --output")
+    try:
+        decoding_config_from_args(args)
+    except ValueError as exc:
+        p.error(str(exc))
     return p, args
 
 
@@ -666,6 +751,7 @@ def _finalize_slice_output(
     responses: list[dict],
     think: bool | None,
     error_rows: int,
+    provenance: Mapping[str, object] | None = None,
 ) -> None:
     """Write frozen slice responses unless transport errors occurred."""
     if error_rows > 0:
@@ -680,6 +766,7 @@ def _finalize_slice_output(
         corpus=corpus,
         responses=responses,
         think=think,
+        provenance=provenance,
     )
 
 
@@ -690,6 +777,8 @@ def main() -> int:
             return _rescore_legacy_slice(args.rescore, args.slice_file, parser)
         return rescore_artifact(args.rescore, expected_runner="base")
 
+    decoding_state = _DecodingState(decoding_config_from_args(args))
+    initial_decoding = decoding_state.get()
     rows, corpus, source = _load_inputs(args, parser)
     print(f"\n=== NutriBench eval  --  model={args.model} {source} rows={len(rows)} ===\n")
 
@@ -701,17 +790,22 @@ def main() -> int:
         "model": args.model,
         "source": source,
         "think": args.think,
+        "temperature": initial_decoding.temperature,
+        "seed": initial_decoding.seed,
         "rows": len(rows),
         "corpus_sha256": hashlib.sha256(corpus).hexdigest() if args.slice_file else None,
     }
     results_with_ev = _run_rows_with_evidence(
         rows,
         lambda _idx, row: ollama_generate_nb(
-            model=args.model, meal_description=row["meal_description"], think=args.think
+            model=args.model,
+            meal_description=row["meal_description"],
+            think=args.think,
         ),
         concurrency=args.concurrency,
         checkpoint_path=args.checkpoint,
         checkpoint_metadata=checkpoint_metadata,
+        decoding_state=decoding_state,
     )
     for i, (row, (result, ev)) in enumerate(zip(rows, results_with_ev, strict=True), start=1):
         _record_and_print_row(
@@ -726,32 +820,58 @@ def main() -> int:
         )
 
     _print_summary(args.model, args.slice_file or args.split, metrics)
-    if args.output and responses is not None:
-        _finalize_slice_output(
-            args.output,
-            model=args.model,
-            corpus=corpus,
-            responses=responses,
-            think=args.think,
-            error_rows=metrics.error_rows,
-        )
-    elif args.output and evidence_rows is not None:
-        run_config: dict[str, object] = {
-            "split": args.split,
-            "max_rows": args.max_rows,
+    if args.output:
+        runner_params: dict[str, object] = {
+            "runner": "base",
+            "concurrency": args.concurrency,
             "tolerance": TOLERANCE,
+            "num_ctx": 2048,
+            "num_predict": 200,
         }
+        if args.slice_file:
+            runner_params["slice_file"] = str(args.slice_file)
+        else:
+            runner_params["split"] = args.split
+            runner_params["max_rows"] = args.max_rows
         if args.think is not None:
-            run_config["think"] = args.think
-        write_evidence_artifact(
-            args.output,
-            runner_name="base",
+            runner_params["think"] = args.think
+        provenance = build_provenance(
+            suite="nutrition",
             model=args.model,
-            source=source,
-            run_config=run_config,
-            rows=evidence_rows,
-            summary=build_run_summary(metrics),
+            decoding=decoding_state.get(),
+            endpoint_url=f"{OLLAMA_BASE_URL}/api/generate",
+            corpus_sha256=sha256_bytes(corpus) if args.slice_file else sha256_json(rows),
+            prompt_sha256=sha256_json({"system_prompt": SYSTEM_PROMPT, "schema": NB_RESPONSE_SCHEMA}),
+            runner_params=runner_params,
         )
+        if responses is not None:
+            _finalize_slice_output(
+                args.output,
+                model=args.model,
+                corpus=corpus,
+                responses=responses,
+                think=args.think,
+                error_rows=metrics.error_rows,
+                provenance=provenance,
+            )
+        elif evidence_rows is not None:
+            run_config: dict[str, object] = {
+                "split": args.split,
+                "max_rows": args.max_rows,
+                "tolerance": TOLERANCE,
+            }
+            if args.think is not None:
+                run_config["think"] = args.think
+            write_evidence_artifact(
+                args.output,
+                runner_name="base",
+                model=args.model,
+                source=source,
+                run_config=run_config,
+                rows=evidence_rows,
+                summary=build_run_summary(metrics),
+                provenance=provenance,
+            )
     return 1 if metrics.error_rows > 0 else 0
 
 

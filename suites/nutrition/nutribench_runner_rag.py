@@ -62,6 +62,8 @@ from nutribench_core import (  # noqa: E402 -- must follow the sys.path insert a
 from nutribench_runner import (  # noqa: E402 -- must follow the sys.path insert above
     NB_RESPONSE_SCHEMA,
     SPLIT_PATHS,
+    _active_decoding_state,
+    _DecodingState,
     _extract_ollama_reasoning,
     _post_json,
     _run_rows_with_evidence,
@@ -72,6 +74,15 @@ from nutribench_runner import (  # noqa: E402 -- must follow the sys.path insert
     write_evidence_artifact,
 )
 from off_parquet import search_many as off_search_many  # noqa: E402 -- must follow the sys.path insert above
+from provenance import (  # noqa: E402 -- must follow the sys.path insert above
+    DecodingConfig,
+    add_decoding_args,
+    build_provenance,
+    call_with_decoding_fallback,
+    decoding_config_from_args,
+    make_decoding_config,
+    sha256_json,
+)
 
 log = logging.getLogger("assay.nutrition.nutribench_rag")
 
@@ -332,14 +343,24 @@ Meal description:
 Return the JSON now."""
 
 
-def ollama_generate_rag(*, model: str, meal_description: str, candidates) -> tuple[dict | None, float, str]:
+def ollama_generate_rag(
+    *,
+    model: str,
+    meal_description: str,
+    candidates,
+    decoding: DecodingConfig | None = None,
+    decoding_state: _DecodingState | None = None,
+) -> tuple[dict | None, float, str]:
+    state = _active_decoding_state(decoding_state)
+    active_decoding = (
+        state.get() if state is not None else (decoding if decoding is not None else make_decoding_config())
+    )
     body = {
         "model": model,
         "prompt": build_rag_prompt(meal_description, candidates),
         "stream": False,
         "format": NB_RESPONSE_SCHEMA,
         "options": {
-            "temperature": 0,
             "num_ctx": 8192,
             "num_predict": 200,
         },
@@ -348,10 +369,18 @@ def ollama_generate_rag(*, model: str, meal_description: str, candidates) -> tup
     _validate_http_url(url)
     t0 = time.time()
     try:
-        data = _post_json(url, body, timeout=OLLAMA_TIMEOUT)
+        data, effective_decoding = call_with_decoding_fallback(
+            lambda req: _post_json(url, req, timeout=OLLAMA_TIMEOUT),
+            body,
+            active_decoding,
+            api="ollama",
+        )
     except Exception as e:
         log.warning("RAG runner request failed: %s", e)
         return None, time.time() - t0, f"http_error: {e}"
+    if state is not None:
+        effective_decoding = state.update(effective_decoding)
+    _set_call_evidence("decoding", effective_decoding)
     elapsed = time.time() - t0
     text = data.get("response") or ""
     _set_call_evidence("reasoning", _extract_ollama_reasoning(data, text))
@@ -408,11 +437,16 @@ def _parse_args() -> argparse.Namespace:
         default=1,
         help="Maximum concurrent Ollama requests (default: 1)",
     )
+    add_decoding_args(p)
     args = p.parse_args()
     if args.concurrency < 1:
         p.error("--concurrency must be >= 1")
     if args.rescore and args.output:
         p.error("--rescore cannot be combined with --output")
+    try:
+        decoding_config_from_args(args)
+    except ValueError as exc:
+        p.error(str(exc))
     return args
 
 
@@ -520,6 +554,8 @@ def main() -> int:
     if args.rescore is not None:
         return rescore_artifact(args.rescore, expected_runner="rag")
 
+    decoding_state = _DecodingState(decoding_config_from_args(args))
+    initial_decoding = decoding_state.get()
     rows = load_split(args.split, args.max_rows)
     print(f"\n=== NutriBench RAG eval  --  model={args.model} split={args.split} rows={len(rows)} ===\n")
 
@@ -538,6 +574,8 @@ def main() -> int:
         "model": args.model,
         "split": args.split,
         "max_rows": args.max_rows,
+        "temperature": initial_decoding.temperature,
+        "seed": initial_decoding.seed,
         "rows": len(rows),
     }
     results_with_ev = _run_rows_with_evidence(
@@ -550,6 +588,7 @@ def main() -> int:
         concurrency=args.concurrency,
         checkpoint_path=args.checkpoint,
         checkpoint_metadata=checkpoint_metadata,
+        decoding_state=decoding_state,
     )
     for i, ((row, (candidates, keywords)), (result, ev)) in enumerate(
         zip(row_pairs, results_with_ev, strict=True), start=1
@@ -569,6 +608,27 @@ def main() -> int:
 
     _print_rag_summary(args.model, args.split, metrics, candidate_counts)
     if args.output and evidence_rows is not None:
+        provenance = build_provenance(
+            suite="nutrition",
+            model=args.model,
+            decoding=decoding_state.get(),
+            endpoint_url=f"{OLLAMA_BASE_URL}/api/generate",
+            corpus_sha256=sha256_json(rows),
+            prompt_sha256=sha256_json(
+                {"prompt_template": build_rag_prompt("", ()), "schema": NB_RESPONSE_SCHEMA}
+            ),
+            runner_params={
+                "runner": "rag",
+                "split": args.split,
+                "max_rows": args.max_rows,
+                "concurrency": args.concurrency,
+                "tolerance": TOLERANCE,
+                "k_per_keyword": K_PER_KEYWORD,
+                "max_candidates": MAX_CANDIDATES,
+                "num_ctx": 8192,
+                "num_predict": 200,
+            },
+        )
         write_evidence_artifact(
             args.output,
             runner_name="rag",
@@ -583,6 +643,7 @@ def main() -> int:
             },
             rows=evidence_rows,
             summary=build_run_summary(metrics, candidate_counts=candidate_counts),
+            provenance=provenance,
         )
     return 1 if metrics.error_rows > 0 else 0
 

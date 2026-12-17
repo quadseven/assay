@@ -612,6 +612,7 @@ def build_cloud_request(
         "model": model,
         "messages": messages,
         "temperature": 0,
+        "seed": 0,
         "max_tokens": max_tokens,
     }
     # Poolside / vLLM-style providers expose `chat_template_kwargs`

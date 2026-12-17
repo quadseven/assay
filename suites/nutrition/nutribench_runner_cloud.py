@@ -94,11 +94,21 @@ from nutribench_http import (  # noqa: E402 -- re-exported for backward compatib
 from nutribench_runner import (  # noqa: E402 -- must follow the sys.path insert above
     SPLIT_PATHS,
     _capture_call_evidence,
+    _DecodingState,
     _record_retry_event,
     _set_call_evidence,
     load_split,
     rescore_artifact,
     write_evidence_artifact,
+)
+from provenance import (  # noqa: E402 -- must follow the sys.path insert above
+    DecodingConfig,
+    add_decoding_args,
+    build_provenance,
+    call_with_decoding_fallback,
+    decoding_config_from_args,
+    make_decoding_config,
+    sha256_json,
 )
 
 log = logging.getLogger("assay.nutrition.nutribench_cloud")
@@ -257,8 +267,15 @@ def _execute_cloud_call(
     safe_meal: str,
     enable_thinking: bool,
     retry_policy: RetryPolicy,
+    decoding: DecodingConfig | None = None,
+    decoding_state: _DecodingState | None = None,
 ) -> tuple[str, float]:
     """Build and send one cloud chat-completion request with bounded transient retries."""
+    active_decoding = (
+        decoding_state.get()
+        if decoding_state is not None
+        else (decoding if decoding is not None else make_decoding_config())
+    )
     url, headers, body, timeout_s = build_cloud_request(
         provider=provider,
         model=model,
@@ -268,16 +285,6 @@ def _execute_cloud_call(
         enable_thinking=enable_thinking,
     )
     t0 = time.time()
-
-    def _attempt() -> tuple[str, str, str]:
-        resp = http_client.post(url, headers=headers, json=body, timeout=timeout_s)
-        resp.raise_for_status()
-        payload = resp.json()
-        return (
-            extract_cloud_text(payload, is_reasoning_model=provider.is_reasoning_model),
-            extract_cloud_raw_content(payload),
-            extract_cloud_reasoning(payload),
-        )
 
     def _on_retry(attempt: int, exc: Exception, delay: float) -> None:
         _record_retry_event(
@@ -298,12 +305,33 @@ def _execute_cloud_call(
             delay,
         )
 
-    text, raw_content, reasoning = run_with_retry(
-        _attempt,
-        is_retryable=lambda exc: _is_retryable_httpx_error(exc, retry_policy),
-        policy=retry_policy,
-        on_retry=_on_retry,
+    def _send(req_body: dict[str, object]) -> tuple[str, str, str]:
+        def _attempt() -> tuple[str, str, str]:
+            resp = http_client.post(url, headers=headers, json=req_body, timeout=timeout_s)
+            resp.raise_for_status()
+            payload = resp.json()
+            return (
+                extract_cloud_text(payload, is_reasoning_model=provider.is_reasoning_model),
+                extract_cloud_raw_content(payload),
+                extract_cloud_reasoning(payload),
+            )
+
+        return run_with_retry(
+            _attempt,
+            is_retryable=lambda exc: _is_retryable_httpx_error(exc, retry_policy),
+            policy=retry_policy,
+            on_retry=_on_retry,
+        )
+
+    (text, raw_content, reasoning), effective_decoding = call_with_decoding_fallback(
+        _send,
+        body,
+        active_decoding,
+        api="openai",
     )
+    if decoding_state is not None:
+        effective_decoding = decoding_state.update(effective_decoding)
+    _set_call_evidence("decoding", effective_decoding)
     _set_call_evidence("raw_content", raw_content)
     _set_call_evidence("reasoning", reasoning)
     _set_call_evidence("last_attempt_raw_content", raw_content)
@@ -441,6 +469,8 @@ def cloud_generate(
     retry: bool = True,
     client: httpx.Client | None = None,
     retry_policy: RetryPolicy = DEFAULT_RETRY_POLICY,
+    decoding: DecodingConfig | None = None,
+    decoding_state: _DecodingState | None = None,
 ) -> tuple[dict | None, float, str]:
     """Single chat-completion request to an OpenAI-compat provider.
 
@@ -454,6 +484,9 @@ def cloud_generate(
     http_client = client if client is not None else get_http_client()
     is_thinking = provider.is_reasoning_model and enable_thinking
     max_tokens = select_cloud_max_tokens(provider, enable_thinking=enable_thinking)
+    local_state = decoding_state or _DecodingState(
+        decoding if decoding is not None else make_decoding_config()
+    )
 
     def _call(system: str) -> tuple[str, float]:
         return _execute_cloud_call(
@@ -465,6 +498,7 @@ def cloud_generate(
             safe_meal=safe_meal,
             enable_thinking=enable_thinking,
             retry_policy=retry_policy,
+            decoding_state=local_state,
         )
 
     with llmobs_span(
@@ -539,6 +573,7 @@ def _iter_row_results(
     concurrency: int,
     client: httpx.Client,
     checkpoint: RunCheckpoint | None = None,
+    decoding_state: _DecodingState | None = None,
 ) -> Iterator[tuple[dict | None, float, str]]:
     """Evaluate rows serially or via a bounded ThreadPoolExecutor in original row order."""
 
@@ -550,6 +585,7 @@ def _iter_row_results(
             meal_description=row["meal_description"],
             enable_thinking=enable_thinking,
             client=client,
+            decoding_state=decoding_state,
         )
 
     if checkpoint is None:
@@ -582,6 +618,7 @@ def _iter_row_results_with_evidence(
     concurrency: int,
     client: httpx.Client,
     checkpoint: RunCheckpoint | None = None,
+    decoding_state: _DecodingState | None = None,
 ) -> Iterator[tuple[tuple[dict | None, float, str], dict[str, object]]]:
     """Evaluate cloud rows capturing per-row raw evidence, with optional checkpoint resume."""
 
@@ -594,6 +631,7 @@ def _iter_row_results_with_evidence(
                 meal_description=row["meal_description"],
                 enable_thinking=enable_thinking,
                 client=client,
+                decoding_state=decoding_state,
             )
         return result, ev
 
@@ -734,6 +772,7 @@ def _parse_args() -> argparse.Namespace:
         default=None,
         help="JSONL checkpoint file for resuming interrupted runs",
     )
+    add_decoding_args(p)
     args = p.parse_args()
     if args.concurrency < 1:
         p.error("--concurrency must be >= 1")
@@ -741,6 +780,10 @@ def _parse_args() -> argparse.Namespace:
         p.error("--rescore cannot be combined with --output")
     if not args.rescore and not args.provider:
         p.error("--provider is required unless --rescore is set")
+    try:
+        decoding_config_from_args(args)
+    except ValueError as exc:
+        p.error(str(exc))
     return args
 
 
@@ -791,6 +834,8 @@ def main() -> int:
         )
         return 2
 
+    decoding_state = _DecodingState(decoding_config_from_args(args))
+    initial_decoding = decoding_state.get()
     rows = load_split(args.split, args.max_rows)
     think_label = _format_think_label(provider, enable_thinking=enable_thinking)
     print(
@@ -809,6 +854,8 @@ def main() -> int:
         "model": model,
         "split": args.split,
         "enable_thinking": enable_thinking,
+        "temperature": initial_decoding.temperature,
+        "seed": initial_decoding.seed,
         "rows": len(rows),
     }
 
@@ -828,6 +875,7 @@ def main() -> int:
             concurrency=args.concurrency,
             client=client,
             checkpoint=ckpt,
+            decoding_state=decoding_state,
         )
         for i, (row, (result, ev)) in enumerate(zip(rows, results_with_ev, strict=True), start=1):
             _record_and_print_row(
@@ -842,6 +890,26 @@ def main() -> int:
 
     _print_cloud_summary(provider.name, model, args.split, metrics)
     if args.output and evidence_rows is not None:
+        provenance = build_provenance(
+            suite="nutrition",
+            model=model,
+            decoding=decoding_state.get(),
+            endpoint_url=f"{provider.base_url.rstrip('/')}/chat/completions",
+            corpus_sha256=sha256_json(rows),
+            prompt_sha256=sha256_json(
+                {"system_prompt": SYSTEM_PROMPT, "strict_retry_prompt": STRICT_RETRY_PROMPT}
+            ),
+            runner_params={
+                "runner": "cloud",
+                "provider": provider.name,
+                "split": args.split,
+                "max_rows": args.max_rows,
+                "concurrency": args.concurrency,
+                "enable_thinking": enable_thinking,
+                "max_tokens": select_cloud_max_tokens(provider, enable_thinking=enable_thinking),
+                "tolerance": TOLERANCE,
+            },
+        )
         write_evidence_artifact(
             args.output,
             runner_name="cloud",
@@ -856,6 +924,7 @@ def main() -> int:
             },
             rows=evidence_rows,
             summary=build_run_summary(metrics),
+            provenance=provenance,
         )
     return 1 if metrics.error_rows > 0 else 0
 

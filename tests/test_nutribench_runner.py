@@ -66,7 +66,8 @@ def test_base_runner_records_every_frozen_slice_response(monkeypatch, tmp_path, 
     assert all(request["model"] == model for request in requests)
     assert all(request.get("think") is (False if no_think else None) for request in requests)
     assert all(
-        request["options"] == {"temperature": 0, "num_ctx": 2048, "num_predict": 200} for request in requests
+        request["options"] == {"temperature": 0.0, "seed": 0, "num_ctx": 2048, "num_predict": 200}
+        for request in requests
     )
     assert "parse rate: 100.0%  (30/30)" in capsys.readouterr().out
     record = json.loads(output.read_text())
