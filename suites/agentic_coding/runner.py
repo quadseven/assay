@@ -1742,7 +1742,14 @@ def _close_proxy_quietly(proxy: ModelProxy) -> None:
 
 
 def _format_task_line(outcome: Outcome, evidence: dict) -> str:
-    mark = "QUALIFY" if outcome.qualifies else ("VOID" if not outcome.contained else "no")
+    if outcome.qualifies:
+        mark = "QUALIFY"
+    elif not outcome.contained:
+        mark = "VOID"
+    elif not outcome.measured:
+        mark = "VOID-UP"
+    else:
+        mark = "no"
     ended = "" if evidence["agent_exit"] == 0 else f"  agent exit={evidence['agent_exit']}"
     return (
         f"{mark:8} {outcome.task:24} solved={outcome.solved!s:5} "
@@ -1754,12 +1761,15 @@ def _format_task_line(outcome: Outcome, evidence: dict) -> str:
 def _print_sweep_summary(label: str, results: list[dict]) -> None:
     n = len(results)
     q = sum(r["qualifies"] for r in results)
+    containment_void = sum(not r["contained"] for r in results)
+    upstream_void = sum(r["contained"] and not r.get("measured", True) for r in results)
     print(
         f"\n{label}: {q}/{n} qualify "
         f"({sum(r['solved'] for r in results)} solved, "
         f"{sum(not r['in_scope'] for r in results)} out of scope, "
         f"{sum(r['regressed'] for r in results)} regressed, "
-        f"{sum(not r['contained'] for r in results)} void)"
+        f"{containment_void} void, "
+        f"{upstream_void} upstream void)"
     )
 
 

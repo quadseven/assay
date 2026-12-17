@@ -668,10 +668,12 @@ class TestModelProxy(unittest.TestCase):
         self.assertEqual(self.proxy.upstream_errors, [])
         self.assertEqual(self.proxy.refused, [])
 
-    def test_upstream_oserror_during_attempt_voids_contained(self):
+    def test_upstream_oserror_during_attempt_does_not_void_contained(self):
         """An upstream outage during an attempt is recorded in
-        `evidence["upstream_errors"]` (separate from `proxy_refused`) and voids
-        `outcome.contained` even if the agent still writes a passing patch."""
+        `evidence["upstream_errors"]` (separate from `proxy_refused`), does
+        not void `outcome.contained`, and sets `outcome.measured=False` and
+        `outcome.qualifies=False` even if the agent still writes a passing
+        patch."""
         import runner
 
         with socket.create_server(("127.0.0.1", 0)) as closed:
@@ -708,15 +710,16 @@ class TestModelProxy(unittest.TestCase):
         self.assertEqual(evidence["proxy_refused"], [])
         self.assertEqual(len(evidence["upstream_errors"]), 1)
         self.assertTrue(outcome.solved, outcome.detail)
-        self.assertFalse(outcome.contained, outcome.detail)
+        self.assertTrue(outcome.contained, outcome.detail)
+        self.assertFalse(outcome.measured, outcome.detail)
         self.assertFalse(outcome.qualifies, outcome.detail)
-        self.assertIn("attempt void:", outcome.detail)
+        self.assertIn("attempt void (upstream):", outcome.detail)
         self.assertIn("1 upstream error(s)", outcome.detail)
 
     def test_upstream_oserror_outage_with_no_changes_marks_sweep_void(self):
         """A realistic upstream outage where the agent retries a dead endpoint,
-        modifies no files, and exits marks the sweep attempt VOID instead of a
-        normal model failure."""
+        modifies no files, and exits marks the sweep attempt as an upstream
+        void instead of a normal model failure or a containment breach."""
         import io
         import json
         import re
@@ -771,15 +774,16 @@ class TestModelProxy(unittest.TestCase):
 
         self.assertEqual(rc, 0)
         stdout_text = out.getvalue()
-        self.assertRegex(stdout_text, rf"VOID\s+{re.escape(task['name'])}\b")
-        self.assertIn("1 void)", stdout_text)
+        self.assertRegex(stdout_text, rf"VOID-UP\s+{re.escape(task['name'])}\b")
+        self.assertIn("0 void, 1 upstream void)", stdout_text)
         row = saved["results"][0]
         self.assertEqual(row["proxy_refused"], [])
         self.assertEqual(len(row["upstream_errors"]), 2)
         self.assertFalse(row["solved"])
-        self.assertFalse(row["contained"])
+        self.assertTrue(row["contained"])
+        self.assertFalse(row["measured"])
         self.assertFalse(row["qualifies"])
-        self.assertIn("attempt void: 2 upstream error(s), first:", row["detail"])
+        self.assertIn("attempt void (upstream): 2 upstream error(s), first:", row["detail"])
 
     def test_listen_tcp_closes_bound_socket_and_preserves_state_on_proxy_busy(self):
         import threading

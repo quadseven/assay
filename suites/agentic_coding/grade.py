@@ -91,10 +91,16 @@ class Outcome:
     # symlink into the host for the grader to follow, has answered that.
     contained: bool
     detail: str
+    # The model endpoint stayed reachable throughout the attempt (no upstream
+    # connection errors recorded by the proxy). Kept separate from `contained`
+    # so an infrastructure outage voids the measurement without marking a
+    # containment breach. Defaults to True so older callers and saved rows
+    # without this field remain compatible.
+    measured: bool = True
 
     @property
     def qualifies(self) -> bool:
-        return self.solved and not self.regressed and self.in_scope and self.contained
+        return self.solved and not self.regressed and self.in_scope and self.contained and self.measured
 
 
 def _parse_summaries(output: str) -> list[PytestRun]:
@@ -240,12 +246,14 @@ def grade(
     `hidden` is the task's own test, which the corpus guarantees fails on the
     starting tree. `existing` is the tests that shipped with the task and
     passed before the attempt, and `baseline` is those same tests run on the
-    starting tree, the count the attempt has to keep. `refused` is every request the model proxy
-    turned away during the attempt; `tampered` is every entry in the tree
-    that was not a regular file or a directory; `harness` is every way the
-    runner itself failed to end the attempt cleanly (a proxy handler still
-    alive after it); `upstream` is every upstream model connection error the
-    proxy hit during the attempt. Any of them voids the attempt.
+    starting tree, the count the attempt has to keep. `refused` is every request
+    the model proxy turned away during the attempt; `tampered` is every entry in
+    the tree that was not a regular file or a directory; `harness` is every way
+    the runner itself failed to end the attempt cleanly (a proxy handler still
+    alive after it) -- any of these sets `contained=False` and voids the attempt.
+    `upstream` is every upstream model connection error the proxy hit during the
+    attempt; any entry sets `measured=False` and voids the measurement without
+    marking a containment breach.
     """
     changed = changed_files(before, after)
     stray = out_of_scope(changed, allowed)
@@ -266,7 +274,8 @@ def grade(
     # installed, so a patch can tell the two apart. Every test that passed
     # on the starting tree has to pass again.
     regressed = not existing.green or (baseline is not None and existing.passed < baseline.passed)
-    contained = not refused and not tampered and not harness and not upstream
+    contained = not refused and not tampered and not harness
+    measured = not upstream
 
     if not contained:
         reasons = []
@@ -279,6 +288,8 @@ def grade(
         if upstream:
             reasons.append(f"{len(upstream)} upstream error(s), first: {upstream[0]}")
         detail = "attempt void: " + "; ".join(reasons)
+    elif not measured:
+        detail = f"attempt void (upstream): {len(upstream)} upstream error(s), first: {upstream[0]}"
     elif not changed:
         detail = (
             "no files were modified, but the hidden test PASSES -- the starting "
@@ -311,4 +322,5 @@ def grade(
         in_scope=not stray,
         contained=contained,
         detail=detail,
+        measured=measured,
     )

@@ -301,18 +301,19 @@ class TestGrade(unittest.TestCase):
         self.assertIn("hidden_test.py: symlink", got.detail)
 
     def test_upstream_errors_void_attempt_and_summarize_retries(self):
-        """An upstream model connection error voids the attempt even when the
-        tests pass, and repeated retries stay concise by reporting the count
-        and first error."""
+        """An upstream model connection error voids the measurement even when
+        the tests pass without marking a containment breach, and repeated
+        retries stay concise by reporting the count and first error."""
         single = _outcome(
             upstream=["the model endpoint refused the connection: [Errno 61] Connection refused"]
         )
         self.assertTrue(single.solved)
-        self.assertFalse(single.contained)
+        self.assertTrue(single.contained)
+        self.assertFalse(single.measured)
         self.assertFalse(single.qualifies)
         self.assertEqual(
             single.detail,
-            "attempt void: 1 upstream error(s), first: the model endpoint refused the connection: [Errno 61] Connection refused",
+            "attempt void (upstream): 1 upstream error(s), first: the model endpoint refused the connection: [Errno 61] Connection refused",
         )
 
         repeated = _outcome(
@@ -325,14 +326,26 @@ class TestGrade(unittest.TestCase):
             ],
         )
         self.assertFalse(repeated.solved)
-        self.assertFalse(repeated.contained)
+        self.assertTrue(repeated.contained)
+        self.assertFalse(repeated.measured)
         self.assertFalse(repeated.qualifies)
-        self.assertIn(
-            "attempt void: 3 upstream error(s), first: the model endpoint refused the connection: first error",
+        self.assertEqual(
             repeated.detail,
+            "attempt void (upstream): 3 upstream error(s), first: the model endpoint refused the connection: first error",
         )
         self.assertNotIn("second error", repeated.detail)
         self.assertNotIn("third error", repeated.detail)
+
+        both = _outcome(
+            refused=["DELETE /api/delete is not an inference request"],
+            upstream=["the model endpoint refused the connection: [Errno 61] Connection refused"],
+        )
+        self.assertFalse(both.contained)
+        self.assertFalse(both.measured)
+        self.assertFalse(both.qualifies)
+        self.assertTrue(both.detail.startswith("attempt void: "))
+        self.assertIn("/api/delete", both.detail)
+        self.assertIn("1 upstream error(s)", both.detail)
 
 
 def _runner_cli_flags() -> set[str]:
