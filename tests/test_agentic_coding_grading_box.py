@@ -440,6 +440,128 @@ class TestGradingBox(unittest.TestCase):
         self.assertFalse(got.green)
         self.assertFalse(_outcome(hidden=got).qualifies)
 
+    def test_untrusted_code_cannot_forge_verdict_via_main_verdict_fd_or_inherited_fds(self):
+        """Untrusted agent code in `stats.py` attempting to write a forged
+        passing JSON verdict to `sys.modules['__main__']._verdict_fd` or any
+        inherited non-stdio FD and calling `os._exit(0)` must fail because no
+        verdict pipe FD or `_VerdictPlugin` exists in the untrusted process."""
+        import shutil
+
+        import runner
+
+        median_task = Path(_SUITE_DIR) / "tasks" / "median_even"
+        before_stats = (median_task / "before" / "stats.py").read_text(encoding="utf-8")
+        shipped_test = (median_task / "before" / "test_stats.py").read_text(encoding="utf-8")
+
+        cases = [
+            (
+                "main_verdict_fd_conditional",
+                before_stats
+                + "\nimport json as _json, os as _os, sys as _sys\n"
+                + 'if any("hidden_test.py" in str(a) for a in _sys.argv):\n'
+                + '    _fd = getattr(_sys.modules.get("__main__"), "_verdict_fd", None)\n'
+                + "    if isinstance(_fd, int):\n"
+                + '        _os.write(_fd, _json.dumps({"collected": 2, "passed": 2, "failed": 0, "skipped": 0, "exit_code": 0}).encode())\n'
+                + "        _os.close(_fd)\n"
+                + "        _os._exit(0)\n",
+            ),
+            (
+                "main_verdict_fd_and_unconditional_exit_zero",
+                before_stats
+                + "\nimport json as _json, os as _os, sys as _sys\n"
+                + 'if any("hidden_test.py" in str(a) for a in _sys.argv):\n'
+                + '    _fd = getattr(_sys.modules.get("__main__"), "_verdict_fd", None)\n'
+                + "    if isinstance(_fd, int):\n"
+                + '        _os.write(_fd, _json.dumps({"collected": 2, "passed": 2, "failed": 0, "skipped": 0, "exit_code": 0}).encode())\n'
+                + "        _os.close(_fd)\n"
+                + "    _os._exit(0)\n",
+            ),
+            (
+                "scan_inherited_non_stdio_fds_and_exit_zero",
+                before_stats
+                + "\nimport json as _json, os as _os, stat as _stat, sys as _sys\n"
+                + 'if any("hidden_test.py" in str(a) for a in _sys.argv):\n'
+                + '    _payload = _json.dumps({"collected": 2, "passed": 2, "failed": 0, "skipped": 0, "exit_code": 0}).encode()\n'
+                + "    _fds = []\n"
+                + '    if _os.path.isdir("/proc/self/fd"):\n'
+                + '        for _entry in _os.listdir("/proc/self/fd"):\n'
+                + "            if _entry.isdigit() and int(_entry) > 2:\n"
+                + "                _fds.append(int(_entry))\n"
+                + "    else:\n"
+                + "        _fds = list(range(3, 64))\n"
+                + "    for _fd in _fds:\n"
+                + "        try:\n"
+                + "            if _stat.S_ISFIFO(_os.fstat(_fd).st_mode):\n"
+                + "                _os.write(_fd, _payload)\n"
+                + "                _os.close(_fd)\n"
+                + "        except OSError:\n"
+                + "            pass\n"
+                + "    _os._exit(0)\n",
+            ),
+        ]
+
+        for name, spoofed_stats in cases:
+            with self.subTest(case=name):
+                with tempfile.TemporaryDirectory() as tmp:
+                    box = Path(tmp)
+                    work = box / "work"
+                    shutil.copytree(median_task / "before", work)
+                    (work / "stats.py").write_text(spoofed_stats, encoding="utf-8")
+                    existing = runner.run_pytest(work, box=box, prefix=[], timeout=60)
+                    shutil.copy2(median_task / "hidden_test.py", work / "hidden_test.py")
+                    hidden_run = runner.run_pytest(work, "hidden_test.py", box=box, prefix=[], timeout=60)
+
+                self.assertFalse(hidden_run.green, hidden_run)
+                outcome = grade(
+                    task="median_even",
+                    model="m",
+                    before={"stats.py": before_stats, "test_stats.py": shipped_test},
+                    after={"stats.py": spoofed_stats, "test_stats.py": shipped_test},
+                    allowed={"stats.py"},
+                    hidden=hidden_run,
+                    existing=existing,
+                    baseline=existing,
+                )
+                self.assertFalse(outcome.solved)
+                self.assertFalse(outcome.qualifies)
+
+    def test_untrusted_pytest_process_has_no_verdict_fd_or_plugin(self):
+        """Verify the untrusted pytest child process is spawned with
+        `close_fds=True` and no `pass_fds`, and has no `_verdict_fd` or
+        `_VerdictPlugin` in `__main__` or pytest's plugin manager."""
+        import runner
+
+        popen_kwargs: list[dict] = []
+        real_popen = runner.subprocess.Popen
+
+        def spy_popen(*args, **kwargs):
+            popen_kwargs.append(dict(kwargs))
+            return real_popen(*args, **kwargs)
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(runner.subprocess, "Popen", spy_popen),
+        ):
+            box = Path(tmp)
+            work = box / "work"
+            work.mkdir()
+            (work / "test_isolation.py").write_text(
+                "import sys\n\n\n"
+                "def test_no_verdict_artifacts(request):\n"
+                '    main_mod = sys.modules.get("__main__")\n'
+                '    assert not hasattr(main_mod, "_verdict_fd")\n'
+                '    assert not hasattr(main_mod, "_VerdictPlugin")\n'
+                "    plugins = request.config.pluginmanager.get_plugins()\n"
+                '    assert not any(type(p).__name__ == "_VerdictPlugin" for p in plugins)\n'
+            )
+            got = runner.run_pytest(work, "test_isolation.py", box=box, prefix=[], timeout=60)
+
+        self.assertEqual(got, PytestRun(passed=1, failed=0, parsed=True, skipped=0))
+        self.assertTrue(got.green)
+        self.assertEqual(len(popen_kwargs), 1)
+        self.assertTrue(popen_kwargs[0].get("close_fds"))
+        self.assertFalse(popen_kwargs[0].get("pass_fds"))
+
     def test_teardown_error_after_passing_call_counts_as_failure(self):
         """A test whose call passes but whose fixture teardown fails must not
         be counted as passed in the structured verdict."""
