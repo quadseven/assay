@@ -118,7 +118,7 @@ measure; these are the settings the suites read:
 | `--agent`, `--label`, `--endpoint` | command line | Required agent command, result label and model-server `HOST:PORT` for agentic_coding. |
 | `--env`, `--endpoint-model` | command line | Pass the agent its proxy address through `{endpoint_host}` and `{endpoint_port}` in `--env` values; set the wire model when it differs from the label. |
 | `--base-url`, `--models` | command line | Optional review_quality endpoint and served model IDs; hosted runs require `OPENCODE_GO_API_KEY`. |
-| `--repo`, `--rescore` | command line | loom_lanes needs target repositories and authenticated `gh`, or a saved collection to rescore. |
+| `--repo`, `--allow-cross-repo`, `--rescore` | command line | loom_lanes needs target repositories and authenticated `gh`, or a saved collection to rescore; `--allow-cross-repo` allowlists cross-repo ticket lookups beyond `--repo`. |
 | `--grug`, `--loom` | command line | Local source checkouts required by loom_gates replay. |
 | `--grug`, `--live`, `--pipeline`, `--corpus`, `--out`, `--show`, `--cache`, `--workers`, `--seed`, `--only`, `--sample` | command line | lane_review runner (`lr_runner.py`) replays a local `--grug` checkout (or `--pipeline` with `LR_GATEWAY_URL`) or recorded `--live` verdicts; optional `--corpus`, `--out`, `--show` (`missed`, `fp`, `all`), `--cache`, `--workers` (default `2`), `--seed` (default `0`), `--only`, and `--sample`. |
 | `--historical`, `--findings`, `--rescore`, `--grug-sha`, `--out` | command line | pr_review runner (`prr_runner.py`) reads posted findings with authenticated `gh`, scores a replay's findings file, or rescores a saved run; `--out` writes results and `--grug-sha` records the reviewer revision. |
