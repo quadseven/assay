@@ -120,6 +120,7 @@ from ac_sandbox import (  # noqa: E402, F401
     toolchain_files,
 )
 from ac_sweep import (  # noqa: E402, F401
+    _build_sweep_summary,
     _checkpoint_metadata,
     _checkpoint_path,
     _close_proxy_quietly,
@@ -133,6 +134,8 @@ from ac_sweep import (  # noqa: E402, F401
     _SweepCoordinator,
     _validate_checkpoint_result,
     _write_sweep_results,
+    rescore_data,
+    rescore_file,
 )
 from checkpoint import CheckpointError, RunCheckpoint  # noqa: E402, F401
 from grade import Outcome, PytestRun, grade, read_pytest_run  # noqa: E402, F401
@@ -166,16 +169,16 @@ class _CompatModule(types.ModuleType):
             setattr(target, name, value)
 
 
-def _parse_args() -> argparse.Namespace:
+def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--agent", required=True, help="shell prefix, e.g. 'claude-or <target> <model>'")
-    ap.add_argument("--label", required=True, help="model name recorded in the result")
+    ap.add_argument("--agent", default=None, help="shell prefix, e.g. 'claude-or <target> <model>'")
+    ap.add_argument("--label", default=None, help="model name recorded in the result")
     ap.add_argument("--task", action="append", help="run only these tasks (repeatable)")
-    ap.add_argument("--timeout", type=int, default=900)
+    ap.add_argument("--timeout", type=int, default=None, help="per-task timeout in seconds (default: 900)")
     ap.add_argument(
         "--workers",
         type=int,
-        default=1,
+        default=None,
         help="number of parallel worker threads with isolated model proxies (default: 1)",
     )
     ap.add_argument(
@@ -185,7 +188,7 @@ def _parse_args() -> argparse.Namespace:
     )
     ap.add_argument(
         "--endpoint",
-        required=True,
+        default=None,
         metavar="HOST:PORT",
         help="the model server; the ONE address the agent may open, through an inference-only proxy this runner holds",
     )
@@ -201,11 +204,62 @@ def _parse_args() -> argparse.Namespace:
         help="KEY=VALUE passed to the agent; {endpoint_host} and {endpoint_port} expand to the proxy",
     )
     ap.add_argument("--out", default="")
-    return ap.parse_args()
+    ap.add_argument(
+        "--rescore",
+        default=None,
+        metavar="RESULT_JSON",
+        help="re-grade a stored result JSON offline using grade.py with zero network, model, or sandbox calls",
+    )
+    return ap.parse_args(argv)
 
 
-def main() -> int:
-    args = _parse_args()
+def _check_rescore_conflicts(args: argparse.Namespace) -> str | None:
+    conflicts: list[str] = []
+    if args.agent is not None:
+        conflicts.append("--agent")
+    if args.label is not None:
+        conflicts.append("--label")
+    if args.endpoint is not None:
+        conflicts.append("--endpoint")
+    if args.endpoint_model is not None:
+        conflicts.append("--endpoint-model")
+    if args.env:
+        conflicts.append("--env")
+    if args.task:
+        conflicts.append("--task")
+    if args.out:
+        conflicts.append("--out")
+    if args.resume:
+        conflicts.append("--resume")
+    if args.workers is not None:
+        conflicts.append("--workers")
+    if args.timeout is not None:
+        conflicts.append("--timeout")
+    if conflicts:
+        return f"--rescore cannot be combined with {', '.join(conflicts)}"
+    return None
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _parse_args(argv)
+    if args.rescore is not None:
+        if conflict := _check_rescore_conflicts(args):
+            print(conflict, file=sys.stderr)
+            return 2
+        return rescore_file(Path(args.rescore))
+
+    missing = [
+        flag
+        for flag, val in (("--agent", args.agent), ("--label", args.label), ("--endpoint", args.endpoint))
+        if not val
+    ]
+    if missing:
+        print(f"the following arguments are required: {', '.join(missing)}", file=sys.stderr)
+        return 2
+    if args.timeout is None:
+        args.timeout = 900
+    if args.workers is None:
+        args.workers = 1
     if args.workers < 1:
         print(f"--workers must be >= 1, got {args.workers}", file=sys.stderr)
         return 2

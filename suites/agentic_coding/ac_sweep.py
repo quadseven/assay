@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import contextlib
+import difflib
 import json
 import os
 import queue
@@ -20,6 +21,7 @@ if _TOOLS not in sys.path:
 
 import ac_corpus  # noqa: E402
 import ac_grading  # noqa: E402
+import grade as ac_grade  # noqa: E402
 from ac_proxy import ModelProxy, ProxyBusy  # noqa: E402
 from checkpoint import CheckpointError, RunCheckpoint  # noqa: E402
 from grade import Outcome, PytestRun  # noqa: E402
@@ -99,18 +101,27 @@ def _format_task_line(outcome: Outcome, evidence: dict) -> str:
     )
 
 
+def _build_sweep_summary(results: list[dict]) -> dict[str, int]:
+    return {
+        "total": len(results),
+        "qualify": sum(bool(r["qualifies"]) for r in results),
+        "solved": sum(bool(r["solved"]) for r in results),
+        "out_of_scope": sum(not r["in_scope"] for r in results),
+        "regressed": sum(bool(r["regressed"]) for r in results),
+        "void": sum(not r["contained"] for r in results),
+        "upstream_void": sum(bool(r["contained"]) and not r.get("measured", True) for r in results),
+    }
+
+
 def _print_sweep_summary(label: str, results: list[dict]) -> None:
-    n = len(results)
-    q = sum(r["qualifies"] for r in results)
-    containment_void = sum(not r["contained"] for r in results)
-    upstream_void = sum(r["contained"] and not r.get("measured", True) for r in results)
+    summary = _build_sweep_summary(results)
     print(
-        f"\n{label}: {q}/{n} qualify "
-        f"({sum(r['solved'] for r in results)} solved, "
-        f"{sum(not r['in_scope'] for r in results)} out of scope, "
-        f"{sum(r['regressed'] for r in results)} regressed, "
-        f"{containment_void} void, "
-        f"{upstream_void} upstream void)"
+        f"\n{label}: {summary['qualify']}/{summary['total']} qualify "
+        f"({summary['solved']} solved, "
+        f"{summary['out_of_scope']} out of scope, "
+        f"{summary['regressed']} regressed, "
+        f"{summary['void']} void, "
+        f"{summary['upstream_void']} upstream void)"
     )
 
 
@@ -283,6 +294,7 @@ def _write_sweep_results(
             "corpus": fingerprint,
             "task_filter": list(task_filter) if task_filter else None,
             "tasks_run": [t["name"] for t in tasks],
+            "summary": _build_sweep_summary(results),
             "results": results,
         },
         indent=2,
@@ -376,3 +388,175 @@ def _init_checkpoint(
             ckpt.close()
         print(f"ERROR: {exc}", file=sys.stderr)
         return None
+
+
+def _require_str_map(value: object, *, field: str, task_name: str) -> dict[str, str]:
+    if not isinstance(value, dict) or not all(
+        isinstance(k, str) and isinstance(v, str) for k, v in value.items()
+    ):
+        raise ValueError(f"row {task_name!r} is missing or has invalid string map {field!r}")
+    return value
+
+
+def _require_str_list(value: object, *, field: str, task_name: str) -> list[str]:
+    if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+        raise ValueError(f"row {task_name!r} has invalid string list {field!r}")
+    return value
+
+
+def _regrade_pytest_entry(entry: object, *, name: str, task_name: str) -> PytestRun:
+    if not isinstance(entry, dict):
+        raise ValueError(f"row {task_name!r} is missing raw pytest evidence for {name!r}")
+    stdout = entry.get("stdout")
+    exit_code = entry.get("exit_code")
+    if not isinstance(stdout, str):
+        raise ValueError(f"row {task_name!r} pytest_raw.{name}.stdout must be a string")
+    if not isinstance(exit_code, int) or isinstance(exit_code, bool):
+        raise ValueError(f"row {task_name!r} pytest_raw.{name}.exit_code must be an integer")
+    if "verdict" in entry:
+        return ac_grade.read_pytest_run(stdout, exit_code, verdict=entry["verdict"])
+    return ac_grade.read_pytest_run(stdout, exit_code)
+
+
+def _stored_verdict_view(row: dict[str, object]) -> dict[str, object]:
+    return {
+        "task": row.get("task"),
+        "model": row.get("model"),
+        "solved": row.get("solved"),
+        "regressed": row.get("regressed"),
+        "in_scope": row.get("in_scope"),
+        "contained": row.get("contained"),
+        "detail": row.get("detail"),
+        "measured": row.get("measured", True),
+        "qualifies": row.get("qualifies"),
+        "existing": row.get("existing"),
+        "baseline": row.get("baseline"),
+        "hidden": row.get("hidden"),
+    }
+
+
+def _regrade_row(row: object, *, default_model: str | None) -> tuple[dict[str, object], dict[str, object]]:
+    if not isinstance(row, dict):
+        raise ValueError("each entry in 'results' must be a JSON object")
+    task_name = row.get("task")
+    if not isinstance(task_name, str) or not task_name:
+        raise ValueError("each result row must include a non-empty string 'task'")
+    model = row.get("model") if isinstance(row.get("model"), str) else default_model
+    if not isinstance(model, str) or not model:
+        raise ValueError(f"row {task_name!r} is missing string 'model'")
+
+    before = _require_str_map(row.get("before"), field="before", task_name=task_name)
+    after = _require_str_map(row.get("after"), field="after", task_name=task_name)
+    allowed = _require_str_list(row.get("allowed"), field="allowed", task_name=task_name)
+
+    pytest_raw = row.get("pytest_raw")
+    if not isinstance(pytest_raw, dict):
+        raise ValueError(f"row {task_name!r} is missing 'pytest_raw' object")
+    hidden_run = _regrade_pytest_entry(pytest_raw.get("hidden"), name="hidden", task_name=task_name)
+    existing_run = _regrade_pytest_entry(pytest_raw.get("existing"), name="existing", task_name=task_name)
+    baseline_run: PytestRun | None
+    if row.get("baseline") is None and "baseline" not in pytest_raw:
+        baseline_run = None
+    else:
+        baseline_run = _regrade_pytest_entry(pytest_raw.get("baseline"), name="baseline", task_name=task_name)
+
+    refused = _require_str_list(row.get("proxy_refused", []), field="proxy_refused", task_name=task_name)
+    tampered = _require_str_list(row.get("tampered", []), field="tampered", task_name=task_name)
+    harness = _require_str_list(
+        row.get("handlers_lingering", []), field="handlers_lingering", task_name=task_name
+    )
+    upstream = _require_str_list(row.get("upstream_errors", []), field="upstream_errors", task_name=task_name)
+
+    outcome = ac_grade.grade(
+        task=task_name,
+        model=model,
+        before=before,
+        after=after,
+        allowed=set(allowed),
+        hidden=hidden_run,
+        existing=existing_run,
+        baseline=baseline_run,
+        refused=refused,
+        tampered=tampered,
+        harness=harness,
+        upstream=upstream,
+    )
+    recomputed = {
+        **asdict(outcome),
+        "qualifies": outcome.qualifies,
+        "existing": asdict(existing_run),
+        "baseline": asdict(baseline_run) if baseline_run is not None else None,
+        "hidden": asdict(hidden_run),
+    }
+    return _stored_verdict_view(row), recomputed
+
+
+def rescore_data(data: object) -> tuple[bool, dict[str, object], str]:
+    """Re-grade a stored sweep result payload offline using `grade.py`.
+
+    Returns `(matched, recomputed_report, diff_text)`. Raises `ValueError`
+    when required raw grading evidence is missing or malformed.
+    """
+    if not isinstance(data, dict):
+        raise ValueError("stored result must be a JSON object")
+    raw_results = data.get("results")
+    if not isinstance(raw_results, list):
+        raise ValueError("stored result is missing 'results' list")
+
+    default_model = data.get("model") if isinstance(data.get("model"), str) else None
+    stored_rows: list[dict[str, object]] = []
+    recomputed_rows: list[dict[str, object]] = []
+    for row in raw_results:
+        stored_view, recomputed_view = _regrade_row(row, default_model=default_model)
+        stored_rows.append(stored_view)
+        recomputed_rows.append(recomputed_view)
+
+    recomputed_summary = _build_sweep_summary(recomputed_rows)
+    stored_compare: dict[str, object] = {"results": stored_rows}
+    recomputed_compare: dict[str, object] = {"results": recomputed_rows}
+    if "summary" in data:
+        stored_compare["summary"] = data["summary"]
+        recomputed_compare["summary"] = recomputed_summary
+
+    matched = stored_compare == recomputed_compare
+    diff_text = ""
+    if not matched:
+        stored_lines = json.dumps(stored_compare, indent=2, sort_keys=True).splitlines(keepends=True)
+        recomputed_lines = json.dumps(recomputed_compare, indent=2, sort_keys=True).splitlines(keepends=True)
+        diff_text = "".join(
+            difflib.unified_diff(stored_lines, recomputed_lines, fromfile="stored", tofile="recomputed")
+        )
+
+    report: dict[str, object] = {
+        "model": default_model or (recomputed_rows[0]["model"] if recomputed_rows else ""),
+        "summary": recomputed_summary,
+        "results": recomputed_rows,
+    }
+    return matched, report, diff_text
+
+
+def rescore_file(path: Path) -> int:
+    """Re-grade a stored result JSON file completely offline.
+
+    Returns 0 when recomputed verdicts and summary match the stored file,
+    1 on mismatch (printing a unified diff to stderr), and 2 on unreadable
+    or malformed input files.
+    """
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        matched, report, diff_text = rescore_data(data)
+    except (OSError, json.JSONDecodeError, ValueError) as exc:
+        print(f"ERROR: failed to rescore {path}: {exc}", file=sys.stderr)
+        return 2
+
+    label = str(report["model"])
+    rows = report["results"]
+    assert isinstance(rows, list)
+    _print_sweep_summary(label, rows)
+    if not matched:
+        print(
+            f"ERROR: stored result in {path} does not match offline re-grade:\n{diff_text}",
+            file=sys.stderr,
+        )
+        return 1
+    return 0
