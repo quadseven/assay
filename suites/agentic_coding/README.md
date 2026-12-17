@@ -52,7 +52,7 @@ benchmark has not been measured on the work it would actually be given here.
 
 ## The corpus invariant
 
-`tests/test_agentic_coding_grade.py` enforces, for every task, that the
+`tests/test_agentic_coding_corpus.py` enforces, for every task, that the
 shipped tests pass on the starting tree and the hidden test **fails** on it.
 Without the first, a model can score by deleting an already-red test. Without
 the second, it can score by doing nothing. This is what keeps the published
@@ -261,7 +261,7 @@ nothing bound into it. The runner proves before a sweep that its own
 `pytest` runs inside such a box (a venv under `$HOME` would not, and the
 symptom would be every task "unsolved" with no summary, which reads like
 a model that cannot code), and the live test in
-`tests/test_agentic_coding_grade.py` installs a hidden test that IS the
+`tests/test_agentic_coding_grading_box.py` installs a hidden test that IS the
 probe: from where an agent's `conftest.py` would run, it must find the
 home directory unwritable and unreadable and the model proxy, which the
 agent could reach, closed.

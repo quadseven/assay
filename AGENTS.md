@@ -261,7 +261,7 @@ The ruleset requires a PR, `test / check` and `Grug - Chief` (read them live wit
 
 ## Traps
 
-- On macOS, the sandbox tests in `tests/test_agentic_coding_grade.py` can fail because the local sandbox differs from CI's: `test_the_agent_can_read_and_reach_only_its_box_and_the_models_inference_api` and `test_test_time_code_can_reach_neither_the_host_nor_the_model`. The symptom has been `sandbox-exec: execvp() ... Operation not permitted` and, on 2026-12-12, `'node-runs' not found ... node cannot start in the box`. Report them with the box error; the Ubuntu CI job is the verdict.
+- On macOS, the sandbox tests in `tests/test_agentic_coding_runner.py` and `tests/test_agentic_coding_grading_box.py` can fail because the local sandbox differs from CI's: `test_the_agent_can_read_and_reach_only_its_box_and_the_models_inference_api` and `test_test_time_code_can_reach_neither_the_host_nor_the_model`. The symptom has been `sandbox-exec: execvp() ... Operation not permitted` and, on 2026-12-12, `'node-runs' not found ... node cannot start in the box`. Report them with the box error; the Ubuntu CI job is the verdict.
 - A new suite goes in `pythonpath` in `pyproject.toml`, because modules import by bare name.
 - `tests/test_declared_deps.py` fails when `pyproject.toml` and the imports drift apart.
 - `tools/leakscan.py` flags a bare issue ref of two or more digits in a tracked file. Write `assay#<n>` with the real number in code and docs.

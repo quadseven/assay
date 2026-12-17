@@ -2,7 +2,8 @@
 
 The probes answer, before a test runs, whether this host can actually do
 the two things the containment and model-proxy tests in
-test_agentic_coding_grade.py need: apply a sandbox, and bind the sockets
+test_agentic_coding_runner.py, test_agentic_coding_grading_box.py, and
+test_agentic_coding_proxy.py need: apply a sandbox, and bind the sockets
 the proxy tests bind. Inside a lane sandbox both are refused even though
 the tools and the socket module are present, so presence checks skip
 nothing and the tests fail instead.
