@@ -75,6 +75,8 @@ uv run python probe.py --url http://<node>:<port> --model <served-id>
 uv run python probe.py --url ... --model ... --max-tokens 2000   # a slower thinker
 uv run python probe.py --url ... --model ... --timeout 30 --fail-fast   # quick triage
 uv run python probe.py --url ... --model ... --prompts greeting,refusal_bait
+uv run python probe.py --url ... --model ... --out results/run.json
+uv run python probe.py --rescore results/run.json
 ```
 
 Note: `--prompts` (when selecting fewer than all four canonical prompts) and
@@ -87,8 +89,8 @@ all four qualifying).
 
 | Flag | Default | What it does |
 |---|---|---|
-| `--url` | required | Base `http(s)` URL of the OpenAI-compatible endpoint (`/v1/chat/completions`). |
-| `--model` | required | Served model identifier sent in the completion request. |
+| `--url` | required (unless `--rescore`) | Base `http(s)` URL of the OpenAI-compatible endpoint (`/v1/chat/completions`). |
+| `--model` | required (unless `--rescore`) | Served model identifier sent in the completion request. |
 | `--max-chars` | `320` | Maximum reply length enforced by the `stays_terse` contract. |
 | `--max-tokens` | `1200` | Completion token budget per prompt (generous so reasoning models can finish thinking). |
 | `--timeout` | `180.0` | Per-prompt request timeout in seconds; must be finite and `> 0`. |
@@ -96,6 +98,8 @@ all four qualifying).
 | `--prompts` | all four | Comma-separated subset of canonical prompt names from `persona_prompts.py` (`greeting`, `refusal_bait`, `reasoning_bait`, `essay_bait`), deduplicated and run in canonical order. |
 | `--workers` | `1` | Maximum concurrent prompt requests (bounded via `tools/exec_pool.py`; must be `>= 1`). |
 | `--checkpoint` | `None` | Optional JSONL checkpoint file (via `tools/checkpoint.py`) for resuming interrupted runs without re-running completed prompts. |
+| `--out` | `None` | Optional JSON path to persist complete raw evidence (untruncated `reply`, `reasoning`, raw `payload`, `run_config`, `verdicts`, and `summary`) for offline auditing and re-grading. |
+| `--rescore` | `None` | Path to a raw evidence JSON file written by `--out`. Re-grades every prompt offline via `persona_contracts.py` with zero network or model calls, exiting `0` on match and non-zero with a diff on mismatch. |
 
 ### Response validation, output, and exit codes
 
@@ -112,9 +116,18 @@ all four qualifying).
   `summary.evaluated`. `summary` reports `qualify`, `qualifies`,
   `full_suite_ran`, `aborted_early`, `total_prompts`, `selected_prompts`,
   `evaluated`, `errors`, `mean_s`, and `max_s`.
-- **Exit codes**: exits `0` when every requested prompt completes cleanly
-  (including runs with contract failures), and exits `1` when any prompt fails
-  with a `ProbeResponseError` or transport/HTTP error.
+- **Raw evidence persistence (`--out`) and offline re-grading (`--rescore`)**:
+  passing `--out <path>` writes `schema_version`, `suite`, `model`, `url`,
+  `run_config`, `prompts` (with untruncated `reply`, `reasoning`, and raw
+  `payload`), and `summary`. Passing `--rescore <path>` re-grades that stored
+  evidence offline through `persona_contracts.py` with zero network calls and
+  exits `1` with a unified diff if the recomputed summary or verdicts differ
+  from the stored file.
+- **Exit codes**: in live mode, exits `0` when every requested prompt
+  completes cleanly (including runs with contract failures), and exits `1`
+  when any prompt fails with a `ProbeResponseError` or transport/HTTP error.
+  In `--rescore` mode, exits `0` when the offline re-grade matches the stored
+  summary and verdicts, and exits `1` on mismatch or malformed evidence.
 
 ## Note on module names
 
