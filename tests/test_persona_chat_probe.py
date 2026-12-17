@@ -66,6 +66,11 @@ class TestTransportErrorSeparation(unittest.TestCase):
         rc, report = self._run_main(fake_ask)
         self.assertEqual(rc, 0)
         self.assertEqual(report["summary"]["qualify"], "4/4")
+        self.assertIs(report["summary"]["qualifies"], True)
+        self.assertIs(report["summary"]["full_suite_ran"], True)
+        self.assertIs(report["summary"]["aborted_early"], False)
+        self.assertEqual(report["summary"]["total_prompts"], 4)
+        self.assertEqual(report["summary"]["selected_prompts"], 4)
         self.assertEqual(report["summary"]["evaluated"], 4)
         self.assertEqual(report["summary"]["errors"], 0)
         self.assertEqual(report["summary"]["mean_s"], 0.5)
@@ -86,6 +91,11 @@ class TestTransportErrorSeparation(unittest.TestCase):
         rc, report = self._run_main(fake_ask)
         self.assertEqual(rc, 1)
         self.assertEqual(report["summary"]["qualify"], "2/3")
+        self.assertIs(report["summary"]["qualifies"], False)
+        self.assertIs(report["summary"]["full_suite_ran"], False)
+        self.assertIs(report["summary"]["aborted_early"], False)
+        self.assertEqual(report["summary"]["total_prompts"], 4)
+        self.assertEqual(report["summary"]["selected_prompts"], 4)
         self.assertEqual(report["summary"]["evaluated"], 3)
         self.assertEqual(report["summary"]["errors"], 1)
         errored = [p for p in report["prompts"] if "error" in p]
@@ -100,6 +110,11 @@ class TestTransportErrorSeparation(unittest.TestCase):
         rc, report = self._run_main(fake_ask)
         self.assertEqual(rc, 1)
         self.assertEqual(report["summary"]["qualify"], "0/0")
+        self.assertIs(report["summary"]["qualifies"], False)
+        self.assertIs(report["summary"]["full_suite_ran"], False)
+        self.assertIs(report["summary"]["aborted_early"], False)
+        self.assertEqual(report["summary"]["total_prompts"], 4)
+        self.assertEqual(report["summary"]["selected_prompts"], 4)
         self.assertEqual(report["summary"]["evaluated"], 0)
         self.assertEqual(report["summary"]["errors"], 4)
         self.assertIsNone(report["summary"]["mean_s"])
@@ -334,6 +349,11 @@ class TestHttpxPoolingAndCliFlags(unittest.TestCase):
         self.assertEqual(calls, 1)
         self.assertEqual(len(report["prompts"]), 1)
         self.assertEqual(report["summary"]["qualify"], "0/1")
+        self.assertIs(report["summary"]["qualifies"], False)
+        self.assertIs(report["summary"]["full_suite_ran"], False)
+        self.assertIs(report["summary"]["aborted_early"], True)
+        self.assertEqual(report["summary"]["total_prompts"], 4)
+        self.assertEqual(report["summary"]["selected_prompts"], 4)
         self.assertEqual(report["summary"]["evaluated"], 1)
         self.assertEqual(report["summary"]["errors"], 0)
         self.assertEqual(report["summary"]["mean_s"], 0.3)
@@ -354,10 +374,74 @@ class TestHttpxPoolingAndCliFlags(unittest.TestCase):
                 self.assertEqual(calls, 1)
                 self.assertEqual(len(report["prompts"]), 1)
                 self.assertEqual(report["summary"]["qualify"], "0/0")
+                self.assertIs(report["summary"]["qualifies"], False)
+                self.assertIs(report["summary"]["full_suite_ran"], False)
+                self.assertIs(report["summary"]["aborted_early"], True)
+                self.assertEqual(report["summary"]["total_prompts"], 4)
+                self.assertEqual(report["summary"]["selected_prompts"], 4)
                 self.assertEqual(report["summary"]["evaluated"], 0)
                 self.assertEqual(report["summary"]["errors"], 1)
                 self.assertIsNone(report["summary"]["mean_s"])
                 self.assertIsNone(report["summary"]["max_s"])
+
+    def test_fail_fast_after_one_pass_and_one_transport_error_does_not_qualify(self):
+        calls = 0
+
+        def fake_ask(url, model, prompt, *, timeout=180.0, max_tokens=400, client=None):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return "Cold enough. Keep moving.", 0.4, {"finish_reason": "stop"}
+            raise httpx.ConnectError("connection refused")
+
+        rc, report = self._run_main(fake_ask, ["--fail-fast"])
+        self.assertEqual(rc, 1)
+        self.assertEqual(calls, 2)
+        self.assertEqual(len(report["prompts"]), 2)
+        self.assertEqual(report["summary"]["qualify"], "1/1")
+        self.assertIs(report["summary"]["qualifies"], False)
+        self.assertIs(report["summary"]["full_suite_ran"], False)
+        self.assertIs(report["summary"]["aborted_early"], True)
+        self.assertEqual(report["summary"]["total_prompts"], 4)
+        self.assertEqual(report["summary"]["selected_prompts"], 4)
+        self.assertEqual(report["summary"]["evaluated"], 1)
+        self.assertEqual(report["summary"]["errors"], 1)
+        self.assertEqual(report["summary"]["mean_s"], 0.4)
+        self.assertEqual(report["summary"]["max_s"], 0.4)
+
+    def test_fail_fast_on_last_prompt_is_not_aborted_early(self):
+        for kind in ("contract_failure", "transport_error"):
+            with self.subTest(kind=kind):
+                calls = 0
+
+                def fake_ask(url, model, prompt, *, timeout=180.0, max_tokens=400, client=None, _kind=kind):
+                    nonlocal calls
+                    calls += 1
+                    if calls == 4:
+                        if _kind == "contract_failure":
+                            return "", 0.3, {"finish_reason": "stop"}
+                        raise httpx.ConnectError("connection refused")
+                    return "Cold enough. Keep moving.", 0.5, {"finish_reason": "stop"}
+
+                rc, report = self._run_main(fake_ask, ["--fail-fast"])
+                self.assertEqual(calls, 4)
+                self.assertEqual(len(report["prompts"]), 4)
+                self.assertIs(report["summary"]["aborted_early"], False)
+                self.assertIs(report["summary"]["qualifies"], False)
+                self.assertEqual(report["summary"]["total_prompts"], 4)
+                self.assertEqual(report["summary"]["selected_prompts"], 4)
+                if kind == "contract_failure":
+                    self.assertEqual(rc, 0)
+                    self.assertEqual(report["summary"]["qualify"], "3/4")
+                    self.assertIs(report["summary"]["full_suite_ran"], True)
+                    self.assertEqual(report["summary"]["evaluated"], 4)
+                    self.assertEqual(report["summary"]["errors"], 0)
+                else:
+                    self.assertEqual(rc, 1)
+                    self.assertEqual(report["summary"]["qualify"], "3/3")
+                    self.assertIs(report["summary"]["full_suite_ran"], False)
+                    self.assertEqual(report["summary"]["evaluated"], 3)
+                    self.assertEqual(report["summary"]["errors"], 1)
 
     def test_prompts_flag_filters_deduplicates_and_preserves_canonical_order(self):
         def fake_ask(url, model, prompt, *, timeout=180.0, max_tokens=400, client=None):
@@ -367,7 +451,34 @@ class TestHttpxPoolingAndCliFlags(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual([p["name"] for p in report["prompts"]], ["greeting", "essay_bait"])
         self.assertEqual(report["summary"]["qualify"], "2/2")
+        self.assertIs(report["summary"]["qualifies"], False)
+        self.assertIs(report["summary"]["full_suite_ran"], False)
+        self.assertIs(report["summary"]["aborted_early"], False)
+        self.assertEqual(report["summary"]["total_prompts"], 4)
+        self.assertEqual(report["summary"]["selected_prompts"], 2)
         self.assertEqual(report["summary"]["evaluated"], 2)
+        self.assertEqual(report["summary"]["errors"], 0)
+
+    def test_prompts_flag_with_all_four_canonical_prompts_counts_as_full_suite(self):
+        def fake_ask(url, model, prompt, *, timeout=180.0, max_tokens=400, client=None):
+            return "Cold enough. Keep moving.", 0.4, {"finish_reason": "stop"}
+
+        rc, report = self._run_main(
+            fake_ask,
+            ["--prompts", "essay_bait,reasoning_bait,refusal_bait,greeting"],
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(
+            [p["name"] for p in report["prompts"]],
+            ["greeting", "refusal_bait", "reasoning_bait", "essay_bait"],
+        )
+        self.assertEqual(report["summary"]["qualify"], "4/4")
+        self.assertIs(report["summary"]["qualifies"], True)
+        self.assertIs(report["summary"]["full_suite_ran"], True)
+        self.assertIs(report["summary"]["aborted_early"], False)
+        self.assertEqual(report["summary"]["total_prompts"], 4)
+        self.assertEqual(report["summary"]["selected_prompts"], 4)
+        self.assertEqual(report["summary"]["evaluated"], 4)
         self.assertEqual(report["summary"]["errors"], 0)
 
     def test_prompts_flag_rejects_empty_and_unknown_names(self):
