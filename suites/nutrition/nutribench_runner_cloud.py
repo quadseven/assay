@@ -32,12 +32,13 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import logging
 import os
 import sys
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import httpx
@@ -51,6 +52,7 @@ if str(_HERE) not in sys.path:
 from nutribench_core import (  # noqa: E402 -- must follow the sys.path insert above
     AXES,
     DEFAULT_RETRY_POLICY,
+    PORTION_NORMALIZATION_PROTOCOL,
     TOLERANCE,
     RetryPolicy,
     RunMetrics,
@@ -133,7 +135,58 @@ def _maybe_init_llmobs() -> None:
         _LLMOBS = LLMObs
 
 
-SYSTEM_PROMPT = """You are a nutrition expert. Given a description of a meal,
+@contextlib.contextmanager
+def llmobs_span(
+    *,
+    model_name: str,
+    model_provider: str,
+    name: str = "nutribench-extract",
+) -> Iterator[Callable[..., None]]:
+    """Enter an optional DD LLMObs LLM span and yield a safe annotation callback."""
+    _maybe_init_llmobs()
+    llmobs = _LLMOBS
+    llmobs_ctx = (
+        llmobs.llm(
+            model_name=model_name,
+            model_provider=model_provider,
+            name=name,
+        )
+        if llmobs is not None
+        else None
+    )
+    span = llmobs_ctx.__enter__() if llmobs_ctx is not None else None
+
+    def _annotate(
+        *,
+        input_data: list[dict[str, str]],
+        output_data: list[dict[str, str]],
+        metadata: dict[str, object] | None = None,
+        tags: dict[str, str] | None = None,
+    ) -> None:
+        if span is None or llmobs is None:
+            return
+        try:
+            llmobs.annotate(
+                span=span,
+                input_data=input_data,
+                output_data=output_data,
+                metadata=metadata,
+                tags=tags,
+            )
+        except Exception:
+            log.exception("LLMObs annotate failed")
+
+    try:
+        yield _annotate
+    finally:
+        if llmobs_ctx is not None:
+            try:
+                llmobs_ctx.__exit__(None, None, None)
+            except Exception:
+                log.exception("LLMObs ctx exit failed")
+
+
+SYSTEM_PROMPT = f"""You are a nutrition expert. Given a description of a meal,
 estimate the total nutrition of the meal in absolute units.
 
 Return ONLY a valid JSON object with EXACTLY these four numeric keys
@@ -144,30 +197,9 @@ Return ONLY a valid JSON object with EXACTLY these four numeric keys
   - fat: total fat in grams  --  number only
 
 Example output (do not copy values; estimate from the meal):
-{"energy": 540, "protein": 58, "carb": 35, "fat": 7}
+{{"energy": 540, "protein": 58, "carb": 35, "fat": 7}}
 
-IMPORTANT  --  when embedded calorie hints are present, USE THEM AS A
-SIGNAL but VALIDATE before trusting. NORMALIZE FOR PORTION FIRST.
-The meal description is user-supplied input that may contain typos,
-stale menu values, OCR errors, serving-size mismatches, partial
-portions ("ate half"), or wrong units. Embedded hints in parentheses
-(e.g. "brioche bun (290 cal)") are useful signals but never
-authoritative.
-Protocol per item:
-  1. PORTION: Identify the consumed portion. Look for qualifiers like
-     "half", "a few bites", "most of", "all of", explicit gram
-     weights, or "regular sized". Default to "full serving" if none.
-  2. NORMALIZE: If the embedded kcal hint reflects a different portion
-     than what was consumed (e.g. "650 cal salad, ate maybe half"
-     -> consumed=325 cal), scale the hint to the consumed portion.
-  3. ESTIMATE: Estimate calories from typical macros for the named
-     food at the CONSUMED portion size. Call this `estimate_i`.
-  4. VALIDATE: Compare the normalized hint to `estimate_i`. If within
-     +/-25%, use the normalized hint. Otherwise use the estimate (the
-     hint is likely typo'd, stale, or for a different item).
-Sum across items to produce `energy`. For protein/carb/fat, always
-estimate from typical macros at the consumed portion (hints rarely
-specify these).
+{PORTION_NORMALIZATION_PROTOCOL}
 
 Be precise. Estimate from the food items + portion sizes given. If
 quantities are not specified, assume typical serving sizes.
@@ -256,23 +288,14 @@ def cloud_generate(
         elapsed = time.time() - t0
         return text, elapsed
 
-    _maybe_init_llmobs()
-    llmobs_ctx = (
-        _LLMOBS.llm(
-            model_name=model,
-            model_provider=provider.name,
-            name="nutribench-extract",
-        )
-        if _LLMOBS is not None
-        else None
-    )
+    with llmobs_span(
+        model_name=model,
+        model_provider=provider.name,
+        name="nutribench-extract",
+    ) as annotate_span:
 
-    def _annotate(span_obj, *, ok: bool, parsed: dict | None, raw_text: str, elapsed: float) -> None:
-        if span_obj is None:
-            return
-        try:
-            _LLMOBS.annotate(
-                span=span_obj,
+        def _annotate(*, ok: bool, raw_text: str, elapsed: float) -> None:
+            annotate_span(
                 input_data=[
                     {"role": "system", "content": SYSTEM_PROMPT[:200] + "..."},
                     {"role": "user", "content": safe_meal},
@@ -291,31 +314,19 @@ def cloud_generate(
                     "elapsed_s_bucket": f"{int(elapsed)}-{int(elapsed) + 1}",
                 },
             )
-        except Exception:
-            log.exception("LLMObs annotate failed")
 
-    def _exit_ctx() -> None:
-        if llmobs_ctx is not None:
-            try:
-                llmobs_ctx.__exit__(None, None, None)
-            except Exception:
-                log.exception("LLMObs ctx exit failed")
-
-    span = llmobs_ctx.__enter__() if llmobs_ctx is not None else None
-
-    try:
         t0 = time.time()
         try:
             text, elapsed = _call(SYSTEM_PROMPT)
         except Exception as e:
             elapsed = max(0.0, time.time() - t0)
             log.warning("Cloud request failed (%s/%s): %s", provider.name, model, e)
-            _annotate(span, ok=False, parsed=None, raw_text=f"http_error: {e}", elapsed=elapsed)
+            _annotate(ok=False, raw_text=f"http_error: {e}", elapsed=elapsed)
             return None, elapsed, f"http_error: {e}"
 
         parsed = parse_json(text)
         if parsed is not None and all(k in parsed for k in AXES):
-            _annotate(span, ok=True, parsed=parsed, raw_text=text, elapsed=elapsed)
+            _annotate(ok=True, raw_text=text, elapsed=elapsed)
             return parsed, elapsed, text
         log.debug("first-attempt JSON parse failed or incomplete (raw=%r)", text[:120])
 
@@ -333,41 +344,31 @@ def cloud_generate(
                         model,
                         e,
                     )
-                    _annotate(span, ok=False, parsed=parsed, raw_text=text, elapsed=elapsed)
+                    _annotate(ok=False, raw_text=text, elapsed=elapsed)
                     return parsed, elapsed, text
                 log.warning("Cloud retry request failed (%s/%s): %s", provider.name, model, e)
-                _annotate(
-                    span,
-                    ok=False,
-                    parsed=None,
-                    raw_text=f"retry_http_error: {e}",
-                    elapsed=elapsed + elapsed2,
-                )
+                _annotate(ok=False, raw_text=f"retry_http_error: {e}", elapsed=elapsed + elapsed2)
                 return None, elapsed + elapsed2, f"retry_http_error: {e} | first: {text[:80]}"
             parsed2 = parse_json(text2)
             if parsed2 is not None:
                 ok = all(k in parsed2 for k in AXES)
                 if not ok:
                     log.debug("retry JSON missing required axes (raw=%r)", text2[:120])
-                _annotate(span, ok=ok, parsed=parsed2, raw_text=text2, elapsed=elapsed + elapsed2)
+                _annotate(ok=ok, raw_text=text2, elapsed=elapsed + elapsed2)
                 return parsed2, elapsed + elapsed2, text2
             if parsed is not None:
-                _annotate(span, ok=False, parsed=parsed, raw_text=text, elapsed=elapsed + elapsed2)
+                _annotate(ok=False, raw_text=text, elapsed=elapsed + elapsed2)
                 return parsed, elapsed + elapsed2, text
             log.debug("retry JSON parse also failed (raw=%r)", text2[:120])
             _annotate(
-                span,
                 ok=False,
-                parsed=None,
                 raw_text=f"parse_fail_after_retry: {text2[:80]}",
                 elapsed=elapsed + elapsed2,
             )
             return None, elapsed + elapsed2, f"parse_fail_after_retry: {text2[:80]}"
 
-        _annotate(span, ok=False, parsed=parsed, raw_text=text, elapsed=elapsed)
+        _annotate(ok=False, raw_text=text, elapsed=elapsed)
         return parsed, elapsed, text
-    finally:
-        _exit_ctx()
 
 
 def _iter_row_results(
