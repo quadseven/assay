@@ -214,30 +214,44 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def _check_rescore_conflicts(args: argparse.Namespace) -> str | None:
-    conflicts: list[str] = []
-    if args.agent is not None:
-        conflicts.append("--agent")
-    if args.label is not None:
-        conflicts.append("--label")
-    if args.endpoint is not None:
-        conflicts.append("--endpoint")
-    if args.endpoint_model is not None:
-        conflicts.append("--endpoint-model")
-    if args.env:
-        conflicts.append("--env")
-    if args.task:
-        conflicts.append("--task")
-    if args.out:
-        conflicts.append("--out")
-    if args.resume:
-        conflicts.append("--resume")
-    if args.workers is not None:
-        conflicts.append("--workers")
-    if args.timeout is not None:
-        conflicts.append("--timeout")
+    checks = (
+        ("--agent", args.agent is not None),
+        ("--label", args.label is not None),
+        ("--endpoint", args.endpoint is not None),
+        ("--endpoint-model", args.endpoint_model is not None),
+        ("--env", bool(args.env)),
+        ("--task", bool(args.task)),
+        ("--out", bool(args.out)),
+        ("--resume", bool(args.resume)),
+        ("--workers", args.workers is not None),
+        ("--timeout", args.timeout is not None),
+    )
+    conflicts = [flag for flag, present in checks if present]
     if conflicts:
         return f"--rescore cannot be combined with {', '.join(conflicts)}"
     return None
+
+
+def _validate_run_args(args: argparse.Namespace) -> tuple[str, int] | str:
+    missing = [
+        flag
+        for flag, val in (("--agent", args.agent), ("--label", args.label), ("--endpoint", args.endpoint))
+        if not val
+    ]
+    if missing:
+        return f"the following arguments are required: {', '.join(missing)}"
+    if args.timeout is None:
+        args.timeout = 900
+    if args.workers is None:
+        args.workers = 1
+    if args.workers < 1:
+        return f"--workers must be >= 1, got {args.workers}"
+    if args.resume and not args.out:
+        return "--resume requires --out"
+    host, _, port = args.endpoint.rpartition(":")
+    if not host or not port.isdigit():
+        return f"--endpoint must be HOST:PORT, got {args.endpoint!r}"
+    return host, int(port)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -248,29 +262,12 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         return rescore_file(Path(args.rescore))
 
-    missing = [
-        flag
-        for flag, val in (("--agent", args.agent), ("--label", args.label), ("--endpoint", args.endpoint))
-        if not val
-    ]
-    if missing:
-        print(f"the following arguments are required: {', '.join(missing)}", file=sys.stderr)
+    validated = _validate_run_args(args)
+    if isinstance(validated, str):
+        print(validated, file=sys.stderr)
         return 2
-    if args.timeout is None:
-        args.timeout = 900
-    if args.workers is None:
-        args.workers = 1
-    if args.workers < 1:
-        print(f"--workers must be >= 1, got {args.workers}", file=sys.stderr)
-        return 2
-    if args.resume and not args.out:
-        print("--resume requires --out", file=sys.stderr)
-        return 2
+    host, port_num = validated
     env = dict(kv.split("=", 1) for kv in args.env)
-    host, _, port = args.endpoint.rpartition(":")
-    if not host or not port.isdigit():
-        print(f"--endpoint must be HOST:PORT, got {args.endpoint!r}", file=sys.stderr)
-        return 2
     if unreachable := proxy_unreachable_by(env):
         print(unreachable, file=sys.stderr)
         return 2
@@ -286,7 +283,7 @@ def main(argv: list[str] | None = None) -> int:
 
         def make_proxy(worker_id: int) -> ModelProxy:
             return _create_worker_proxy(
-                worker_id, host=host, port=int(port), model=wire_model, proxy_dir=proxy_root
+                worker_id, host=host, port=port_num, model=wire_model, proxy_dir=proxy_root
             )
 
         print(f"corpus {fingerprint}\nproxying inference for {wire_model} -> {args.endpoint}\n")
