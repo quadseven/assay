@@ -189,3 +189,104 @@ def test_search_does_not_retry_non_retryable_http_status_and_returns_empty_list(
     assert result == []
     assert attempts == 1
     assert sleeps == []
+
+
+def test_parse_product_non_string_non_list_brand_uses_placeholder():
+    """Verify unexpected brand types degrade to the placeholder string."""
+    assert _parse_product(_raw(brands=12345)).brand.strip() == "--"
+
+
+def test_search_blank_query_returns_empty_without_http_call(monkeypatch):
+    """Verify blank or whitespace-only queries return [] without issuing an HTTP request."""
+    import off_retriever
+
+    called = False
+
+    def fail_client():
+        nonlocal called
+        called = True
+        raise AssertionError("HTTP client should not be called for blank queries")
+
+    monkeypatch.setattr(off_retriever, "get_http_client", fail_client)
+    assert off_retriever.search("") == []
+    assert off_retriever.search("   \t\n ") == []
+    assert not called
+
+
+def test_search_builds_request_parses_hits_and_products_and_enforces_k_limit(monkeypatch):
+    """Verify request construction, hits/products parsing, invalid-item filtering, and k cap."""
+    import httpx
+    import off_retriever
+
+    seen_requests: list[httpx.Request] = []
+    payloads = [
+        {
+            "hits": [
+                _raw(product_name=""),  # dropped: missing name
+                _raw(product_name="First", code="1001"),
+                _raw(product_name="Second", code="1002"),
+                _raw(product_name="Third", code="1003"),
+            ]
+        },
+        {
+            "products": [
+                _raw(product_name="Legacy Item", code="2001"),
+            ]
+        },
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_requests.append(request)
+        return httpx.Response(200, json=payloads[len(seen_requests) - 1], request=request)
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    monkeypatch.setattr(off_retriever, "get_http_client", lambda: client)
+    try:
+        hits_result = off_retriever.search("yogurt", k=2)
+        products_result = off_retriever.search("milk", k=5)
+    finally:
+        client.close()
+
+    assert [p.name for p in hits_result] == ["First", "Second"]
+    assert [p.name for p in products_result] == ["Legacy Item"]
+
+    req = seen_requests[0]
+    assert str(req.url).startswith(off_retriever.OFF_BASE_URL)
+    assert req.url.params["q"] == "yogurt"
+    assert req.url.params["page_size"] == "2"
+    assert req.url.params["page"] == "1"
+    assert req.headers.get("User-Agent") == off_retriever.OFF_USER_AGENT
+
+
+def test_search_handles_non_dict_payload_and_recovers_after_transient_status(monkeypatch):
+    """Verify non-dict JSON returns [] and transient HTTP 503 retries with backoff before succeeding."""
+    import http_client
+    import httpx
+    import off_retriever
+
+    sleeps: list[float] = []
+    monkeypatch.setattr(http_client.time, "sleep", sleeps.append)
+
+    responses = [
+        httpx.Response(200, json=["unexpected", "list"]),
+        httpx.Response(503, content=b"unavailable"),
+        httpx.Response(200, json={"hits": [_raw(product_name="Recovered")]}),
+    ]
+    idx = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal idx
+        resp = responses[idx]
+        idx += 1
+        return httpx.Response(resp.status_code, content=resp.content, headers=resp.headers, request=request)
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    monkeypatch.setattr(off_retriever, "get_http_client", lambda: client)
+    try:
+        assert off_retriever.search("bad-shape", k=3) == []
+        recovered = off_retriever.search("retry-ok", k=3, retries=2)
+    finally:
+        client.close()
+
+    assert [p.name for p in recovered] == ["Recovered"]
+    assert sleeps == [1.0]
