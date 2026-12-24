@@ -2,7 +2,7 @@
   "seed": 20261120,
   "total_rows": 50,
   "source": "suites/review_quality/rq_labeled_corpus.py",
-  "label_source": "curated-synthetic-deterministic",
+  "label_source": "curated-synthetic-pending-maintainer-labeling",
   "strata": [
     {
       "label": "refactor",

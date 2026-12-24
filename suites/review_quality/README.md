@@ -116,11 +116,12 @@ per-row hashes, corpus digest) for the grading harness that comes later. Each
 row is a synthetic diff, one review comment, its intent, and a label: acted on,
 or declined with a reason.
 
-The labels are a seeded synthetic draw, not a maintainer's judgment: the RNG
-picks acted on or declined and the decline reason. The sidecar records this as
-`label_source`. The slice fixes the row shape, the sampling, the strata and the
-hashes; its labels are a placeholder pending maintainer labeling, and no
-reviewer should be graded against them until a maintainer labels every row.
+The labels are curated synthetic labels, not a maintainer's judgment: the
+catalog assigns each row's acted on or declined label and decline reason
+directly. The sidecar records this as `label_source`. The slice fixes the row
+shape, the strata and the hashes; its labels are a placeholder pending
+maintainer labeling, and no reviewer should be graded against them
+until a maintainer labels every row.
 
 ## Corpus v2 (`--corpus-version v2`)
 

@@ -14,6 +14,7 @@ and label contradictions.
 
 import copy
 import json
+from pathlib import Path
 
 import pytest
 import rq_labeled_corpus
@@ -122,12 +123,22 @@ def test_metadata_says_the_labels_are_synthetic():
     metadata = _load_metadata()
     assert metadata["label_source"] == rq_labeled_corpus.LABEL_SOURCE
     assert "synthetic" in metadata["label_source"]
+    assert "pending-maintainer-labeling" in metadata["label_source"]
 
 
 def test_metadata_records_curated_synthetic_label_source():
     metadata = _load_metadata()
     assert metadata["label_source"] == rq_labeled_corpus.LABEL_SOURCE
-    assert metadata["label_source"] == "curated-synthetic-deterministic"
+    assert metadata["label_source"] == "curated-synthetic-pending-maintainer-labeling"
+
+
+def test_module_and_design_note_drop_provenance_claims_and_random_draw_claim():
+    module_text = Path(rq_labeled_corpus.__file__).read_text(encoding="utf-8")
+    readme_text = (Path(rq_labeled_corpus.__file__).parent / "README.md").read_text(encoding="utf-8")
+    assert "verified" not in module_text
+    assert "seeded synthetic draw" not in readme_text
+    assert "picks acted on or declined" not in readme_text
+    assert "until a maintainer labels every row" in readme_text
 
 
 def test_committed_files_match_a_fresh_generation():

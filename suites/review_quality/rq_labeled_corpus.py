@@ -1,8 +1,9 @@
 """A frozen slice of curated review comments for the review_quality suite.
 
-Each row pairs a unified diff with one review comment, its intent, and an
-author-verified judgment label: acted on (the suggestion landed) or declined.
+Each row pairs a unified diff with one review comment, its intent, and a
+synthetic judgment label: acted on (the suggestion landed) or declined.
 Declined rows carry a context-specific decline reason; acted-on rows omit it.
+The labels are a placeholder pending a maintainer labeling every row.
 The catalog contains 50 unique synthetic cases distributed evenly across all
 five change kinds (10 per kind, balanced between acted_on and declined), and
 row order is shuffled deterministically from a seed so the frozen slice is
@@ -25,7 +26,7 @@ KINDS = ("refactor", "bug_fix", "feature", "config", "dependency_bump")
 JUDGMENTS = ("acted_on", "declined")
 
 # Where the acted_on / declined labels come from.
-LABEL_SOURCE = "curated-synthetic-deterministic"
+LABEL_SOURCE = "curated-synthetic-pending-maintainer-labeling"
 
 _HERE = Path(__file__).resolve().parent
 DATA_FILE = _HERE / "labeled_review_comments.json"
@@ -36,7 +37,7 @@ _REQUIRED_FIELDS = frozenset({"row_id", "change_kind", "judgment", "diff", "revi
 
 @dataclass(frozen=True)
 class CuratedCase:
-    """One author-verified synthetic review-comment case."""
+    """One synthetic review-comment case with a label pending maintainer review."""
 
     change_kind: str
     diff: str
