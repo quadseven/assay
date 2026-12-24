@@ -909,6 +909,78 @@ CURATED_CASES: tuple[CuratedCase, ...] = (
 )
 
 
+def _validate_row_id(row_id: object, index: int, seen_row_ids: dict[str, int], errors: list[str]) -> str:
+    """Check row_id is a unique non-empty string and return its display form."""
+    if not isinstance(row_id, str) or not row_id.strip():
+        errors.append(f"<index:{index}>: row_id must be a non-empty string")
+    elif row_id in seen_row_ids:
+        errors.append(f"duplicate row_id {row_id!r} at indices {seen_row_ids[row_id]} and {index}")
+    else:
+        seen_row_ids[row_id] = index
+    return str(row_id)
+
+
+def _validate_decline_reason(row: dict, row_id: str, judgment: object, errors: list[str]) -> None:
+    """Require a decline_reason for declined rows and forbid it on acted_on rows."""
+    if judgment == "declined":
+        reason = row.get("decline_reason")
+        if not isinstance(reason, str) or not reason.strip():
+            errors.append(f"{row_id}: declined row must include a non-empty decline_reason")
+    elif judgment == "acted_on" and "decline_reason" in row:
+        errors.append(f"{row_id}: acted_on row must not include decline_reason")
+
+
+def _validate_text_fields(row: dict, row_id: str, errors: list[str]) -> None:
+    """Check diff, review_comment, and intent are non-empty strings of the right shape."""
+    diff = row["diff"]
+    if not isinstance(diff, str) or not diff.startswith("diff --git"):
+        errors.append(f"{row_id}: diff must start with 'diff --git'")
+    comment = row["review_comment"]
+    if not isinstance(comment, str) or not comment.strip():
+        errors.append(f"{row_id}: review_comment must be a non-empty string")
+    intent = row["intent"]
+    if not isinstance(intent, str) or not intent.strip():
+        errors.append(f"{row_id}: intent must be a non-empty string")
+
+
+def _validate_row_values(row: dict, row_id: str, errors: list[str]) -> str:
+    """Validate one row's categorical and text fields and return its judgment as text."""
+    kind = row["change_kind"]
+    if kind not in KINDS:
+        errors.append(f"{row_id}: invalid change_kind {kind!r}")
+    judgment = row["judgment"]
+    if judgment not in JUDGMENTS:
+        errors.append(f"{row_id}: invalid judgment {judgment!r}")
+    _validate_decline_reason(row, row_id, judgment, errors)
+    _validate_text_fields(row, row_id, errors)
+    return str(judgment)
+
+
+def _triple_for(row: dict) -> tuple[str, str, str] | None:
+    """Return the row's identity triple when all three parts are strings."""
+    diff = row["diff"]
+    comment = row["review_comment"]
+    intent = row["intent"]
+    if isinstance(diff, str) and isinstance(comment, str) and isinstance(intent, str):
+        return (diff, comment, intent)
+    return None
+
+
+def _validate_triples(triples: dict[tuple[str, str, str], list[tuple[str, str]]], errors: list[str]) -> None:
+    """Report duplicate and contradictory label errors for repeated identity triples."""
+    for entries in triples.values():
+        if len(entries) <= 1:
+            continue
+        colliding_ids = [rid for rid, _ in entries]
+        judgments = sorted({j for _, j in entries})
+        if len(judgments) > 1:
+            errors.append(
+                f"contradictory labels {judgments} for identical (diff, review_comment, intent) "
+                f"triple across row_ids {colliding_ids}"
+            )
+        errors.append(f"duplicate (diff, review_comment, intent) triple across row_ids {colliding_ids}")
+
+
 def validate_corpus(rows: list[dict]) -> None:
     """Validate corpus invariants and fail closed on duplicates or contradictions.
 
@@ -922,59 +994,22 @@ def validate_corpus(rows: list[dict]) -> None:
     triples: dict[tuple[str, str, str], list[tuple[str, str]]] = {}
 
     for index, row in enumerate(rows):
+        if not isinstance(row, dict):
+            errors.append(f"<index:{index}>: row must be a mapping")
+            continue
         row_id = row.get("row_id", f"<index:{index}>")
         missing = _REQUIRED_FIELDS - set(row)
         if missing:
             errors.append(f"{row_id}: missing required fields {sorted(missing)}")
             continue
 
-        if not isinstance(row_id, str) or not row_id.strip():
-            errors.append(f"<index:{index}>: row_id must be a non-empty string")
-        elif row_id in seen_row_ids:
-            errors.append(f"duplicate row_id {row_id!r} at indices {seen_row_ids[row_id]} and {index}")
-        else:
-            seen_row_ids[row_id] = index
+        display_id = _validate_row_id(row_id, index, seen_row_ids, errors)
+        judgment = _validate_row_values(row, display_id, errors)
+        triple = _triple_for(row)
+        if triple is not None:
+            triples.setdefault(triple, []).append((display_id, judgment))
 
-        kind = row["change_kind"]
-        if kind not in KINDS:
-            errors.append(f"{row_id}: invalid change_kind {kind!r}")
-
-        judgment = row["judgment"]
-        if judgment not in JUDGMENTS:
-            errors.append(f"{row_id}: invalid judgment {judgment!r}")
-
-        diff = row["diff"]
-        comment = row["review_comment"]
-        intent = row["intent"]
-        if not isinstance(diff, str) or not diff.startswith("diff --git"):
-            errors.append(f"{row_id}: diff must start with 'diff --git'")
-        if not isinstance(comment, str) or not comment.strip():
-            errors.append(f"{row_id}: review_comment must be a non-empty string")
-        if not isinstance(intent, str) or not intent.strip():
-            errors.append(f"{row_id}: intent must be a non-empty string")
-
-        if judgment == "declined":
-            reason = row.get("decline_reason")
-            if not isinstance(reason, str) or not reason.strip():
-                errors.append(f"{row_id}: declined row must include a non-empty decline_reason")
-        elif judgment == "acted_on" and "decline_reason" in row:
-            errors.append(f"{row_id}: acted_on row must not include decline_reason")
-
-        if isinstance(diff, str) and isinstance(comment, str) and isinstance(intent, str):
-            triple = (diff, comment, intent)
-            triples.setdefault(triple, []).append((str(row_id), str(judgment)))
-
-    for entries in triples.values():
-        if len(entries) > 1:
-            colliding_ids = [rid for rid, _ in entries]
-            judgments = sorted({j for _, j in entries})
-            if len(judgments) > 1:
-                errors.append(
-                    f"contradictory labels {judgments} for identical (diff, review_comment, intent) "
-                    f"triple across row_ids {colliding_ids}"
-                )
-            errors.append(f"duplicate (diff, review_comment, intent) triple across row_ids {colliding_ids}")
-
+    _validate_triples(triples, errors)
     if errors:
         raise ValueError("Invalid labeled review corpus:\n- " + "\n- ".join(errors))
 

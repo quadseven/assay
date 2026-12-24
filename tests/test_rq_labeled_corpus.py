@@ -118,6 +118,12 @@ def test_metadata_digest_matches_the_rows_and_the_pinned_value():
     assert rq_labeled_corpus.corpus_digest(rq_labeled_corpus.build_corpus()) == EXPECTED_DIGEST
 
 
+def test_metadata_says_the_labels_are_synthetic():
+    metadata = _load_metadata()
+    assert metadata["label_source"] == rq_labeled_corpus.LABEL_SOURCE
+    assert "synthetic" in metadata["label_source"]
+
+
 def test_metadata_records_curated_synthetic_label_source():
     metadata = _load_metadata()
     assert metadata["label_source"] == rq_labeled_corpus.LABEL_SOURCE
@@ -185,6 +191,14 @@ def test_validate_corpus_rejects_decline_reason_on_acted_on_row():
     acted_row["decline_reason"] = "should not be present"
 
     with pytest.raises(ValueError, match="acted_on"):
+        rq_labeled_corpus.validate_corpus(rows)
+
+
+def test_validate_corpus_rejects_non_mapping_row():
+    rows = copy.deepcopy(_load_rows())
+    rows.append("not a row mapping")
+
+    with pytest.raises(ValueError, match="row"):
         rq_labeled_corpus.validate_corpus(rows)
 
 
