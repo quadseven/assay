@@ -118,18 +118,41 @@ temperatures: long prefills are sustained load.
 
 ## Labeled review-comment slice
 
-`rq_labeled_corpus.py` writes `labeled_review_comments.json` and its
-`labeled_review_comments.metadata.json` sidecar (seed, strata of change kinds,
-per-row hashes, corpus digest) for the grading harness that comes later. Each
+`rq_labeled_corpus.py` writes `labeled_review_comments.json` (50 unique
+`(diff, review_comment, intent)` cases: 10 per change kind across `refactor`,
+`bug_fix`, `feature`, `config`, and `dependency_bump`, balanced 5 `acted_on`
+and 5 `declined` per kind) and its `labeled_review_comments.metadata.json`
+sidecar (seed, strata of change kinds, per-row hashes, corpus digest). Each
 row is a synthetic diff, one review comment, its intent, and a label: acted on,
-or declined with a reason.
+or declined with a context-specific reason.
 
 The labels are curated synthetic labels, not a maintainer's judgment: the
 catalog assigns each row's acted on or declined label and decline reason
-directly. The sidecar records this as `label_source`. The slice fixes the row
+directly. The sidecar records this as `label_source`
+(`curated-synthetic-pending-maintainer-labeling`). The slice fixes the row
 shape, the strata and the hashes; its labels are a placeholder pending
-maintainer labeling, and no reviewer should be graded against them
-until a maintainer labels every row.
+maintainer labeling, and no reviewer should be graded against them as
+maintainer ground truth until a maintainer labels every row.
+
+`rq_labeled_grade.py` is the pure grading module for this slice: it parses
+reviewer verdicts (`acted_on` or `declined`) from model JSON output, computes
+overall accuracy, separate precision and recall (never collapsed into a single
+blended score), and per-`change_kind` breakdowns, and verifies
+`labeled_review_comments.json` against `labeled_review_comments.metadata.json`
+(`total_rows`, `row_hashes`, and `digest`), failing closed on any mismatch.
+
+To run the opt-in labeled-comment evaluation alongside a runner invocation,
+pass `--labeled-comments`:
+
+```
+OPENCODE_GO_API_KEY=... uv run python suites/review_quality/rq_runner.py --reps 1 --labeled-comments --out /tmp/run-labeled
+```
+
+Default invocations without `--labeled-comments` (`10k`, `40k`, `--historical`,
+and `--rows`) do not load or execute the labeled slice. When `--labeled-comments`
+is passed, results appear in a separate `## Labeled review comments` report
+section (and `<out>/labeled_rows.json` when `--out` is set) without altering
+the synthetic recommendation chain.
 
 ## Corpus v2 (`--corpus-version v2`)
 
