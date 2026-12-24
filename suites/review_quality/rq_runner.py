@@ -35,6 +35,7 @@ import httpx
 import rq_corpus
 import rq_grade
 import rq_history
+import rq_labeled_grade
 import rq_recommend
 
 _TOOLS = str(Path(__file__).resolve().parents[2] / "tools")
@@ -59,6 +60,10 @@ _WARMUP_MAX_ATTEMPTS: contextvars.ContextVar[int | None] = contextvars.ContextVa
 SYSTEM = (
     'You review code diffs. Reply ONLY with JSON {"findings":[{"path":str,"line":int,"rule":str,'
     '"severity":"low|medium|high|critical","message":str}]}. Report real bugs; empty list only if there are none.'
+)
+LABELED_SYSTEM = (
+    "You judge whether a pull-request review comment should be acted on or declined. "
+    'Reply ONLY with JSON {"verdict":"acted_on|declined","reason":str}.'
 )
 # name -> (model id, extra body, $/M input, $/M output, Go monthly limit $).
 # A None price is not yet known: such a model runs only with --price NAME=IN,OUT,LIMIT.
@@ -626,6 +631,116 @@ def report(rows: list[dict], chain_out: str = "", policy: str = "v1") -> str:
     return render(summary) + "\n" + rq_recommend.render(rec, summary)
 
 
+def _format_labeled_prompt(row: dict) -> str:
+    """Format one labeled review-comment case for verdict triage without leaking ground truth."""
+    return (
+        f"Change kind: {row['change_kind']}\n"
+        f"Intent: {row['intent']}\n"
+        f"Review comment: {row['review_comment']}\n\n"
+        f"Diff:\n{row['diff']}"
+    )
+
+
+def estimate_labeled_plan_share(
+    models: list[str], reps: int, labeled_rows: Sequence[dict], out_tokens: int = 200
+) -> tuple[float, float]:
+    """Estimate (list-price dollars, plan allowance share) for the labeled review-comment slice."""
+    dollars = share = 0.0
+    for name in models:
+        _model, _extra, p_in, p_out, limit = MODELS[name]
+        for item in labeled_rows:
+            prompt = _format_labeled_prompt(item)
+            cost = (len(prompt) / rq_corpus.CHARS_PER_TOKEN * p_in + out_tokens * p_out) / 1e6 * reps
+            dollars += cost
+            share += cost / limit if limit else 0.0
+    return dollars, share
+
+
+async def run_labeled(
+    models: list[str],
+    reps: int,
+    concurrency: int,
+    key: str,
+    labeled_rows: Sequence[dict],
+    system: str = LABELED_SYSTEM,
+) -> list[dict]:
+    """Evaluate models on verified labeled review-comment rows and grade verdicts with rq_labeled_grade."""
+    if concurrency < 1:
+        raise ValueError("concurrency must be >= 1")
+    sem = asyncio.Semaphore(concurrency)
+
+    async def one(name: str, item: dict, rep: int) -> dict:
+        model, extra, p_in, p_out, _limit = MODELS[name]
+        prompt = _format_labeled_prompt(item)
+        async with sem:
+            out = await call(client, key, model, extra, prompt, system)
+        g = rq_labeled_grade.grade_verdict(
+            out.get("text"),
+            expected=item["judgment"],
+            failure=out.get("failure"),
+        )
+        cost = ((out.get("in_tok") or 0) * p_in + (out.get("out_tok") or 0) * p_out) / 1e6
+        return {
+            "model": name,
+            "row_id": item["row_id"],
+            "change_kind": item["change_kind"],
+            "rep": rep,
+            "status": g.status,
+            "expected": g.expected,
+            "predicted": g.predicted,
+            "correct": g.correct,
+            "seconds": out["seconds"],
+            "in_tok": out.get("in_tok"),
+            "out_tok": out.get("out_tok"),
+            "cost": cost,
+            "detail": out.get("detail"),
+        }
+
+    async with httpx.AsyncClient(timeout=TIMEOUT_S + 5) as client:
+        rows = await asyncio.gather(
+            *(one(m, item, r) for m in models for item in labeled_rows for r in range(reps))
+        )
+    return list(rows)
+
+
+def _fmt_opt_pct(value: float | None) -> str:
+    """Format an optional rate as a whole-number percentage, or '-' when undefined."""
+    return "-" if value is None else f"{value:.0%}"
+
+
+def render_labeled_report(labeled_results: list[dict], *, label_source: str = "") -> str:
+    """Render a separate Markdown section with overall and per-kind labeled-comment metrics."""
+    models = sorted({str(r["model"]) for r in labeled_results})
+    overall_lines = [
+        "| model | n | evaluated | accuracy | precision | recall | bad_json | timeout | transport_error |",
+        "|---|---|---|---|---|---|---|---|---|",
+    ]
+    kind_lines = [
+        "| model | change_kind | n | evaluated | accuracy | precision | recall |",
+        "|---|---|---|---|---|---|---|",
+    ]
+    for name in models:
+        sub = [r for r in labeled_results if r["model"] == name]
+        scored = rq_labeled_grade.score_rows(sub)
+        ov = scored.overall
+        overall_lines.append(
+            f"| {name} | {ov.total} | {ov.evaluated} | {_fmt_opt_pct(ov.accuracy)} | "
+            f"{_fmt_opt_pct(ov.precision)} | {_fmt_opt_pct(ov.recall)} | "
+            f"{ov.bad_json} | {ov.timeouts} | {ov.errors} |"
+        )
+        for kind, metrics in scored.by_kind.items():
+            kind_lines.append(
+                f"| {name} | {kind} | {metrics.total} | {metrics.evaluated} | "
+                f"{_fmt_opt_pct(metrics.accuracy)} | {_fmt_opt_pct(metrics.precision)} | "
+                f"{_fmt_opt_pct(metrics.recall)} |"
+            )
+
+    header = ["## Labeled review comments"]
+    if label_source:
+        header.append(f"label_source: `{label_source}`")
+    return "\n".join([*header, "", *overall_lines, "", "### Per change_kind", "", *kind_lines, ""])
+
+
 def _args() -> argparse.Namespace:
     ap = argparse.ArgumentParser()
     ap.add_argument("--models", default=",".join(MODELS))
@@ -658,6 +773,11 @@ def _args() -> argparse.Namespace:
         "--historical",
         action="store_true",
         help="also run the real pull requests of suites/pr_review/cases.json (diffs read with gh)",
+    )
+    ap.add_argument(
+        "--labeled-comments",
+        action="store_true",
+        help="also evaluate models on suites/review_quality/labeled_review_comments.json after verifying its metadata digest",
     )
     ap.add_argument(
         "--gh-workers",
@@ -704,18 +824,45 @@ def _args() -> argparse.Namespace:
     return args
 
 
-def _check_plan(names: list[str], reps: int, cases: list[rq_corpus.Case], max_share: float) -> None:
+def _check_plan(
+    names: list[str],
+    reps: int,
+    cases: list[rq_corpus.Case],
+    max_share: float,
+    labeled_rows: Sequence[dict] = (),
+) -> None:
     missing = unpriced(names)
     if missing:
         raise SystemExit(
             f"refusing: no list price recorded for {', '.join(missing)}; pass --price NAME=IN,OUT,LIMIT"
         )
     dollars, share = estimate_plan_share(names, reps, cases)
+    if labeled_rows:
+        labeled_dollars, labeled_share = estimate_labeled_plan_share(names, reps, labeled_rows)
+        dollars += labeled_dollars
+        share += labeled_share
     print(f"planned: ~${dollars:.2f} list price, ~{share:.1%} of the plan allowance (5-hour cap 20%)")
     if share > max_share:
         raise SystemExit(
             f"refusing: {share:.1%} exceeds --max-plan-share {max_share:.0%}; use fewer models/reps or a key that no live reviewer shares"
         )
+
+
+def _write_run_outputs(
+    out_dir: str,
+    rows: list[dict],
+    text: str,
+    labeled_results: list[dict] | None = None,
+) -> None:
+    """Write run artifacts (`rows.json`, `summary.md`, and optional `labeled_rows.json`)."""
+    if not out_dir:
+        return
+    target = Path(out_dir)
+    target.mkdir(parents=True, exist_ok=True)
+    (target / "rows.json").write_text(json.dumps(rows, indent=1))
+    (target / "summary.md").write_text(text)
+    if labeled_results is not None:
+        (target / "labeled_rows.json").write_text(json.dumps(labeled_results, indent=1))
 
 
 def main() -> int:
@@ -743,7 +890,14 @@ def main() -> int:
     cases = load_corpus(corpus_version, sizes)
     if args.historical:
         cases += rq_history.load_cases(gh_workers=args.gh_workers, no_cache=args.no_cache)
-    _check_plan(names, args.reps, cases, args.max_plan_share)
+    labeled_cases: list[dict] = []
+    labeled_meta: dict = {}
+    if args.labeled_comments:
+        labeled_cases, labeled_meta = rq_labeled_grade.load_verified_corpus()
+    if labeled_cases:
+        _check_plan(names, args.reps, cases, args.max_plan_share, labeled_cases)
+    else:
+        _check_plan(names, args.reps, cases, args.max_plan_share)
     system = Path(args.system_file).read_text() if args.system_file else SYSTEM
     rows = asyncio.run(
         run(
@@ -759,12 +913,17 @@ def main() -> int:
         )
     )
     text = report(rows, args.chain_out, policy=corpus_version)
+    labeled_results: list[dict] | None = None
+    if args.labeled_comments:
+        labeled_results = asyncio.run(run_labeled(names, args.reps, args.concurrency, key, labeled_cases))
+        text += "\n" + render_labeled_report(
+            labeled_results,
+            label_source=str(labeled_meta.get("label_source") or ""),
+        )
     print(text)
-    if args.out:
-        Path(args.out).mkdir(parents=True, exist_ok=True)
-        (Path(args.out) / "rows.json").write_text(json.dumps(rows, indent=1))
-        (Path(args.out) / "summary.md").write_text(text)
-    return 1 if _transport_error_count(rows) > 0 else 0
+    _write_run_outputs(args.out, rows, text, labeled_results=labeled_results)
+    errors = _transport_error_count(rows) + _transport_error_count(labeled_results or [])
+    return 1 if errors > 0 else 0
 
 
 if __name__ == "__main__":
