@@ -1,22 +1,28 @@
 """Pins the labeled review-comment corpus for the review_quality suite.
 
 The slice is frozen: regenerating it from the seed must reproduce the committed
-rows bit for bit. Declined rows carry a decline reason; acted-on rows do not.
-The metadata sidecar reports the seed, the strata of change kinds, a hash for
-every row, a corpus digest, and where the labels come from.
+rows bit for bit. Declined rows carry a context-specific decline reason;
+acted-on rows omit it. The metadata sidecar reports the seed, the strata of
+change kinds, a hash for every row, a corpus digest, and the curated label
+source.
 
-The labels are a seeded synthetic draw pending maintainer labeling, so these
-tests pin the slice's shape and bytes, not whether any label is right.
+These tests pin the slice's bytes and enforce corpus integrity: 50 unique
+(diff, review_comment, intent) triples, zero contradictory labels, balanced
+strata across all change kinds, and fail-closed validation against duplicates
+and label contradictions.
 """
 
+import copy
 import json
+from pathlib import Path
 
+import pytest
 import rq_labeled_corpus
 
-# Pinned by hand from the committed sidecar. Any change to the templates, the
-# sampling or the serialization changes this value and fails the test below,
-# so a drift in build_corpus is caught rather than regenerated into agreement.
-EXPECTED_DIGEST = "f97349dad8c1aa72e5a5c30baf251263291d1a026ab316f3abdcac25628687b8"
+# Pinned by hand from the committed sidecar. Any change to the curated catalog,
+# ordering, or serialization changes this value and fails the test below, so a
+# drift in build_corpus is caught rather than regenerated into agreement.
+EXPECTED_DIGEST = "253a4553684eedb8f9d04bf956b4b79057d3cfd4570a644291bb965d378375cf"
 
 
 def _load_rows() -> list[dict]:
@@ -36,7 +42,7 @@ def test_slice_is_deterministic_from_the_seed():
 
 def test_row_count_matches_the_slice_size():
     rows = _load_rows()
-    assert len(rows) == rq_labeled_corpus.SLICE_SIZE
+    assert len(rows) == rq_labeled_corpus.SLICE_SIZE == 50
 
 
 def test_every_row_has_the_required_shape():
@@ -57,19 +63,39 @@ def test_declined_rows_carry_a_decline_reason_and_acted_on_rows_do_not():
     assert declined, "the slice should contain at least one declined row"
     assert acted, "the slice should contain at least one acted-on row"
     for row in declined:
-        assert "decline_reason" in row and row["decline_reason"]
+        assert "decline_reason" in row and row["decline_reason"].strip()
     for row in acted:
         assert "decline_reason" not in row
+
+
+def test_fifty_unique_triples_and_zero_contradictory_labels():
+    rows = _load_rows()
+    by_triple: dict[tuple[str, str, str], set[str]] = {}
+    for row in rows:
+        triple = (row["diff"], row["review_comment"], row["intent"])
+        by_triple.setdefault(triple, set()).add(row["judgment"])
+
+    assert len(by_triple) == 50
+    contradictions = [triple for triple, judgments in by_triple.items() if len(judgments) > 1]
+    assert contradictions == []
+    rq_labeled_corpus.validate_corpus(rows)
 
 
 def test_strata_reported_in_metadata_matches_the_rows():
     rows = _load_rows()
     metadata = _load_metadata()
     by_kind = {kind: 0 for kind in rq_labeled_corpus.KINDS}
+    by_kind_judgment: dict[str, dict[str, int]] = {
+        kind: {j: 0 for j in rq_labeled_corpus.JUDGMENTS} for kind in rq_labeled_corpus.KINDS
+    }
     for row in rows:
         by_kind[row["change_kind"]] += 1
+        by_kind_judgment[row["change_kind"]][row["judgment"]] += 1
+
     reported = {entry["label"]: entry["n"] for entry in metadata["strata"]}
     assert reported == by_kind
+    assert all(count == 10 for count in by_kind.values())
+    assert all(counts["acted_on"] == 5 and counts["declined"] == 5 for counts in by_kind_judgment.values())
     assert sum(reported.values()) == len(rows)
 
 
@@ -97,6 +123,22 @@ def test_metadata_says_the_labels_are_synthetic():
     metadata = _load_metadata()
     assert metadata["label_source"] == rq_labeled_corpus.LABEL_SOURCE
     assert "synthetic" in metadata["label_source"]
+    assert "pending-maintainer-labeling" in metadata["label_source"]
+
+
+def test_metadata_records_curated_synthetic_label_source():
+    metadata = _load_metadata()
+    assert metadata["label_source"] == rq_labeled_corpus.LABEL_SOURCE
+    assert metadata["label_source"] == "curated-synthetic-pending-maintainer-labeling"
+
+
+def test_module_and_design_note_drop_provenance_claims_and_random_draw_claim():
+    module_text = Path(rq_labeled_corpus.__file__).read_text(encoding="utf-8")
+    readme_text = (Path(rq_labeled_corpus.__file__).parent / "README.md").read_text(encoding="utf-8")
+    assert "verified" not in module_text
+    assert "seeded synthetic draw" not in readme_text
+    assert "picks acted on or declined" not in readme_text
+    assert "until a maintainer labels every row" in readme_text
 
 
 def test_committed_files_match_a_fresh_generation():
@@ -105,7 +147,78 @@ def test_committed_files_match_a_fresh_generation():
     assert rows == fresh
 
 
-if __name__ == "__main__":
-    import pytest
+def test_validate_corpus_rejects_duplicate_triple_and_reports_colliding_row_ids():
+    rows = copy.deepcopy(_load_rows())
+    duplicate = copy.deepcopy(rows[0])
+    duplicate["row_id"] = "rq-0099"
+    rows.append(duplicate)
 
+    with pytest.raises(ValueError) as exc_info:
+        rq_labeled_corpus.validate_corpus(rows)
+
+    message = str(exc_info.value)
+    assert "duplicate" in message.lower()
+    assert rows[0]["row_id"] in message
+    assert "rq-0099" in message
+
+
+def test_validate_corpus_rejects_contradictory_label_on_identical_triple():
+    rows = copy.deepcopy(_load_rows())
+    conflicting = copy.deepcopy(rows[0])
+    conflicting["row_id"] = "rq-0100"
+    if conflicting["judgment"] == "acted_on":
+        conflicting["judgment"] = "declined"
+        conflicting["decline_reason"] = "conflicting synthetic decline reason"
+    else:
+        conflicting["judgment"] = "acted_on"
+        conflicting.pop("decline_reason", None)
+    rows.append(conflicting)
+
+    with pytest.raises(ValueError) as exc_info:
+        rq_labeled_corpus.validate_corpus(rows)
+
+    message = str(exc_info.value)
+    assert "contradictory" in message.lower()
+    assert rows[0]["row_id"] in message
+    assert "rq-0100" in message
+
+
+def test_validate_corpus_rejects_missing_or_blank_decline_reason_on_declined_row():
+    rows = copy.deepcopy(_load_rows())
+    declined_row = next(row for row in rows if row["judgment"] == "declined")
+    declined_row.pop("decline_reason")
+
+    with pytest.raises(ValueError, match="decline_reason"):
+        rq_labeled_corpus.validate_corpus(rows)
+
+    declined_row["decline_reason"] = "   "
+    with pytest.raises(ValueError, match="decline_reason"):
+        rq_labeled_corpus.validate_corpus(rows)
+
+
+def test_validate_corpus_rejects_decline_reason_on_acted_on_row():
+    rows = copy.deepcopy(_load_rows())
+    acted_row = next(row for row in rows if row["judgment"] == "acted_on")
+    acted_row["decline_reason"] = "should not be present"
+
+    with pytest.raises(ValueError, match="acted_on"):
+        rq_labeled_corpus.validate_corpus(rows)
+
+
+def test_validate_corpus_rejects_non_mapping_row():
+    rows = copy.deepcopy(_load_rows())
+    rows.append("not a row mapping")
+
+    with pytest.raises(ValueError, match="row"):
+        rq_labeled_corpus.validate_corpus(rows)
+
+
+def test_build_corpus_rejects_out_of_range_slice_size():
+    with pytest.raises(ValueError):
+        rq_labeled_corpus.build_corpus(n=-1)
+    with pytest.raises(ValueError):
+        rq_labeled_corpus.build_corpus(n=len(rq_labeled_corpus.CURATED_CASES) + 1)
+
+
+if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
