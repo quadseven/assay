@@ -32,6 +32,7 @@ import logging
 import os
 import sys
 import time
+from collections.abc import Mapping
 from pathlib import Path
 
 # Sibling modules in this suite are imported by bare name, so the
@@ -39,23 +40,46 @@ from pathlib import Path
 _HERE = Path(__file__).resolve().parent
 if str(_HERE) not in sys.path:
     sys.path.insert(0, str(_HERE))
+_TOOLS = str(Path(__file__).resolve().parents[2] / "tools")
+if _TOOLS not in sys.path:
+    sys.path.insert(0, _TOOLS)
 
 from nutribench_core import (  # noqa: E402 -- must follow the sys.path insert above
     AXES,
+    PORTION_NORMALIZATION_PROTOCOL,
     TOLERANCE,
     RunMetrics,
+    build_evidence_row,
+    build_run_summary,
     format_axis_summary_lines,
     format_axis_value,
     grade_row,
     is_transport_error,
-    map_bounded_ordered,
     parse_json,
 )
 from nutribench_runner import (  # noqa: E402 -- must follow the sys.path insert above
     SPLIT_PATHS,
+    _active_decoding_state,
+    _attach_corpus_freeze,
+    _check_corpus_or_exit,
+    _DecodingState,
+    _extract_ollama_reasoning,
     _post_json,
+    _run_rows_with_evidence,
+    _set_call_evidence,
     _validate_http_url,
     load_split,
+    rescore_artifact,
+    write_evidence_artifact,
+)
+from provenance import (  # noqa: E402 -- must follow the sys.path insert above
+    DecodingConfig,
+    add_decoding_args,
+    build_provenance,
+    call_with_decoding_fallback,
+    decoding_config_from_args,
+    make_decoding_config,
+    sha256_json,
 )
 
 log = logging.getLogger("assay.nutrition.nutribench_cot")
@@ -79,7 +103,7 @@ COT_RESPONSE_SCHEMA = {
 }
 
 
-COT_SYSTEM_PROMPT = """You are a nutrition expert. Given a description of a meal,
+COT_SYSTEM_PROMPT = f"""You are a nutrition expert. Given a description of a meal,
 estimate the total nutrition of the meal in absolute units.
 
 Return ONLY a valid JSON object with these five fields, in this order:
@@ -93,11 +117,23 @@ Return ONLY a valid JSON object with these five fields, in this order:
   4. carb: total carbohydrates in grams  --  number only
   5. fat: total fat in grams  --  number only
 
+{PORTION_NORMALIZATION_PROTOCOL}
+
 Be precise. Show the arithmetic in `reasoning`. Then write the four totals.
 """
 
 
-def ollama_generate_cot(*, model: str, meal_description: str) -> tuple[dict | None, float, str]:
+def ollama_generate_cot(
+    *,
+    model: str,
+    meal_description: str,
+    decoding: DecodingConfig | None = None,
+    decoding_state: _DecodingState | None = None,
+) -> tuple[dict | None, float, str]:
+    state = _active_decoding_state(decoding_state)
+    active_decoding = (
+        state.get() if state is not None else (decoding if decoding is not None else make_decoding_config())
+    )
     body = {
         "model": model,
         # no-dd-sa:python-security/prompt-injection -- offline benchmark; meal_description from frozen NutriBench parquet
@@ -105,7 +141,6 @@ def ollama_generate_cot(*, model: str, meal_description: str) -> tuple[dict | No
         "stream": False,
         "format": COT_RESPONSE_SCHEMA,
         "options": {
-            "temperature": 0,
             "num_ctx": 4096,
             # CoT scratchpad eats tokens. Bump from base 200 -> 800.
             "num_predict": 800,
@@ -115,12 +150,21 @@ def ollama_generate_cot(*, model: str, meal_description: str) -> tuple[dict | No
     _validate_http_url(url)
     t0 = time.time()
     try:
-        data = _post_json(url, body, timeout=OLLAMA_TIMEOUT)
+        data, effective_decoding = call_with_decoding_fallback(
+            lambda req: _post_json(url, req, timeout=OLLAMA_TIMEOUT),
+            body,
+            active_decoding,
+            api="ollama",
+        )
     except Exception as e:
         log.warning("CoT runner request failed: %s", e)
         return None, time.time() - t0, f"http_error: {e}"
+    if state is not None:
+        effective_decoding = state.update(effective_decoding)
+    _set_call_evidence("decoding", effective_decoding)
     elapsed = time.time() - t0
     text = data.get("response") or ""
+    _set_call_evidence("reasoning", _extract_ollama_reasoning(data, text))
     parsed = parse_json(text)
     if parsed is not None:
         return parsed, elapsed, text
@@ -128,11 +172,30 @@ def ollama_generate_cot(*, model: str, meal_description: str) -> tuple[dict | No
     return None, elapsed, text
 
 
-def main() -> int:
+def _parse_args() -> argparse.Namespace:
+    """Parse and validate CLI arguments for the CoT NutriBench runner."""
     p = argparse.ArgumentParser()
     p.add_argument("--model", default="nemotron-3-nano:30b-a3b-q4_K_M")
     p.add_argument("--split", default="v2", choices=list(SPLIT_PATHS))
     p.add_argument("--max-rows", type=int, default=20)
+    p.add_argument(
+        "--output",
+        type=Path,
+        default=None,
+        help="write complete raw responses, reasoning, and grading evidence to JSON",
+    )
+    p.add_argument(
+        "--rescore",
+        type=Path,
+        default=None,
+        help="offline re-grade a saved JSON evidence artifact without model calls",
+    )
+    p.add_argument(
+        "--checkpoint",
+        type=Path,
+        default=None,
+        help="JSONL checkpoint file for resuming interrupted runs",
+    )
     p.add_argument(
         "--concurrency",
         type=int,
@@ -140,48 +203,119 @@ def main() -> int:
         help="Maximum concurrent Ollama requests (default: 1)",
     )
     p.add_argument("--show-reasoning", action="store_true", help="Print first 200 chars of reasoning per row")
+    p.add_argument(
+        "--allow-unfrozen",
+        action="store_true",
+        default=False,
+        help="Allow running when suites/nutrition/corpus.sha256 is missing or drifted (records frozen=false).",
+    )
+    add_decoding_args(p)
     args = p.parse_args()
-
     if args.concurrency < 1:
         p.error("--concurrency must be >= 1")
+    if args.rescore and args.output:
+        p.error("--rescore cannot be combined with --output")
+    try:
+        decoding_config_from_args(args)
+    except ValueError as exc:
+        p.error(str(exc))
+    return args
 
-    rows = load_split(args.split, args.max_rows)
-    print(f"\n=== NutriBench CoT eval  --  model={args.model} split={args.split} rows={len(rows)} ===\n")
 
-    metrics = RunMetrics()
-    reasoning_tokens: list[int] = []
+def _load_cot_inputs(args: argparse.Namespace) -> list[dict]:
+    """Load NutriBench split rows for CoT evaluation."""
+    return load_split(args.split, args.max_rows)
 
-    results = map_bounded_ordered(
-        lambda row: ollama_generate_cot(model=args.model, meal_description=row["meal_description"]),
-        rows,
-        concurrency=args.concurrency,
-    )
-    for i, (row, (parsed, elapsed, raw)) in enumerate(zip(rows, results, strict=True)):
-        if parsed is None:
-            if is_transport_error(raw):
-                metrics.record_error()
-                print(f"  {i + 1:3d}/{len(rows)} HTTP-ERROR  {elapsed:5.1f}s  {raw[:80]}")
-            else:
-                metrics.record_parse_failure(elapsed)
-                print(f"  {i + 1:3d}/{len(rows)} PARSE-FAIL  {elapsed:5.1f}s  {raw[:80]}")
-            continue
-        reasoning_raw = parsed.get("reasoning")
-        reasoning = reasoning_raw if isinstance(reasoning_raw, str) else ""
-        reasoning_tokens.append(len(reasoning.split()))
-        row_grade = grade_row(row, parsed, tol=TOLERANCE)
-        metrics.record_row(row_grade, elapsed)
-        line = [f"{axis[0]}={'ok' if row_grade.axes[axis].passed else 'X'}" for axis in AXES]
-        pred_energy = format_axis_value(row_grade.axes["energy"].predicted, ".0f")
-        print(
-            f"  {i + 1:3d}/{len(rows)} {' '.join(line)}  {elapsed:5.1f}s  rsn={len(reasoning.split()):3d}w  "
-            f"| g={row['energy']:.0f} pred={pred_energy}"
+
+def _record_and_print_cot_row(
+    index: int,
+    total: int,
+    row: dict,
+    result: tuple[dict | None, float, str],
+    metrics: RunMetrics,
+    reasoning_tokens: list[int],
+    *,
+    show_reasoning: bool = False,
+    evidence: Mapping[str, object] | None = None,
+    evidence_rows: list[dict[str, object]] | None = None,
+) -> None:
+    """Record one CoT row's metrics and print its formatted progress line."""
+    parsed, elapsed, raw = result
+    ev_reasoning = str(evidence.get("reasoning", "")) if evidence else ""
+    retries_raw = evidence.get("retries", []) if evidence else []
+    retries = list(retries_raw) if isinstance(retries_raw, list) else []
+
+    if parsed is None:
+        if is_transport_error(raw):
+            metrics.record_error()
+            if evidence_rows is not None:
+                evidence_rows.append(
+                    build_evidence_row(
+                        index=index,
+                        row=row,
+                        raw_text=raw,
+                        elapsed_s=elapsed,
+                        reasoning=ev_reasoning,
+                        retries=retries,
+                        transport_error=True,
+                    )
+                )
+            print(f"  {index:3d}/{total} HTTP-ERROR  {elapsed:5.1f}s  {raw[:80]}")
+            return
+        if evidence_rows is not None:
+            evidence_rows.append(
+                build_evidence_row(
+                    index=index,
+                    row=row,
+                    raw_text=raw,
+                    elapsed_s=elapsed,
+                    reasoning=ev_reasoning,
+                    retries=retries,
+                )
+            )
+        metrics.record_parse_failure(elapsed)
+        print(f"  {index:3d}/{total} PARSE-FAIL  {elapsed:5.1f}s  {raw[:80]}")
+        return
+
+    reasoning_raw = parsed.get("reasoning")
+    reasoning = reasoning_raw if isinstance(reasoning_raw, str) else ""
+    stored_reasoning = reasoning if reasoning else ev_reasoning
+    word_count = len(reasoning.split())
+    reasoning_tokens.append(word_count)
+    row_grade = grade_row(row, parsed, tol=TOLERANCE)
+    if evidence_rows is not None:
+        evidence_rows.append(
+            build_evidence_row(
+                index=index,
+                row=row,
+                raw_text=raw,
+                elapsed_s=elapsed,
+                reasoning=stored_reasoning,
+                retries=retries,
+                row_grade=row_grade,
+            )
         )
-        if args.show_reasoning:
-            print(f"    +- {reasoning[:200]}")
+    metrics.record_row(row_grade, elapsed)
+    line = [f"{axis[0]}={'ok' if row_grade.axes[axis].passed else 'X'}" for axis in AXES]
+    pred_energy = format_axis_value(row_grade.axes["energy"].predicted, ".0f")
+    print(
+        f"  {index:3d}/{total} {' '.join(line)}  {elapsed:5.1f}s  rsn={word_count:3d}w  "
+        f"| g={row['energy']:.0f} pred={pred_energy}"
+    )
+    if show_reasoning:
+        print(f"    +- {reasoning[:200]}")
 
+
+def _print_cot_summary(
+    model: str,
+    split: str,
+    metrics: RunMetrics,
+    reasoning_tokens: list[int],
+) -> None:
+    """Print the formatted CoT results banner, reasoning stats, pass rates, and latencies."""
     print()
     print("=" * 60)
-    print(f"  RESULTS  --  {args.model} on {args.split} (CoT)")
+    print(f"  RESULTS  --  {model} on {split} (CoT)")
     print("=" * 60)
     print(f"  parse rate: {100 * metrics.parse_rate():.1f}%  ({metrics.parsed_rows}/{metrics.total_rows})")
     if reasoning_tokens:
@@ -196,6 +330,99 @@ def main() -> int:
         print(f"  p95 latency: {p95:.1f}s")
         print(f"  mean latency: {mean_lat:.1f}s")
     print()
+
+
+def main() -> int:
+    args = _parse_args()
+    if args.rescore is not None:
+        return rescore_artifact(args.rescore, expected_runner="cot")
+
+    corpus_verification = _check_corpus_or_exit(args.allow_unfrozen)
+    if corpus_verification is None:
+        return 2
+
+    decoding_state = _DecodingState(decoding_config_from_args(args))
+    initial_decoding = decoding_state.get()
+    rows = _load_cot_inputs(args)
+    print(f"\n=== NutriBench CoT eval  --  model={args.model} split={args.split} rows={len(rows)} ===\n")
+
+    metrics = RunMetrics()
+    reasoning_tokens: list[int] = []
+    evidence_rows: list[dict[str, object]] | None = [] if args.output else None
+    checkpoint_metadata = {
+        "runner": "cot",
+        "model": args.model,
+        "split": args.split,
+        "max_rows": args.max_rows,
+        "temperature": initial_decoding.temperature,
+        "seed": initial_decoding.seed,
+        "rows": len(rows),
+    }
+    results_with_ev = _run_rows_with_evidence(
+        rows,
+        lambda _idx, row: ollama_generate_cot(
+            model=args.model,
+            meal_description=row["meal_description"],
+        ),
+        concurrency=args.concurrency,
+        checkpoint_path=args.checkpoint,
+        checkpoint_metadata=checkpoint_metadata,
+        decoding_state=decoding_state,
+    )
+    for i, (row, (result, ev)) in enumerate(zip(rows, results_with_ev, strict=True), start=1):
+        _record_and_print_cot_row(
+            i,
+            len(rows),
+            row,
+            result,
+            metrics,
+            reasoning_tokens,
+            show_reasoning=args.show_reasoning,
+            evidence=ev,
+            evidence_rows=evidence_rows,
+        )
+
+    _print_cot_summary(args.model, args.split, metrics, reasoning_tokens)
+    if args.output and evidence_rows is not None:
+        provenance = _attach_corpus_freeze(
+            build_provenance(
+                suite="nutrition",
+                model=args.model,
+                decoding=decoding_state.get(),
+                endpoint_url=f"{OLLAMA_BASE_URL}/api/generate",
+                corpus_sha256=sha256_json(rows),
+                prompt_sha256=sha256_json(
+                    {"system_prompt": COT_SYSTEM_PROMPT, "schema": COT_RESPONSE_SCHEMA}
+                ),
+                runner_params={
+                    "runner": "cot",
+                    "split": args.split,
+                    "max_rows": args.max_rows,
+                    "concurrency": args.concurrency,
+                    "show_reasoning": args.show_reasoning,
+                    "tolerance": TOLERANCE,
+                    "num_ctx": 4096,
+                    "num_predict": 800,
+                    "allow_unfrozen": bool(args.allow_unfrozen),
+                },
+            ),
+            corpus_verification,
+        )
+        write_evidence_artifact(
+            args.output,
+            runner_name="cot",
+            model=args.model,
+            source=f"split={args.split}",
+            run_config={
+                "split": args.split,
+                "max_rows": args.max_rows,
+                "tolerance": TOLERANCE,
+                "frozen": corpus_verification.frozen,
+            },
+            rows=evidence_rows,
+            summary=build_run_summary(metrics, reasoning_words=reasoning_tokens),
+            provenance=provenance,
+        )
     return 1 if metrics.error_rows > 0 else 0
 
 

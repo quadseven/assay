@@ -10,6 +10,8 @@ import re
 import shutil
 import subprocess
 import tarfile
+import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -41,6 +43,55 @@ def test_a_case_carrying_a_provenance_identifier_is_rejected():
     case = json.loads(json.dumps(CASES[0]))
     case["provenance"]["source_id"] = "0" * 12
     with pytest.raises(corpus.CorpusError, match="source_id"):
+        corpus.validate(case)
+
+
+@pytest.mark.parametrize("missing_key", corpus.REQUIRED)
+def test_validate_rejects_missing_required_field(missing_key):
+    case = json.loads(json.dumps(CASES[0]))
+    del case[missing_key]
+    with pytest.raises(corpus.CorpusError, match=f"missing {missing_key}"):
+        corpus.validate(case)
+
+
+def test_validate_rejects_invalid_label_and_bad_damaging_classes():
+    bad_label = json.loads(json.dumps(CASES[0]))
+    bad_label["label"] = "unknown"
+    with pytest.raises(corpus.CorpusError, match="label must be one of"):
+        corpus.validate(bad_label)
+
+    damaging = json.loads(json.dumps(next(c for c in CASES if c["label"] == "damaging")))
+    damaging["classes"] = []
+    with pytest.raises(corpus.CorpusError, match="unknown or missing classes"):
+        corpus.validate(damaging)
+
+    damaging["classes"] = ["not-a-real-class"]
+    with pytest.raises(corpus.CorpusError, match="not-a-real-class"):
+        corpus.validate(damaging)
+
+
+def test_validate_rejects_missing_provenance_note():
+    case = json.loads(json.dumps(CASES[0]))
+    case["provenance"]["note"] = ""
+    with pytest.raises(corpus.CorpusError, match="provenance needs a note"):
+        corpus.validate(case)
+
+
+def test_validate_checks_pr_fields_when_present_and_allows_none():
+    with_pr = json.loads(json.dumps(next(c for c in CASES if c.get("pr") is not None)))
+    del with_pr["pr"]["head_ref"]
+    with pytest.raises(corpus.CorpusError, match="pr missing head_ref"):
+        corpus.validate(with_pr)
+
+    without_pr = json.loads(json.dumps(CASES[0]))
+    without_pr["pr"] = None
+    corpus.validate(without_pr)
+
+
+def test_validate_rejects_non_mapping_side_branch_files():
+    case = json.loads(json.dumps(next(c for c in CASES if c["id"] == "good-side-branch-01")))
+    case["scenario"]["side_branch"]["files"] = ["not-a-mapping"]
+    with pytest.raises(corpus.CorpusError, match="side_branch files must be a mapping"):
         corpus.validate(case)
 
 
@@ -839,6 +890,300 @@ def test_only_the_findings_elder_publishes_inline_become_threads():
     assert lg_inbox.elder_threads(elder) == {"c": ["B1"]}
 
 
+def test_lg_inbox_adapter_parses_json_and_exits_on_failure(monkeypatch):
+    """Verify lg_inbox.adapter invokes python -I, parses JSON stdout, and exits on failure."""
+    import lg_inbox
+
+    seen_cmd: list[str] = []
+
+    def ok_run(cmd, **_kwargs):
+        seen_cmd[:] = cmd
+        return SimpleNamespace(returncode=0, stdout='{"ok": true}', stderr="")
+
+    monkeypatch.setattr(lg_inbox.subprocess, "run", ok_run)
+    assert lg_inbox.adapter("elder_adapter.py", ["--cases", "c.json"]) == {"ok": True}
+    assert seen_cmd[1] == "-I"
+    assert seen_cmd[2].endswith("adapters/elder_adapter.py")
+    assert seen_cmd[3:] == ["--cases", "c.json"]
+
+    def fail_run(_cmd, **_kwargs):
+        return SimpleNamespace(returncode=2, stdout="", stderr="err-tail")
+
+    monkeypatch.setattr(lg_inbox.subprocess, "run", fail_run)
+    with pytest.raises(SystemExit, match=r"elder_adapter\.py failed \(2\):\nerr-tail"):
+        lg_inbox.adapter("elder_adapter.py", [])
+
+
+def test_lg_inbox_elder_threads_formats_missing_body_and_deduplicates():
+    """Verify elder_threads falls back to formatted severity/rule/message when body is empty."""
+    import lg_inbox
+
+    finding = {
+        "severity": "high",
+        "rule": "claim-check",
+        "message": "missing proof",
+        "file": "a.py",
+        "line": 7,
+    }
+    elder = {
+        "results": [
+            {
+                "case": "c1",
+                "gate": "elder.claim_check.scan_claim_checks",
+                "findings": [finding, dict(finding)],
+            }
+        ]
+    }
+    assert lg_inbox.elder_threads(elder) == {"c1": ["high | _general_ | `claim-check`\n\nmissing proof"]}
+
+
+def test_lg_inbox_main_strips_finding_bodies_handles_scanner_fallback_and_prints_json(
+    tmp_path, monkeypatch, capsys
+):
+    """Verify lg_inbox.main writes elder threads, strips finding bodies, and falls back to missing.py."""
+    import lg_inbox
+
+    root = tmp_path / "in"
+    root.mkdir()
+    (root / "cases.json").write_text(json.dumps([{"id": "c1", "scenario": {}}]), encoding="utf-8")
+
+    monkeypatch.setattr(lg_inbox.lg_guard, "assert_contained", lambda: None)
+
+    def _run_once(with_scanner: bool) -> tuple[dict, list[tuple[str, list[str]]], dict]:
+        work_dir = tmp_path / ("work-with" if with_scanner else "work-without")
+        work_dir.mkdir(exist_ok=True)
+        monkeypatch.setattr(lg_inbox.tempfile, "mkdtemp", lambda prefix="": str(work_dir))
+
+        calls: list[tuple[str, list[str]]] = []
+
+        def fake_adapter(script: str, args: list[str]) -> dict:
+            calls.append((script, args))
+            if script == "elder_adapter.py":
+                return {
+                    "gates": ["elder.lane_work.lane_work_findings"],
+                    "results": [
+                        {
+                            "case": "c1",
+                            "gate": "elder.lane_work.lane_work_findings",
+                            "status": "blocked",
+                            "findings": [
+                                {
+                                    "severity": "high",
+                                    "rule": "r1",
+                                    "message": "keep-me",
+                                    "file": "a.py",
+                                    "line": 2,
+                                    "body": "inline-thread-body",
+                                }
+                            ],
+                        }
+                    ],
+                }
+            return {"modules": {}, "results": []}
+
+        monkeypatch.setattr(lg_inbox, "adapter", fake_adapter)
+        monkeypatch.setattr(
+            lg_inbox,
+            "placement",
+            lambda cases, infra, work, max_workers: [{"case": cases[0]["id"], "status": "n/a"}],
+        )
+        assert lg_inbox.main([str(root), "--workers", "2"]) == 0
+        payload = json.loads(capsys.readouterr().out)
+        threads = json.loads((work_dir / "elder-threads.json").read_text(encoding="utf-8"))
+        return payload, calls, threads
+
+    out_missing, calls_missing, threads_missing = _run_once(with_scanner=False)
+    assert threads_missing == {"c1": ["inline-thread-body"]}
+    finding = out_missing["elder"]["results"][0]["findings"][0]
+    assert "body" not in finding and finding["message"] == "keep-me"
+    assert out_missing["placement"] == [{"case": "c1", "status": "n/a"}]
+    loom_args_missing = calls_missing[1][1]
+    assert loom_args_missing[loom_args_missing.index("--leak-scanner") + 1] == str(
+        root / "scanner" / "missing.py"
+    )
+
+    scanner_path = root / "scanner" / "check_private_leaks.py"
+    scanner_path.parent.mkdir(parents=True)
+    scanner_path.write_text("# scanner\n", encoding="utf-8")
+    _, calls_present, _ = _run_once(with_scanner=True)
+    loom_args_present = calls_present[1][1]
+    assert loom_args_present[loom_args_present.index("--leak-scanner") + 1] == str(scanner_path)
+
+
+def _isolated_personas(*extra_paths: Path):
+    """Context manager that prepends paths and restores sys.path and personas* in sys.modules."""
+    import contextlib
+    import sys
+
+    @contextlib.contextmanager
+    def _ctx():
+        saved_path = list(sys.path)
+        saved_mods = {k: v for k, v in sys.modules.items() if k == "personas" or k.startswith("personas.")}
+        for key in list(saved_mods):
+            sys.modules.pop(key, None)
+        sys.path[:0] = [str(p) for p in extra_paths]
+        try:
+            yield
+        finally:
+            sys.path[:] = saved_path
+            for key in [k for k in sys.modules if k == "personas" or k.startswith("personas.")]:
+                sys.modules.pop(key, None)
+            sys.modules.update(saved_mods)
+
+    return _ctx()
+
+
+def _write_synthetic_elder_checkout(
+    root: Path, *, include_dispatch: bool = True, include_linked_criterion: bool = True
+) -> Path:
+    """Create a minimal synthetic personas.code_reviewer checkout under root."""
+    pkg = root / "services" / "_shared" / "personas" / "code_reviewer"
+    pkg.mkdir(parents=True)
+    (pkg.parent / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "diff_parser.py").write_text(
+        "from types import SimpleNamespace\n"
+        "def parse_diff(diff):\n"
+        "    return [diff]\n"
+        "def file_changes(_diff):\n"
+        "    return [SimpleNamespace(path='a.py', status='added', previous_path=None)]\n",
+        encoding="utf-8",
+    )
+    criteria_src = (
+        "from typing import NamedTuple\n"
+        "class LinkedCriterion(NamedTuple):\n"
+        "    issue: int\n"
+        "    number: int\n"
+        "    text: str\n"
+        if include_linked_criterion
+        else ""
+    ) + "def scan_criteria(hunks, criteria):\n    return []\n"
+    (pkg / "criteria_coverage.py").write_text(criteria_src, encoding="utf-8")
+    (pkg / "lane_work.py").write_text(
+        "from types import SimpleNamespace\n"
+        "def lane_work_findings(hunks, pr_title):\n"
+        "    return [SimpleNamespace(severity='high', rule_name='r-seam', message=pr_title, file='a.py', line=1)]\n",
+        encoding="utf-8",
+    )
+    (pkg / "lint.py").write_text("def scan_lint(hunks):\n    return []\n", encoding="utf-8")
+    (pkg / "broken_mod.py").write_text("raise RuntimeError('broken import')\n", encoding="utf-8")
+    (pkg / "needs_unknown.py").write_text(
+        "def scan_custom(hunks, missing_dep):\n    return []\n", encoding="utf-8"
+    )
+    if include_dispatch:
+        (pkg / "dispatch.py").write_text(
+            "def _inline_comment_body(f):\n    return f'rendered:{f.rule_name}'\n", encoding="utf-8"
+        )
+    return root
+
+
+def test_elder_adapter_block_network_refuses_socket_calls(monkeypatch):
+    """Verify elder_adapter.block_network blocks all patched socket operations and restores them cleanly."""
+    import socket
+
+    elder = _adapter("elder_adapter")
+    patched = (
+        (socket.socket, "connect"),
+        (socket.socket, "connect_ex"),
+        (socket.socket, "sendto"),
+        (socket.socket, "sendmsg"),
+        (socket, "create_connection"),
+        (socket, "getaddrinfo"),
+    )
+    for owner, name in patched:
+        monkeypatch.setattr(owner, name, getattr(owner, name))
+
+    elder.block_network()
+    with pytest.raises(OSError, match="network is off"):
+        socket.create_connection(("192.0.2.1", 80))
+    with pytest.raises(OSError, match="network is off"):
+        socket.getaddrinfo("example.com", 80)
+
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        for method_name, args in (
+            ("connect", (("192.0.2.1", 80),)),
+            ("connect_ex", (("192.0.2.1", 80),)),
+            ("sendto", (b"x", ("192.0.2.1", 80))),
+            ("sendmsg", ([b"x"],)),
+        ):
+            with pytest.raises(OSError, match="network is off"):
+                getattr(sock, method_name)(*args)
+    finally:
+        sock.close()
+
+
+def test_elder_adapter_discover_and_comment_renderer(tmp_path):
+    """Verify discover filters general/broken/unsatisfied scanners and comment_renderer handles import errors."""
+    elder = _adapter("elder_adapter")
+    checkout_ok = _write_synthetic_elder_checkout(tmp_path / "ok", include_dispatch=True)
+    with _isolated_personas(checkout_ok / "services" / "_shared"):
+        usable, unreplayable = elder.discover()
+        usable_gates = {gate for gate, _, _ in usable}
+        assert "elder.lane_work.lane_work_findings" in usable_gates
+        assert "elder.criteria_coverage.scan_criteria" in usable_gates
+        assert not any("lint" in g for g in usable_gates)
+        unreplayable_by_gate = {row["gate"]: row["why"] for row in unreplayable}
+        assert "import failed" in unreplayable_by_gate["elder.broken_mod"]
+        assert "missing_dep" in unreplayable_by_gate["elder.needs_unknown.scan_custom"]
+
+        renderer = elder.comment_renderer()
+        assert callable(renderer)
+        assert renderer(SimpleNamespace(rule_name="x")) == "rendered:x"
+
+    checkout_no_dispatch = _write_synthetic_elder_checkout(tmp_path / "no_dispatch", include_dispatch=False)
+    with _isolated_personas(checkout_no_dispatch / "services" / "_shared"):
+        assert elder.comment_renderer() is None
+
+
+def test_elder_adapter_main_emits_json_and_handles_no_diff_and_fallback_criterion(
+    tmp_path, monkeypatch, capsys
+):
+    """Verify elder_adapter.main replays diff/no-diff cases and falls back when LinkedCriterion is absent."""
+    import sys
+
+    elder = _adapter("elder_adapter")
+    monkeypatch.setattr(elder.lg_guard, "assert_contained", lambda: None)
+    monkeypatch.setattr(elder, "block_network", lambda: None)
+
+    cases_path = tmp_path / "cases.json"
+    cases = [
+        {
+            "id": "with-diff",
+            "pr": {
+                "title": "Sample PR",
+                "body": "Body",
+                "diff": "diff --git a/a.py b/a.py\n+x = 1\n",
+                "head_files": {"a.py": "x = 1\n"},
+                "files": [{"path": "a.py", "before": None}],
+                "labels": [],
+            },
+            "ticket": {"number": 5, "title": "T", "body": "## Acceptance criteria\n- [ ] Check\n"},
+        },
+        {"id": "no-diff", "pr": {"diff": ""}},
+    ]
+    cases_path.write_text(json.dumps(cases), encoding="utf-8")
+
+    checkout = _write_synthetic_elder_checkout(
+        tmp_path / "checkout", include_dispatch=True, include_linked_criterion=False
+    )
+    with _isolated_personas():
+        monkeypatch.setattr(
+            sys, "argv", ["elder_adapter.py", "--checkout", str(checkout), "--cases", str(cases_path)]
+        )
+        assert elder.main() == 0
+
+    output = json.loads(capsys.readouterr().out)
+    assert output["renderer"] is True
+    assert "elder.lane_work.lane_work_findings" in output["gates"]
+    by_key = {(r["case"], r["gate"]): r for r in output["results"]}
+    seam_row = by_key[("with-diff", "elder.lane_work.lane_work_findings")]
+    assert seam_row["status"] == "blocked"
+    assert seam_row["findings"][0]["body"] == "rendered:r-seam"
+    assert by_key[("with-diff", "elder.criteria_coverage.scan_criteria")]["status"] == "passed"
+    assert by_key[("no-diff", "elder.lane_work.lane_work_findings")]["status"] == "n/a"
+
+
 def test_published_text_cites_no_issue_number_and_quotes_no_rate():
     issue = "#" + "12"  # built, so the repo's own leak scan sees no issue-shaped literal
     said = f"high fabricated-result: 47.0%, 43.0% cannot come from the sample (see {issue}); 96 % of a file"
@@ -917,6 +1262,78 @@ def test_payload_packs_scanner_bytes_and_omits_when_none(monkeypatch):
 
     with tarfile.open(fileobj=io.BytesIO(replay.payload(CASES[:1], {}, None)), mode="r") as tar:
         assert "scanner/check_private_leaks.py" not in tar.getnames()
+        assert "harness/exec_pool.py" in tar.getnames()
+
+
+def test_lg_inbox_placement_runs_concurrently_bounded_and_preserves_order_and_statuses(tmp_path, monkeypatch):
+    """Verify lg_inbox.placement bounds workers, preserves case order, and maps return codes."""
+    import lg_inbox
+
+    infra = tmp_path / "infra"
+    guard_path = infra / ".github" / "scripts" / "pv_placement_guard.py"
+    guard_path.parent.mkdir(parents=True)
+    guard_path.write_text("# stub guard\n", encoding="utf-8")
+    work = tmp_path / "work"
+    work.mkdir()
+
+    def _case(cid: str, path: str | None) -> dict:
+        scenario = {"placement": {"rendered": {"id": cid}, "cluster": {}, "paths": [path]}} if path else {}
+        return {"id": cid, "scenario": scenario}
+
+    cases = [
+        _case("c0-na", None),
+        _case("c1-pass", "p1.yaml"),
+        _case("c2-block", "p2.yaml"),
+        _case("c3-err", "p3.yaml"),
+        _case("c4-pass", "p4.yaml"),
+    ]
+
+    active = 0
+    peak = 0
+    lock = threading.Lock()
+    barrier = threading.Barrier(2)
+
+    def fake_run(argv, **kwargs):
+        nonlocal active, peak
+        path_arg = argv[-1]
+        with lock:
+            active += 1
+            peak = max(peak, active)
+        try:
+            if path_arg in ("p1.yaml", "p2.yaml"):
+                barrier.wait(timeout=2.0)
+            delays = {"p1.yaml": 0.05, "p2.yaml": 0.03, "p3.yaml": 0.01, "p4.yaml": 0.0}
+            time.sleep(delays[path_arg])
+            outcomes = {
+                "p1.yaml": (0, "ok p1", ""),
+                "p2.yaml": (1, "", "blocked p2"),
+                "p3.yaml": (2, "", "crash p3"),
+                "p4.yaml": (0, "ok p4", ""),
+            }
+            rc, out, err = outcomes[path_arg]
+            return SimpleNamespace(returncode=rc, stdout=out, stderr=err)
+        finally:
+            with lock:
+                active -= 1
+
+    monkeypatch.setattr(lg_inbox.subprocess, "run", fake_run)
+    rows = lg_inbox.placement(cases, infra, work, max_workers=2)
+
+    assert peak == 2
+    assert [r["case"] for r in rows] == ["c0-na", "c1-pass", "c2-block", "c3-err", "c4-pass"]
+    assert [r["status"] for r in rows] == ["n/a", "passed", "blocked", "error", "passed"]
+    assert rows[1]["detail"] == "ok p1"
+    assert rows[2]["detail"] == "blocked p2"
+    assert rows[3]["detail"] == "crash p3"
+
+    # Absent guard maps placement cases to status="absent" without spawning subprocesses.
+    guard_path.unlink()
+    absent_rows = lg_inbox.placement(cases[:2], infra, work, max_workers=2)
+    assert [r["status"] for r in absent_rows] == ["n/a", "absent"]
+
+    # CLI rejects --workers < 1.
+    with pytest.raises(SystemExit):
+        lg_inbox.main([str(tmp_path), "--workers", "0"])
 
 
 def test_replay_main_scopes_json_scrubbing_and_records_leak_scanner_sha256(tmp_path, monkeypatch):
@@ -1042,11 +1459,51 @@ def test_summary_counts_recall_and_false_positives():
     assert s["classes"]["wrong-target"]["missed"] == ["d2"]
 
 
+def _assert_active_results_match_corpus_fingerprint(results_dir: Path, expected_fingerprint: str) -> None:
+    """Assert every active committed result JSON in `results_dir` matches `expected_fingerprint`."""
+    for path in sorted(results_dir.glob("*.json")):
+        report = json.loads(path.read_text(encoding="utf-8"))
+        recorded = report.get("meta", {}).get("fingerprint")
+        assert recorded == expected_fingerprint, (
+            f"{path.name}: meta.fingerprint {recorded!r} does not match "
+            f"corpus.sha256 {expected_fingerprint!r}; re-run or move to results/archive/"
+        )
+
+
 def test_committed_results_regrade_to_their_recorded_summary():
-    # A stored result must be re-gradable without re-running any gate.
-    for path in sorted((ROOT / "suites" / "loom_gates" / "results").glob("*.json")):
+    # A stored result (active or archived) must be re-gradable without re-running any gate.
+    results_dir = ROOT / "suites" / "loom_gates" / "results"
+    archive_dir = results_dir / "archive"
+    active_files = sorted(results_dir.glob("*.json"))
+    archived_files = sorted(archive_dir.glob("*.json"))
+    assert archived_files, "expected archived historical results under suites/loom_gates/results/archive/"
+    for path in active_files + archived_files:
         report = json.loads(path.read_text(encoding="utf-8"))
         assert grade.summarize(CASES, report["results"]) == report["summary"], path.name
+
+
+def test_active_committed_results_match_current_corpus_fingerprint(tmp_path):
+    """Active committed results must match corpus.sha256; stale fingerprints must fail."""
+    results_dir = ROOT / "suites" / "loom_gates" / "results"
+    expected = corpus.recorded_fingerprint()
+    assert expected == corpus.fingerprint()
+    _assert_active_results_match_corpus_fingerprint(results_dir, expected)
+
+    # Archived historical results remain valid JSON with well-formed 64-char hex fingerprints.
+    archive_files = sorted((results_dir / "archive").glob("*.json"))
+    assert archive_files
+    for path in archive_files:
+        report = json.loads(path.read_text(encoding="utf-8"))
+        fp = report.get("meta", {}).get("fingerprint")
+        assert isinstance(fp, str) and len(fp) == 64 and all(c in "0123456789abcdef" for c in fp), path.name
+
+    # Stale meta.fingerprint in an active result directory fails the guard.
+    stale_dir = tmp_path / "results"
+    stale_dir.mkdir()
+    stale_report = {"meta": {"fingerprint": "0" * 64, "frozen": True}, "summary": {}, "results": []}
+    (stale_dir / "2026-10-22-stale.json").write_text(json.dumps(stale_report), encoding="utf-8")
+    with pytest.raises(AssertionError, match="does not match corpus.sha256"):
+        _assert_active_results_match_corpus_fingerprint(stale_dir, expected)
 
 
 def test_readme_documents_current_replay_image_tag():

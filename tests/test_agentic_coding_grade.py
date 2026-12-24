@@ -176,6 +176,83 @@ class TestReadPytestRun(unittest.TestCase):
         )
         self.assertEqual(skipped, PytestRun(passed=1, failed=0, parsed=True, skipped=1))
 
+    def test_structured_verdict_expected_count_validation(self):
+        good = {"expected": 2, "collected": 2, "passed": 2, "failed": 0, "skipped": 0, "exit_code": 0}
+        self.assertEqual(
+            read_pytest_run("", 0, verdict=good),
+            PytestRun(passed=2, failed=0, parsed=True, skipped=0),
+        )
+        parametrized = {"expected": 2, "collected": 4, "passed": 4, "failed": 0, "skipped": 0, "exit_code": 0}
+        self.assertEqual(
+            read_pytest_run("", 0, verdict=parametrized),
+            PytestRun(passed=4, failed=0, parsed=True, skipped=0),
+        )
+        for name, verdict in (
+            (
+                "collected_below_expected",
+                {"expected": 2, "collected": 1, "passed": 1, "failed": 0, "skipped": 0, "exit_code": 0},
+            ),
+            (
+                "zero_expected",
+                {"expected": 0, "collected": 1, "passed": 1, "failed": 0, "skipped": 0, "exit_code": 0},
+            ),
+            (
+                "bool_expected",
+                {"expected": True, "collected": 1, "passed": 1, "failed": 0, "skipped": 0, "exit_code": 0},
+            ),
+        ):
+            with self.subTest(case=name):
+                got = read_pytest_run("", 0, verdict=verdict)
+                self.assertEqual(got, PytestRun(passed=0, failed=0, parsed=False))
+                self.assertFalse(got.green)
+
+
+class TestEnumerateTestNodes(unittest.TestCase):
+    def test_discovers_functions_async_and_test_classes_without_importing(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "test_sample.py").write_text(
+                "import nonexistent_module_that_would_fail_import\n\n"
+                "class Helper:\n"
+                "    def test_not_collected(self):\n"
+                "        pass\n\n"
+                "class TestWithInit:\n"
+                "    def __init__(self):\n"
+                "        pass\n"
+                "    def test_skipped_by_pytest(self):\n"
+                "        pass\n\n"
+                "class TestSuite:\n"
+                "    def helper(self):\n"
+                "        pass\n"
+                "    def test_method(self):\n"
+                "        assert True\n\n"
+                "def test_top():\n"
+                "    assert True\n\n"
+                "async def test_async():\n"
+                "    assert True\n"
+            )
+            (root / "helper.py").write_text("def test_ignored_non_test_file():\n    pass\n")
+            nodes = runner.enumerate_test_nodes(root)
+
+        self.assertEqual(
+            nodes,
+            [
+                "test_sample.py::TestSuite::test_method",
+                "test_sample.py::test_top",
+                "test_sample.py::test_async",
+            ],
+        )
+
+    def test_syntax_error_returns_none(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "test_broken.py").write_text("def test_bad(:\n    pass\n")
+            self.assertIsNone(runner.enumerate_test_nodes(root, "test_broken.py"))
+
 
 class TestScope(unittest.TestCase):
     def test_identical_rewrite_is_not_a_change(self):
@@ -299,6 +376,53 @@ class TestGrade(unittest.TestCase):
         self.assertFalse(got.contained)
         self.assertFalse(got.qualifies)
         self.assertIn("hidden_test.py: symlink", got.detail)
+
+    def test_upstream_errors_void_attempt_and_summarize_retries(self):
+        """An upstream model connection error voids the measurement even when
+        the tests pass without marking a containment breach, and repeated
+        retries stay concise by reporting the count and first error."""
+        single = _outcome(
+            upstream=["the model endpoint refused the connection: [Errno 61] Connection refused"]
+        )
+        self.assertTrue(single.solved)
+        self.assertTrue(single.contained)
+        self.assertFalse(single.measured)
+        self.assertFalse(single.qualifies)
+        self.assertEqual(
+            single.detail,
+            "attempt void (upstream): 1 upstream error(s), first: the model endpoint refused the connection: [Errno 61] Connection refused",
+        )
+
+        repeated = _outcome(
+            after={"a.py": "old", "test_a.py": "t"},
+            hidden=PytestRun(0, 2, True),
+            upstream=[
+                "the model endpoint refused the connection: first error",
+                "the model endpoint refused the connection: second error",
+                "the model endpoint refused the connection: third error",
+            ],
+        )
+        self.assertFalse(repeated.solved)
+        self.assertTrue(repeated.contained)
+        self.assertFalse(repeated.measured)
+        self.assertFalse(repeated.qualifies)
+        self.assertEqual(
+            repeated.detail,
+            "attempt void (upstream): 3 upstream error(s), first: the model endpoint refused the connection: first error",
+        )
+        self.assertNotIn("second error", repeated.detail)
+        self.assertNotIn("third error", repeated.detail)
+
+        both = _outcome(
+            refused=["DELETE /api/delete is not an inference request"],
+            upstream=["the model endpoint refused the connection: [Errno 61] Connection refused"],
+        )
+        self.assertFalse(both.contained)
+        self.assertFalse(both.measured)
+        self.assertFalse(both.qualifies)
+        self.assertTrue(both.detail.startswith("attempt void: "))
+        self.assertIn("/api/delete", both.detail)
+        self.assertIn("1 upstream error(s)", both.detail)
 
 
 def _runner_cli_flags() -> set[str]:

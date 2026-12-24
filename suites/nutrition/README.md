@@ -38,7 +38,11 @@ The slice is committed (`eval_prompts_nutribench.csv`) with a sidecar
 (`.metadata.json`) recording seed 17, the strata, and a per-row hash.
 `tests/test_sample_nutribench.py::test_csv_matches_sidecar_metadata`
 recomputes those hashes on every run, so the corpus cannot drift underneath
-the published numbers.
+the published numbers. Both committed CSV slices (`eval_prompts_nutribench.csv`
+and `eval_prompts_realworld.csv`) are also pinned by `corpus.sha256`; every
+nutrition runner verifies this sidecar via `tools/corpus_freeze.py` before
+executing and fails closed on drift unless `--allow-unfrozen` is passed (which
+records `"frozen": false` in output provenance metadata).
 
 ### Arms
 
@@ -189,10 +193,12 @@ gitignored so downloaded parquet dumps are never committed):
 uv sync
 
 # Base arm, 5 rows, any Ollama host. Needs the NutriBench parquet under
-# suites/nutrition/data/nutribench/ (see above).
+# suites/nutrition/data/nutribench/ (see above). Pass --output to persist
+# complete raw responses, reasoning, and retry records without --slice-file.
 cd suites/nutrition
 OLLAMA_BASE_URL=http://localhost:11434 \
-  uv run python nutribench_runner.py --model llama3.2:3b --split v2 --max-rows 5
+  uv run python nutribench_runner.py --model llama3.2:3b --split v2 --max-rows 5 \
+    --output results/base_run.json
 
 # Default model, base arm, all 30 frozen rows. No parquet download needed.
 OLLAMA_BASE_URL=http://localhost:11434 OLLAMA_TIMEOUT=120 \
@@ -200,23 +206,34 @@ OLLAMA_BASE_URL=http://localhost:11434 OLLAMA_TIMEOUT=120 \
     --no-think --slice-file eval_prompts_nutribench.csv --output results/reproduction.json
 
 # Chain-of-thought arm. Add --show-reasoning to print the first 200 chars of
-# each row's scratchpad.
+# each row's scratchpad, and --output to persist untruncated reasoning and raw text.
 OLLAMA_BASE_URL=http://localhost:11434 \
   uv run python nutribench_runner_cot.py \
-    --model nemotron-3-nano:30b-a3b-q4_K_M --split v2 --max-rows 30 --show-reasoning
+    --model nemotron-3-nano:30b-a3b-q4_K_M --split v2 --max-rows 30 \
+    --show-reasoning --output results/cot_run.json
 
 # Retrieval arm. Additionally needs the Open Food Facts `food` split parquet
-# at suites/nutrition/data/food.parquet (or set OFF_PARQUET_PATH).
+# at suites/nutrition/data/food.parquet (or set OFF_PARQUET_PATH). --output
+# persists retrieved Open Food Facts candidates alongside raw responses.
 OLLAMA_BASE_URL=http://localhost:11434 \
-  uv run python nutribench_runner_rag.py --model nemotron-3-nano:30b-a3b-q4_K_M --split v2 --max-rows 30
+  uv run python nutribench_runner_rag.py --model nemotron-3-nano:30b-a3b-q4_K_M \
+    --split v2 --max-rows 30 --output results/rag_run.json
 
 # Cloud arm. Uses bounded concurrent requests (--concurrency defaults to 4;
 # pass --concurrency 1 for serial execution). Pass --no-thinking to disable
-# hidden-CoT on reasoning models.
+# hidden-CoT on reasoning models, --checkpoint <path> to resume interrupted runs,
+# and --output to persist raw replies, reasoning, and retry records.
 POOLSIDE_API_KEY=<your Poolside API key> \
   uv run python nutribench_runner_cloud.py \
     --provider poolside --model poolside/laguna-xs.2 --split v2 --max-rows 30 \
-    --concurrency 4 --no-thinking
+    --concurrency 4 --no-thinking --output results/cloud_run.json
+
+# Offline re-grade any saved evidence JSON with zero network, model, or corpus calls.
+# Exits 0 when the recomputed summary matches the stored summary, non-zero on mismatch.
+uv run python nutribench_runner.py --rescore results/base_run.json
+uv run python nutribench_runner_cot.py --rescore results/cot_run.json
+uv run python nutribench_runner_rag.py --rescore results/rag_run.json
+uv run python nutribench_runner_cloud.py --rescore results/cloud_run.json
 ```
 
 The frozen base run sends one request at a time with the four-field JSON

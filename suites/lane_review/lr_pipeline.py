@@ -53,15 +53,33 @@ import re
 import sys
 import threading
 import time
-import weakref
-from collections import Counter
+from collections import Counter  # noqa: F401 - re-exported for replay tests
 from collections.abc import Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import TextIO
+from typing import TYPE_CHECKING
 from urllib.parse import urlparse
 
-import lr_score
+_TOOLS = str(Path(__file__).resolve().parents[2] / "tools")
+if _TOOLS not in sys.path:
+    sys.path.insert(0, _TOOLS)
+
+from checkpoint import (  # noqa: E402
+    _DEFAULT_SCOPE,
+    ReplyCache,
+    _config_fingerprint,
+)
+from provenance import (  # noqa: E402
+    DecodingConfig,
+    apply_ollama_decoding,
+    apply_openai_decoding,
+    degrade_decoding_config,
+    detect_unsupported_decoding_params,
+    make_decoding_config,
+)
+
+if TYPE_CHECKING:
+    import lr_score
 
 HERE = Path(__file__).resolve().parent
 DEFAULT_CACHE = HERE.parents[1] / ".cache" / "lane_review"
@@ -82,29 +100,6 @@ _ROUTING_NAMES = frozenset(
 _BATCH_HEADERS = {"X-Spark-Priority": "batch", "X-Spark-Caller": "assay-lane-review"}
 _HEAD = "f" * 40
 _BASE = "b" * 40
-_CACHE_SCHEMA_VERSION = 2
-_DEFAULT_SCOPE = "__default__"
-_CONFIG_SAMPLING_ATTRS = (
-    "temperature",
-    "top_p",
-    "top_k",
-    "max_tokens",
-    "max_completion_tokens",
-    "max_output_tokens",
-    "seed",
-    "presence_penalty",
-    "frequency_penalty",
-    "repetition_penalty",
-    "stop",
-    "reasoning_effort",
-    "thinking",
-    "thinking_budget",
-    "response_format",
-    "extra_body",
-    "sampling_params",
-    "params",
-    "options",
-)
 _RANDOM_METHODS = (
     "random",
     "uniform",
@@ -115,47 +110,6 @@ _RANDOM_METHODS = (
     "sample",
     "shuffle",
 )
-
-
-def _canonicalize(value: object) -> object:
-    if value is None or isinstance(value, (bool, int, float, str)):
-        return value
-    enum_val = getattr(value, "value", _MISSING)
-    if enum_val is not _MISSING and not isinstance(value, type):
-        return _canonicalize(enum_val)
-    if dataclasses.is_dataclass(value) and not isinstance(value, type):
-        return _canonicalize(dataclasses.asdict(value))
-    if isinstance(value, dict):
-        return {str(k): _canonicalize(v) for k, v in sorted(value.items(), key=lambda kv: str(kv[0]))}
-    if isinstance(value, (list, tuple)):
-        return [_canonicalize(v) for v in value]
-    if isinstance(value, (set, frozenset)):
-        items = [_canonicalize(v) for v in value]
-        return sorted(items, key=lambda x: json.dumps(x, sort_keys=True, separators=(",", ":")))
-    return str(value)
-
-
-def _config_fingerprint(config: object) -> dict[str, object]:
-    if config is None:
-        return {}
-    fp: dict[str, object] = {}
-    if isinstance(config, dict):
-        model = config.get("model", _MISSING)
-        if model is not _MISSING and model is not None:
-            fp["model"] = _canonicalize(model)
-        for attr in _CONFIG_SAMPLING_ATTRS:
-            val = config.get(attr, _MISSING)
-            if val is not _MISSING and val is not None:
-                fp[attr] = _canonicalize(val)
-        return fp
-    model = getattr(config, "model", _MISSING)
-    if model is not _MISSING and model is not None:
-        fp["model"] = _canonicalize(model)
-    for attr in _CONFIG_SAMPLING_ATTRS:
-        val = getattr(config, attr, _MISSING)
-        if val is not _MISSING and val is not None:
-            fp[attr] = _canonicalize(val)
-    return fp
 
 
 def _fixture_seed(seed: int, fixture_id: str) -> int:
@@ -178,111 +132,6 @@ def production_env(grug: Path, gateway_url: str) -> dict[str, str]:
     }
     env["GRUG_CAVE_GATEWAY_URL"] = gateway_url.rstrip("/")
     return env
-
-
-class ReplyCache:
-    """Model call outcomes keyed by (scope, tier, config, messages, occurrence).
-
-    A tier is the backend and route a call went to, scoped to the active
-    fixture so concurrent workers never share or race on occurrence counters.
-    Every outcome is kept, failures too (a status, or the transport error's
-    name), so a rerun walks the review chain exactly as the first run did: a
-    tier that answered 429 answers 429 again and the next tier's stored reply
-    is used. Thread-safe; appends one JSON line per new outcome, so an
-    interrupted run keeps what it paid for."""
-
-    def __init__(self, path: Path) -> None:
-        self.path = path
-        self._lock = threading.Lock()
-        self._rows: dict[str, dict] = {}
-        self._seen: Counter[tuple[str, str]] = Counter()
-        self._file: TextIO | None = None
-        self._finalizer: weakref.finalize | None = None
-        self.hits = 0
-        self.misses = 0
-        self.models: Counter = Counter()
-        if path.exists():
-            for line in path.read_text().splitlines():
-                if line.strip():
-                    row = json.loads(line)
-                    self._rows[row["key"]] = row
-        path.parent.mkdir(parents=True, exist_ok=True)
-
-    @staticmethod
-    def digest(tier: str, messages: list[dict], config: object = None) -> str:
-        payload = {
-            "v": _CACHE_SCHEMA_VERSION,
-            "tier": tier,
-            "config": _config_fingerprint(config),
-            "messages": messages,
-        }
-        raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
-        return hashlib.sha256(raw).hexdigest()
-
-    def _record_model(self, row: dict) -> None:
-        if "body" in row:
-            self.models[row.get("model") or "?"] += 1
-
-    def next_key(self, digest: str, scope: str = _DEFAULT_SCOPE) -> str:
-        with self._lock:
-            slot = (scope, digest)
-            idx = self._seen[slot]
-            self._seen[slot] = idx + 1
-            return f"{scope}:{digest}:{idx}"
-
-    def reserve(self, digest: str, *, scope: str = _DEFAULT_SCOPE) -> tuple[str, dict | None]:
-        """Atomically allocate the next occurrence key for `(scope, digest)`
-        and return `(key, cached_row_or_None)`."""
-        with self._lock:
-            slot = (scope, digest)
-            idx = self._seen[slot]
-            self._seen[slot] = idx + 1
-            key = f"{scope}:{digest}:{idx}"
-            row = self._rows.get(key)
-            if row is not None:
-                self._record_model(row)
-                self.hits += 1
-            return key, row
-
-    def get(self, key: str) -> dict | None:
-        with self._lock:
-            row = self._rows.get(key)
-            if row is not None:
-                self._record_model(row)
-                self.hits += 1
-            return row
-
-    def put(self, key: str, row: dict) -> None:
-        row = {"key": key, **row}
-        line = json.dumps(row) + "\n"
-        with self._lock:
-            self._rows[key] = row
-            self._record_model(row)
-            self.misses += 1
-            if self._file is None or self._file.closed:
-                if self._finalizer is not None:
-                    self._finalizer.detach()
-                self._file = self.path.open("a", encoding="utf-8")
-                self._finalizer = weakref.finalize(self, self._file.close)
-            self._file.write(line)
-            self._file.flush()
-
-    def close(self) -> None:
-        with self._lock:
-            finalizer = self._finalizer
-            self._finalizer = None
-            handle = self._file
-            self._file = None
-            if finalizer is not None:
-                finalizer()
-            elif handle is not None:
-                handle.close()
-
-    def __enter__(self) -> ReplyCache:
-        return self
-
-    def __exit__(self, exc_type, exc, tb) -> None:
-        self.close()
 
 
 def _outcome(resp, config) -> dict:
@@ -390,21 +239,132 @@ class _Run:
         }
 
 
-def _make_cached_call(real_call, cache: ReplyCache):
+_FALLBACK_STATUS_CODES = frozenset({400, 422})
+_MAX_DECODING_ATTEMPTS = 3
+
+
+class _DecodingHolder:
+    """Thread-safe holder for the effective DecodingConfig across replay workers."""
+
+    def __init__(self, initial: DecodingConfig) -> None:
+        self._lock = threading.Lock()
+        self._value = initial
+
+    def get(self) -> DecodingConfig:
+        with self._lock:
+            return self._value
+
+    def degrade(self, status_code: int, error_text: str) -> bool:
+        rejected = detect_unsupported_decoding_params(status_code, error_text)
+        if not rejected:
+            return False
+        with self._lock:
+            current = self._value
+            active = {
+                name
+                for name in rejected
+                if (name == "seed" and current.seed_applied)
+                or (name == "temperature" and current.temperature_applied)
+            }
+            if not active:
+                return False
+            summary = f"HTTP {status_code}: {error_text[:200]}"
+            self._value = degrade_decoding_config(current, unsupported_params=active, reason=summary)
+            return True
+
+
+def _apply_decoding_to_config(config: object, decoding: DecodingConfig) -> object:
+    """Apply effective decoding controls to dataclass backend configs that expose them."""
+    if not dataclasses.is_dataclass(config) or isinstance(config, type):
+        return config
+    field_names = {f.name for f in dataclasses.fields(config)}
+    updates: dict[str, object] = {}
+    if "temperature" in field_names:
+        updates["temperature"] = decoding.temperature if decoding.temperature_applied else None
+    if "seed" in field_names:
+        updates["seed"] = decoding.seed if decoding.seed_applied else None
+    return dataclasses.replace(config, **updates) if updates else config
+
+
+def _digest_config(config: object, decoding: DecodingConfig | None) -> object:
+    """Include effective decoding controls in the config passed to ReplyCache.digest."""
+    if decoding is None:
+        return config
+    fp = dict(_config_fingerprint(config))
+    if decoding.temperature_applied:
+        fp["temperature"] = decoding.temperature
+    else:
+        fp.pop("temperature", None)
+    if decoding.seed_applied and decoding.seed is not None:
+        fp["seed"] = decoding.seed
+    else:
+        fp.pop("seed", None)
+    return fp
+
+
+def _inject_httpx_decoding(request, decoding: DecodingConfig):
+    """Return an httpx.Request with decoding controls injected into JSON POST bodies."""
     import httpx
+
+    if request.method.upper() != "POST" or not request.content:
+        return request
+    try:
+        parsed = json.loads(request.content)
+    except (UnicodeDecodeError, ValueError):
+        return request
+    if not isinstance(parsed, dict):
+        return request
+    if request.url.path.endswith(("/api/chat", "/api/generate")):
+        patched = apply_ollama_decoding(parsed, decoding)
+    else:
+        patched = apply_openai_decoding(parsed, decoding)
+    encoded = json.dumps(patched, separators=(",", ":")).encode("utf-8")
+    headers = httpx.Headers(request.headers)
+    headers["content-length"] = str(len(encoded))
+    return httpx.Request(
+        method=request.method,
+        url=request.url,
+        headers=headers,
+        content=encoded,
+        extensions=request.extensions,
+    )
+
+
+def _make_cached_call(
+    real_call,
+    cache: ReplyCache,
+    decoding_holder: _DecodingHolder | None = None,
+):
+    import httpx
+
+    def _invoke_with_fallback(config, messages, cancel_event):
+        for _ in range(_MAX_DECODING_ATTEMPTS):
+            active = decoding_holder.get() if decoding_holder is not None else None
+            call_cfg = _apply_decoding_to_config(config, active) if active is not None else config
+            call_cfg = dataclasses.replace(
+                call_cfg, extra_headers={**call_cfg.extra_headers, **_BATCH_HEADERS}
+            )
+            resp = real_call(call_cfg, messages, cancel_event=cancel_event)
+            if (
+                decoding_holder is not None
+                and resp.status_code in _FALLBACK_STATUS_CODES
+                and decoding_holder.degrade(resp.status_code, resp.text)
+            ):
+                continue
+            return resp, call_cfg
+        return resp, call_cfg
 
     def cached_call(config, messages, cancel_event=None):
         tier = f"{config.backend.value}:{urlparse(config.url).path}"
         run = getattr(_CURRENT, "run", None)
         scope = run.fixture["id"] if run is not None else _DEFAULT_SCOPE
-        digest = cache.digest(tier, messages, config)
+        effective = decoding_holder.get() if decoding_holder is not None else None
+        digest = cache.digest(tier, messages, _digest_config(config, effective))
         key, row = cache.reserve(digest, scope=scope)
         if row is not None and _replayable(row):
             return _replayed(row, config.url)
-        # Replay traffic queues behind live reviews at the gateway.
-        config = dataclasses.replace(config, extra_headers={**config.extra_headers, **_BATCH_HEADERS})
         try:
-            resp = real_call(config, messages, cancel_event=cancel_event)
+            resp, final_cfg = _invoke_with_fallback(config, messages, cancel_event)
         except httpx.RequestError as e:
             _trace(tier, type(e).__name__)
             if row is None and _replayable({"error": type(e).__name__}):
@@ -414,7 +374,7 @@ def _make_cached_call(real_call, cache: ReplyCache):
         # decided in this process and happens again on its own.
         _trace(tier, f"{resp.status_code} {resp.text[:200]}")
         if row is None:
-            cache.put(key, _outcome(resp, config))
+            cache.put(key, _outcome(resp, final_cfg))
         return resp
 
     return cached_call
@@ -445,33 +405,58 @@ def _lookup_run(runs: dict[int, _Run], number: int, lock: threading.Lock | None)
         return runs[number]
 
 
-@contextlib.contextmanager
-def _patched(
+def _http_isolation_patches(
     gateway_host: str,
-    runs: dict[int, _Run],
-    cache: ReplyCache,
     *,
-    seed: int = 0,
-    runs_lock: threading.Lock | None = None,
-) -> Iterator[None]:
-    """Stand the fixtures in for GitHub, keep every other host offline, and
-    route model calls through the cache."""
-    import github_app_auth
+    decoding_holder: _DecodingHolder | None = None,
+) -> list[tuple[object, str, object]]:
     import httpx
-    import llm_client
-    from adapters import install_store
-    from personas import review_publish
-    from personas.code_reviewer import dispatch as cr
 
     real_send = httpx.Client.send
 
     def guarded_send(self, request, *a, **k):
         if request.url.host != gateway_host:
             raise httpx.ConnectError(f"replay: {request.url.host} is offline", request=request)
-        return real_send(self, request, *a, **k)
+        if decoding_holder is None:
+            return real_send(self, request, *a, **k)
+        for _ in range(_MAX_DECODING_ATTEMPTS):
+            outbound = _inject_httpx_decoding(request, decoding_holder.get())
+            resp = real_send(self, outbound, *a, **k)
+            if resp.status_code in _FALLBACK_STATUS_CODES and decoding_holder.degrade(
+                resp.status_code, resp.text
+            ):
+                continue
+            return resp
+        return resp
 
-    cached_call = _make_cached_call(llm_client._call_backend, cache)
-    _seeded_random = _make_seeded_random(seed)
+    return [(httpx.Client, "send", guarded_send)]
+
+
+def _llm_cache_patches(
+    cache: ReplyCache,
+    *,
+    decoding_holder: _DecodingHolder | None = None,
+) -> list[tuple[object, str, object]]:
+    import llm_client
+
+    cached_call = _make_cached_call(llm_client._call_backend, cache, decoding_holder=decoding_holder)
+    return [
+        (llm_client, "_call_backend", cached_call),
+        (llm_client, "_load_poolside_key", lambda: ""),
+        (llm_client, "_load_openrouter_key", lambda: ""),
+        (llm_client, "_load_opencode_go_key", lambda: ""),
+    ]
+
+
+def _github_and_store_patches(
+    runs: dict[int, _Run],
+    *,
+    runs_lock: threading.Lock | None = None,
+) -> list[tuple[object, str, object]]:
+    import github_app_auth
+    from adapters import install_store
+    from personas import review_publish
+    from personas.code_reviewer import dispatch as cr
 
     def run_of(number) -> _Run:
         return _lookup_run(runs, int(number), runs_lock)
@@ -501,12 +486,7 @@ def _patched(
             run.published.append(evaluation)
         return real_plan(evaluation, **k)
 
-    patches = [
-        (httpx.Client, "send", guarded_send),
-        (llm_client, "_call_backend", cached_call),
-        (llm_client, "_load_poolside_key", lambda: ""),
-        (llm_client, "_load_openrouter_key", lambda: ""),
-        (llm_client, "_load_opencode_go_key", lambda: ""),
+    return [
         (github_app_auth, "get_install_token", lambda *_a, **_k: "replay"),
         (cr, "with_install_token_retry", lambda _i, fn: fn("replay")),
         (review_publish, "with_install_token_retry", lambda _i, fn: fn("replay")),
@@ -520,18 +500,50 @@ def _patched(
         (cr, "ThreadPoolExecutor", _ContextThreadPoolExecutor),
         (install_store, "get_elder_last_reviewed", lambda **_k: None),
         (install_store, "put_elder_last_reviewed", lambda **_k: None),
-        *((random, name, _seeded_random(name)) for name in _RANDOM_METHODS),
+    ]
+
+
+def _random_patches(seed: int) -> list[tuple[object, str, object]]:
+    from personas.code_reviewer import dispatch as cr
+
+    seeded_random = _make_seeded_random(seed)
+    patches: list[tuple[object, str, object]] = [
+        (random, name, seeded_random(name)) for name in _RANDOM_METHODS
     ]
     if getattr(cr, "random", None) is random.random:
-        patches.append((cr, "random", _seeded_random("random")))
-    saved = [(obj, name, getattr(obj, name)) for obj, name, _ in patches]
-    try:
-        for obj, name, value in patches:
-            setattr(obj, name, value)
+        patches.append((cr, "random", seeded_random("random")))
+    return patches
+
+
+def _enter_patches(stack: contextlib.ExitStack, patches: Iterable[tuple[object, str, object]]) -> None:
+    for obj, name, value in patches:
+        prev = getattr(obj, name)
+        setattr(obj, name, value)
+        stack.callback(setattr, obj, name, prev)
+
+
+@contextlib.contextmanager
+def _patched(
+    gateway_host: str,
+    runs: dict[int, _Run],
+    cache: ReplyCache,
+    *,
+    seed: int = 0,
+    runs_lock: threading.Lock | None = None,
+    decoding_holder: _DecodingHolder | None = None,
+) -> Iterator[None]:
+    """Stand the fixtures in for GitHub, keep every other host offline, and
+    route model calls through the cache."""
+    groups = (
+        _http_isolation_patches(gateway_host, decoding_holder=decoding_holder),
+        _llm_cache_patches(cache, decoding_holder=decoding_holder),
+        _github_and_store_patches(runs, runs_lock=runs_lock),
+        _random_patches(seed),
+    )
+    with contextlib.ExitStack() as stack:
+        for patches in groups:
+            _enter_patches(stack, patches)
         yield
-    finally:
-        for obj, name, value in saved:
-            setattr(obj, name, value)
 
 
 _CURRENT = threading.local()
@@ -605,6 +617,8 @@ def _review_detail(run: _Run) -> Review:
 
 
 def _review(run: _Run) -> lr_score.Verdict:
+    import lr_score
+
     review = _review_detail(run)
     fixture = run.fixture
     return lr_score.Verdict(
@@ -616,18 +630,31 @@ def _review(run: _Run) -> lr_score.Verdict:
     )
 
 
-def _prepare(grug: Path, gateway_url: str) -> None:
-    os.environ.update(production_env(grug, gateway_url))
-    # No real cloud credential may be used, even by accident.
-    for var in ("AWS_PROFILE", "AWS_DEFAULT_PROFILE", "AWS_SESSION_TOKEN", "AWS_CONFIG_FILE"):
-        os.environ.pop(var, None)
-    os.environ.update(
-        {"AWS_ACCESS_KEY_ID": "replay", "AWS_SECRET_ACCESS_KEY": "replay", "AWS_DEFAULT_REGION": "us-east-1"}
-    )
-    os.environ.pop("GRUG_DATABASE_URL", None)
-    shared = str(grug.resolve() / "services" / "_shared")
-    if shared not in sys.path:
-        sys.path.insert(0, shared)
+@contextlib.contextmanager
+def _prepared(grug: Path, gateway_url: str) -> Iterator[None]:
+    saved_env = dict(os.environ)
+    saved_path = list(sys.path)
+    try:
+        os.environ.update(production_env(grug, gateway_url))
+        # No real cloud credential may be used, even by accident.
+        for var in ("AWS_PROFILE", "AWS_DEFAULT_PROFILE", "AWS_SESSION_TOKEN", "AWS_CONFIG_FILE"):
+            os.environ.pop(var, None)
+        os.environ.update(
+            {
+                "AWS_ACCESS_KEY_ID": "replay",
+                "AWS_SECRET_ACCESS_KEY": "replay",
+                "AWS_DEFAULT_REGION": "us-east-1",
+            }
+        )
+        os.environ.pop("GRUG_DATABASE_URL", None)
+        shared = str(grug.resolve() / "services" / "_shared")
+        if shared not in sys.path:
+            sys.path.insert(0, shared)
+        yield
+    finally:
+        os.environ.clear()
+        os.environ.update(saved_env)
+        sys.path[:] = saved_path
 
 
 def _drive(
@@ -637,25 +664,42 @@ def _drive(
     cache_dir: Path,
     workers: int,
     review,
-    seed: int = 0,
+    seed: int | None = 0,
+    decoding: DecodingConfig | None = None,
 ):
-    _prepare(grug, gateway_url)
     runs: dict[int, _Run] = {}
     runs_lock = threading.Lock()
     host = urlparse(gateway_url).hostname or ""
+    effective_decoding = (
+        decoding if decoding is not None else make_decoding_config(seed=0 if seed is None else seed)
+    )
+    rng_seed = (
+        effective_decoding.seed if effective_decoding.seed is not None else (0 if seed is None else seed)
+    )
+    decoding_holder = _DecodingHolder(effective_decoding)
     with (
+        _prepared(grug, gateway_url),
         ReplyCache(cache_dir / "replies.jsonl") as cache,
-        _patched(host, runs, cache, seed=seed, runs_lock=runs_lock),
+        _patched(
+            host,
+            runs,
+            cache,
+            seed=rng_seed,
+            runs_lock=runs_lock,
+            decoding_holder=decoding_holder,
+        ),
         ThreadPoolExecutor(max_workers=workers) as pool,
     ):
         futures = []
         for idx, fixture in enumerate(corpus, start=1):
             pr_number = int(fixture["pr_number"]) if fixture.get("pr_number") is not None else idx
-            run = _Run(pr_number, fixture, seed=seed)
+            run = _Run(pr_number, fixture, seed=rng_seed)
             with runs_lock:
                 runs[pr_number] = run
             futures.append(pool.submit(review, run))
-        return [future.result() for future in futures], cache
+        results = [future.result() for future in futures]
+        cache.decoding = decoding_holder.get()
+        return results, cache
 
 
 def replay_pipeline(
@@ -665,10 +709,11 @@ def replay_pipeline(
     gateway_url: str,
     cache_dir: Path,
     workers: int = 2,
-    seed: int = 0,
+    seed: int | None = 0,
+    decoding: DecodingConfig | None = None,
 ) -> tuple[list[lr_score.Verdict], ReplyCache]:
     """Verdicts of the checkout's full review on every fixture."""
-    return _drive(grug, corpus, gateway_url, cache_dir, workers, _review, seed=seed)
+    return _drive(grug, corpus, gateway_url, cache_dir, workers, _review, seed=seed, decoding=decoding)
 
 
 def replay_reviews(
@@ -678,8 +723,9 @@ def replay_reviews(
     gateway_url: str,
     cache_dir: Path,
     workers: int = 2,
-    seed: int = 0,
+    seed: int | None = 0,
+    decoding: DecodingConfig | None = None,
 ) -> tuple[list[Review], ReplyCache]:
     """The checkout's full review of every fixture, findings and timing kept
     (`replay_pipeline` keeps only rule and severity)."""
-    return _drive(grug, corpus, gateway_url, cache_dir, workers, _review_detail, seed=seed)
+    return _drive(grug, corpus, gateway_url, cache_dir, workers, _review_detail, seed=seed, decoding=decoding)

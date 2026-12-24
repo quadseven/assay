@@ -339,6 +339,7 @@ def test_cloud_generate_enables_and_annotates_llmobs_when_enabled(monkeypatch, r
 
 @pytest.mark.parametrize("raw_value", _DISABLED_LLMOBS_VALUES)
 def test_provider_call_api_does_not_enable_llmobs_when_disabled(monkeypatch, raw_value):
+    """Verify Ollama call_api is a no-op for LLMObs when disabled."""
     stub = _install_stub_llmobs(monkeypatch)
     _set_llmobs_env(monkeypatch, raw_value)
     monkeypatch.setattr(
@@ -356,11 +357,15 @@ def test_provider_call_api_does_not_enable_llmobs_when_disabled(monkeypatch, raw
     assert "error" not in res
     assert json.loads(res["output"])["energy"] == 400
     assert stub.enable_calls == []
+    assert stub.llm_calls == []
+    assert stub.annotate_calls == []
+    assert stub.exited_spans == 0
     assert cloud_runner._LLMOBS is None
 
 
 @pytest.mark.parametrize("raw_value", _ENABLED_LLMOBS_VALUES)
 def test_provider_call_api_enables_llmobs_when_enabled(monkeypatch, raw_value):
+    """Verify Ollama call_api enters, annotates, and exits an LLMObs span when enabled."""
     stub = _install_stub_llmobs(monkeypatch)
     _set_llmobs_env(monkeypatch, raw_value)
     monkeypatch.setattr(
@@ -378,7 +383,125 @@ def test_provider_call_api_enables_llmobs_when_enabled(monkeypatch, raw_value):
     assert "error" not in res
     assert json.loads(res["output"])["energy"] == 400
     assert len(stub.enable_calls) == 1
+    assert stub.llm_calls == [
+        {"model_name": "stub-model", "model_provider": "ollama", "name": "nutribench-extract"}
+    ]
+    assert len(stub.annotate_calls) == 1
+    assert stub.annotate_calls[0]["tags"]["parse_ok"] == "true"
+    assert stub.annotate_calls[0]["tags"]["kind"] == "ollama"
+    assert "elapsed_s_bucket" in stub.annotate_calls[0]["tags"]
+    assert stub.exited_spans == 1
     assert cloud_runner._LLMOBS is stub
+
+
+@pytest.mark.parametrize("raw_value", _DISABLED_LLMOBS_VALUES)
+def test_provider_call_api_cloud_does_not_enable_llmobs_when_disabled(monkeypatch, raw_value):
+    """Verify cloud call_api is a no-op for LLMObs when disabled."""
+    stub = _install_stub_llmobs(monkeypatch)
+    _set_llmobs_env(monkeypatch, raw_value)
+    client = _RecordingClient()
+    monkeypatch.setattr(provider_mod, "get_http_client", lambda: client)
+    monkeypatch.setenv("OPENAI_API_KEY", "inert-test-key")
+
+    res = provider_mod.call_api(
+        "",
+        {"config": {"kind": "cloud", "provider": "openai", "model": "gpt-4o-mini"}},
+        {"vars": {"meal_description": "canary meal"}},
+    )
+
+    assert "error" not in res
+    assert json.loads(res["output"])["energy"] == 400
+    assert stub.enable_calls == []
+    assert stub.llm_calls == []
+    assert stub.annotate_calls == []
+    assert stub.exited_spans == 0
+    assert cloud_runner._LLMOBS is None
+
+
+def test_provider_call_api_cloud_emits_annotates_and_exits_llmobs_span(monkeypatch):
+    """Verify cloud call_api enters, annotates, and exits an LLMObs span when enabled."""
+    stub = _install_stub_llmobs(monkeypatch)
+    _set_llmobs_env(monkeypatch, "1")
+    client = _RecordingClient()
+    monkeypatch.setattr(provider_mod, "get_http_client", lambda: client)
+    monkeypatch.setenv("OPENAI_API_KEY", "inert-test-key")
+
+    res = provider_mod.call_api(
+        "",
+        {"config": {"kind": "cloud", "provider": "openai", "model": "gpt-4o-mini", "thinking": False}},
+        {"vars": {"meal_description": "grilled chicken bowl"}},
+    )
+
+    assert "error" not in res
+    assert json.loads(res["output"])["energy"] == 400
+    assert len(stub.enable_calls) == 1
+    assert stub.llm_calls == [
+        {"model_name": "gpt-4o-mini", "model_provider": "openai", "name": "nutribench-extract"}
+    ]
+    assert len(stub.annotate_calls) == 1
+    annotation = stub.annotate_calls[0]
+    assert annotation["input_data"][1] == {"role": "user", "content": "grilled chicken bowl"}
+    assert '"energy": 400' in annotation["output_data"][0]["content"]
+    assert annotation["tags"]["parse_ok"] == "true"
+    assert annotation["tags"]["kind"] == "cloud"
+    assert "elapsed_s_bucket" in annotation["tags"]
+    assert stub.exited_spans == 1
+
+
+@pytest.mark.parametrize("kind", ["ollama", "cloud"])
+def test_provider_call_api_error_paths_annotate_and_exit_llmobs_span(monkeypatch, kind):
+    """Verify cloud and Ollama errors return error dicts while annotating and closing the span."""
+    stub = _install_stub_llmobs(monkeypatch)
+    _set_llmobs_env(monkeypatch, "1")
+
+    if kind == "ollama":
+
+        def fail_post(url: str, body: dict, *, timeout: float = 180) -> dict:
+            raise RuntimeError("ollama upstream 503")
+
+        monkeypatch.setattr(provider_mod, "_post_json", fail_post)
+        cfg = {"kind": "ollama", "base_url": "http://127.0.0.1:11434", "model": "stub-model"}
+        expected_provider = "ollama"
+        expected_error = "ollama upstream 503"
+    else:
+
+        class _FailingClient(_RecordingClient):
+            def post(self, url: str, *, headers: dict, json: dict, timeout: float):
+                raise RuntimeError("cloud upstream 502")
+
+        monkeypatch.setattr(provider_mod, "get_http_client", lambda: _FailingClient())
+        monkeypatch.setenv("OPENAI_API_KEY", "inert-test-key")
+        cfg = {"kind": "cloud", "provider": "openai", "model": "gpt-4o-mini"}
+        expected_provider = "openai"
+        expected_error = "cloud upstream 502"
+
+    res = provider_mod.call_api("", {"config": cfg}, {"vars": {"meal_description": "canary meal"}})
+
+    assert res == {"error": expected_error}
+    assert len(stub.llm_calls) == 1
+    assert stub.llm_calls[0]["model_provider"] == expected_provider
+    assert len(stub.annotate_calls) == 1
+    annotation = stub.annotate_calls[0]
+    assert expected_error in annotation["output_data"][0]["content"]
+    assert annotation["tags"]["parse_ok"] == "false"
+    assert annotation["tags"]["error"] == "true"
+    assert "elapsed_s_bucket" in annotation["tags"]
+    assert stub.exited_spans == 1
+
+
+def test_llmobs_span_exits_cleanly_when_wrapped_block_raises(monkeypatch):
+    """Verify llmobs_span always exits the span in finally even on unhandled exceptions."""
+    stub = _install_stub_llmobs(monkeypatch)
+    _set_llmobs_env(monkeypatch, "1")
+
+    with (
+        pytest.raises(RuntimeError, match="boom"),
+        cloud_runner.llmobs_span(model_name="m", model_provider="p"),
+    ):
+        raise RuntimeError("boom")
+
+    assert len(stub.llm_calls) == 1
+    assert stub.exited_spans == 1
 
 
 @pytest.mark.parametrize("raw_value", ["0", "false"])
@@ -1452,3 +1575,268 @@ def test_cloud_runner_concurrent_rate_limit_burst_recovers_all_rows(monkeypatch,
     assert "parse rate: 100.0%  (8/8)" in out
     assert "transport errors:" not in out
     assert all(count == 2 for count in seen_per_meal.values())
+
+
+def test_cloud_runner_checkpoint_resumes_completed_rows_and_retries_transport_errors(
+    monkeypatch, tmp_path, capsys
+):
+    """Verify --checkpoint persists non-error cloud rows, skips them on resume, and retries transport errors."""
+    rows = [
+        {"meal_description": f"meal {i}", "energy": 400.0, "protein": 30.0, "carb": 40.0, "fat": 12.0}
+        for i in range(3)
+    ]
+    ckpt_path = tmp_path / "cloud.checkpoint.jsonl"
+    ok_raw = '{"energy": 400, "protein": 30, "carb": 40, "fat": 12}'
+    first_meals: list[str] = []
+
+    def fail_on_second(**kwargs):
+        meal = kwargs["meal_description"]
+        first_meals.append(meal)
+        if meal == "meal 1":
+            return None, 0.5, "http_error: HTTP 503 Service Unavailable"
+        return json.loads(ok_raw), 0.4, ok_raw
+
+    monkeypatch.setattr(cloud_runner, "cloud_generate", fail_on_second)
+    monkeypatch.setattr(cloud_runner.httpx, "Client", lambda *args, **kwargs: _RecordingClient())
+    monkeypatch.setenv("OPENAI_API_KEY", "example-auth")
+    monkeypatch.setattr(cloud_runner, "load_split", lambda split, max_rows: rows)
+    argv = [
+        "nutribench_runner_cloud.py",
+        "--provider",
+        "openai",
+        "--max-rows",
+        "3",
+        "--concurrency",
+        "2",
+        "--checkpoint",
+        str(ckpt_path),
+    ]
+    monkeypatch.setattr(sys, "argv", argv)
+
+    assert cloud_runner.main() == 1
+    assert sorted(first_meals) == ["meal 0", "meal 1", "meal 2"]
+
+    resume_meals: list[str] = []
+
+    def succeed_remaining(**kwargs):
+        meal = kwargs["meal_description"]
+        resume_meals.append(meal)
+        return json.loads(ok_raw), 0.3, ok_raw
+
+    monkeypatch.setattr(cloud_runner, "cloud_generate", succeed_remaining)
+    assert cloud_runner.main() == 0
+    assert resume_meals == ["meal 1"]
+    assert "parse rate: 100.0%  (3/3)" in capsys.readouterr().out
+
+
+def test_cloud_runner_checkpoint_metadata_mismatch_and_truncated_tail(monkeypatch, tmp_path, capsys):
+    """Verify CheckpointError on metadata mismatch and crash-safe truncated-tail recovery."""
+    import checkpoint as checkpoint_mod
+
+    rows = [
+        {"meal_description": f"meal {i}", "energy": 400.0, "protein": 30.0, "carb": 40.0, "fat": 12.0}
+        for i in range(3)
+    ]
+    ckpt_path = tmp_path / "cloud_tail.checkpoint.jsonl"
+    ok_raw = '{"energy": 400, "protein": 30, "carb": 40, "fat": 12}'
+    seen_meals: list[str] = []
+
+    def fake_generate(**kwargs):
+        seen_meals.append(kwargs["meal_description"])
+        return json.loads(ok_raw), 0.2, ok_raw
+
+    monkeypatch.setattr(cloud_runner, "cloud_generate", fake_generate)
+    monkeypatch.setattr(cloud_runner.httpx, "Client", lambda *args, **kwargs: _RecordingClient())
+    monkeypatch.setenv("OPENAI_API_KEY", "example-auth")
+    monkeypatch.setattr(cloud_runner, "load_split", lambda split, max_rows: rows)
+
+    argv = [
+        "nutribench_runner_cloud.py",
+        "--provider",
+        "openai",
+        "--model",
+        "gpt-4o-mini",
+        "--max-rows",
+        "3",
+        "--concurrency",
+        "1",
+        "--checkpoint",
+        str(ckpt_path),
+    ]
+    monkeypatch.setattr(sys, "argv", argv)
+    assert cloud_runner.main() == 0
+    assert len(seen_meals) == 3
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "nutribench_runner_cloud.py",
+            "--provider",
+            "openai",
+            "--model",
+            "other-model",
+            "--max-rows",
+            "3",
+            "--checkpoint",
+            str(ckpt_path),
+        ],
+    )
+    with pytest.raises(checkpoint_mod.CheckpointError, match="metadata mismatch"):
+        cloud_runner.main()
+
+    lines = ckpt_path.read_text(encoding="utf-8").splitlines()
+    ckpt_path.write_text("\n".join(lines[:-1]) + '\n{"type":"item","key":"2"', encoding="utf-8")
+
+    seen_meals.clear()
+    monkeypatch.setattr(sys, "argv", argv)
+    assert cloud_runner.main() == 0
+    assert seen_meals == ["meal 2"]
+    assert "parse rate: 100.0%  (3/3)" in capsys.readouterr().out
+
+
+def test_has_all_axes_validates_required_keys():
+    """Verify _has_all_axes requires all four nutrition keys."""
+    assert cloud_runner._has_all_axes({"energy": 1, "protein": 2, "carb": 3, "fat": 4}) is True
+    assert cloud_runner._has_all_axes({"energy": 1, "protein": 2}) is False
+    assert cloud_runner._has_all_axes(None) is False
+
+
+def test_execute_cloud_call_builds_request_extracts_text_and_retries_transient(monkeypatch):
+    """Verify _execute_cloud_call retries transient 503 via httpx.MockTransport and extracts text."""
+    monkeypatch.setattr(core.time, "sleep", lambda _: None)
+    attempts = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            return httpx.Response(503, content=b"busy", request=request)
+        payload = {
+            "choices": [
+                {"message": {"content": '```json\n{"energy": 300, "protein": 25, "carb": 30, "fat": 8}\n```'}}
+            ]
+        }
+        return httpx.Response(200, json=payload, request=request)
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        text, elapsed = cloud_runner._execute_cloud_call(
+            http_client=client,
+            provider=core.PROVIDERS["openai"],
+            model="gpt-4o-mini",
+            api_key="example-auth",
+            system_prompt=cloud_runner.SYSTEM_PROMPT,
+            safe_meal="chicken salad",
+            enable_thinking=False,
+            retry_policy=core.RetryPolicy(
+                max_attempts=2, base_delay_s=0.01, max_delay_s=0.05, jitter_ratio=0.0
+            ),
+        )
+
+    assert attempts == 2
+    assert elapsed >= 0.0
+    assert text == '{"energy": 300, "protein": 25, "carb": 30, "fat": 8}'
+
+
+def test_annotate_cloud_span_formats_metadata_tags_and_truncation():
+    """Verify _annotate_cloud_span truncates long outputs and sets expected tags and metadata."""
+    captured: list[dict] = []
+
+    cloud_runner._annotate_cloud_span(
+        lambda **kwargs: captured.append(kwargs),
+        safe_meal="rice bowl",
+        provider=core.PROVIDERS["poolside"],
+        max_tokens=2500,
+        is_thinking=True,
+        ok=True,
+        raw_text="x" * 700,
+        elapsed=2.7,
+    )
+
+    assert len(captured) == 1
+    ann = captured[0]
+    assert ann["input_data"][0]["content"] == cloud_runner.SYSTEM_PROMPT[:200] + "..."
+    assert ann["input_data"][1] == {"role": "user", "content": "rice bowl"}
+    assert len(ann["output_data"][0]["content"]) == 500
+    assert ann["metadata"] == {
+        "temperature": 0,
+        "max_tokens": 2500,
+        "thinking_enabled": True,
+        "is_reasoning_model": True,
+    }
+    assert ann["tags"] == {
+        "eval": "nutribench",
+        "split": "v2",
+        "parse_ok": "true",
+        "elapsed_s_bucket": "2-3",
+    }
+
+
+def test_retry_cloud_generate_covers_success_partial_fallback_and_double_failure():
+    """Verify _retry_cloud_generate handles retry success, partial fallback, and double parse failure."""
+    provider = core.PROVIDERS["openai"]
+    annotations: list[dict] = []
+
+    def annotate(**kwargs):
+        annotations.append(kwargs)
+
+    # 1. Retry succeeds with complete JSON.
+    parsed, total_elapsed, raw = cloud_runner._retry_cloud_generate(
+        call_fn=lambda _prompt: ('{"energy": 400, "protein": 30, "carb": 40, "fat": 10}', 0.5),
+        annotate_fn=annotate,
+        provider=provider,
+        model="gpt-4o-mini",
+        first_parsed=None,
+        first_text="bad",
+        first_elapsed=1.0,
+    )
+    assert parsed == {"energy": 400, "protein": 30, "carb": 40, "fat": 10}
+    assert total_elapsed == pytest.approx(1.5)
+    assert annotations[-1]["ok"] is True
+
+    # 2. Retry parse fails, but partial first-attempt JSON is preserved.
+    parsed, total_elapsed, raw = cloud_runner._retry_cloud_generate(
+        call_fn=lambda _prompt: ("still not json", 0.4),
+        annotate_fn=annotate,
+        provider=provider,
+        model="gpt-4o-mini",
+        first_parsed={"energy": 250},
+        first_text='{"energy": 250}',
+        first_elapsed=1.0,
+    )
+    assert parsed == {"energy": 250}
+    assert raw == '{"energy": 250}'
+    assert total_elapsed == pytest.approx(1.4)
+    assert annotations[-1]["ok"] is False
+
+    # 3. Both initial and retry fail to parse.
+    parsed, total_elapsed, raw = cloud_runner._retry_cloud_generate(
+        call_fn=lambda _prompt: ("garbage", 0.3),
+        annotate_fn=annotate,
+        provider=provider,
+        model="gpt-4o-mini",
+        first_parsed=None,
+        first_text="bad",
+        first_elapsed=1.0,
+    )
+    assert parsed is None
+    assert raw == "parse_fail_after_retry: garbage"
+    assert total_elapsed == pytest.approx(1.3)
+    assert annotations[-1]["ok"] is False
+
+
+def test_format_think_label_and_print_cloud_summary(capsys):
+    """Verify _format_think_label and _print_cloud_summary render expected labels and stats."""
+    assert cloud_runner._format_think_label(core.PROVIDERS["openai"], enable_thinking=True) == "n/a"
+    assert cloud_runner._format_think_label(core.PROVIDERS["poolside"], enable_thinking=True) == "thinking"
+    assert cloud_runner._format_think_label(core.PROVIDERS["poolside"], enable_thinking=False) == "direct"
+
+    metrics = core.RunMetrics()
+    expected = {"energy": 400.0, "protein": 30.0, "carb": 40.0, "fat": 12.0}
+    metrics.record_row(core.grade_row(expected, expected), 1.2)
+    cloud_runner._print_cloud_summary("openai", "gpt-4o-mini", "v2", metrics)
+    out = capsys.readouterr().out
+    assert "RESULTS  --  openai/gpt-4o-mini on v2" in out
+    assert "parse rate: 100.0%  (1/1)" in out
+    assert "p95 latency: 1.2s" in out
+    assert "mean latency: 1.2s" in out

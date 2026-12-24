@@ -1,0 +1,117 @@
+{
+  "version": 1,
+  "corpora": [
+    {
+      "name": "loom_gates",
+      "suite": "loom_gates",
+      "mode": "dir",
+      "inputs": ["suites/loom_gates/cases"],
+      "pattern": "*.json",
+      "sidecar": "suites/loom_gates/corpus.sha256",
+      "status": "frozen",
+      "description": "Replay cases for loom_gates."
+    },
+    {
+      "name": "fleet_steering",
+      "suite": "fleet_steering",
+      "mode": "dir",
+      "inputs": ["suites/fleet_steering/cases"],
+      "pattern": "*.json",
+      "sidecar": "suites/fleet_steering/corpus.sha256",
+      "status": "frozen",
+      "description": "Static steering cases for fleet_steering."
+    },
+    {
+      "name": "fleet_steering_behave",
+      "suite": "fleet_steering",
+      "mode": "dir",
+      "inputs": ["suites/fleet_steering/behave/cases"],
+      "pattern": "*.json",
+      "sidecar": "suites/fleet_steering/behave/corpus.sha256",
+      "status": "frozen",
+      "description": "Behavioral steering cases for fleet_steering."
+    },
+    {
+      "name": "pr_review",
+      "suite": "pr_review",
+      "mode": "file",
+      "inputs": ["suites/pr_review/cases.json"],
+      "sidecar": "suites/pr_review/corpus.sha256",
+      "status": "frozen",
+      "description": "Public PR review cases for pr_review."
+    },
+    {
+      "name": "lane_review",
+      "suite": "lane_review",
+      "mode": "dir",
+      "inputs": ["suites/lane_review/fixtures"],
+      "pattern": "*.jsonl",
+      "sidecar": "suites/lane_review/corpus.sha256",
+      "status": "frozen",
+      "description": "JSONL fixtures for lane_review."
+    },
+    {
+      "name": "agentic_coding",
+      "suite": "agentic_coding",
+      "mode": "tree",
+      "inputs": ["suites/agentic_coding/tasks"],
+      "sidecar": "suites/agentic_coding/corpus.sha256",
+      "hex_length": 16,
+      "exclude_dirs": ["__pycache__", ".pytest_cache"],
+      "exclude_files": [".DS_Store"],
+      "status": "frozen",
+      "description": "Task catalog tree for agentic_coding."
+    },
+    {
+      "name": "nutrition",
+      "suite": "nutrition",
+      "mode": "files",
+      "inputs": [
+        "suites/nutrition/eval_prompts_nutribench.csv",
+        "suites/nutrition/eval_prompts_realworld.csv"
+      ],
+      "sidecar": "suites/nutrition/corpus.sha256",
+      "status": "frozen",
+      "description": "Committed CSV prompt slices for nutrition."
+    },
+    {
+      "name": "loom_lanes",
+      "suite": "loom_lanes",
+      "mode": "file",
+      "inputs": ["suites/loom_lanes/fixtures/collected.json"],
+      "sidecar": "suites/loom_lanes/corpus.sha256",
+      "status": "frozen",
+      "description": "Collected fixture for loom_lanes."
+    },
+    {
+      "name": "persona_chat",
+      "suite": "persona_chat",
+      "mode": "python",
+      "inputs": ["suites/persona_chat/persona_prompts.py"],
+      "sidecar": "suites/persona_chat/corpus.sha256",
+      "status": "frozen",
+      "description": "Python-defined persona prompts for persona_chat."
+    },
+    {
+      "name": "spark_serving",
+      "suite": "spark_serving",
+      "mode": "python",
+      "inputs": ["suites/spark_serving/contracts.py"],
+      "sidecar": "suites/spark_serving/corpus.sha256",
+      "status": "frozen",
+      "description": "Python-defined serving contracts for spark_serving."
+    },
+    {
+      "name": "review_quality",
+      "suite": "review_quality",
+      "mode": "python",
+      "inputs": [
+        "suites/review_quality/rq_corpus.py",
+        "suites/review_quality/rq_plants_v2.py"
+      ],
+      "sidecar": "suites/review_quality/corpus.sha256",
+      "status": "pending",
+      "description": "Python-defined corpus definitions for review_quality (sidecar pending)."
+    }
+  ]
+}

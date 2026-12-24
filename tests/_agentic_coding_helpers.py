@@ -143,9 +143,37 @@ class StallingModel:
 
         threading.Thread(target=self._serve, daemon=True).start()
 
-    def _serve(self):
+    def _handle_connection(self, conn) -> None:
+        """Read one request, stall mid-response, and record client abort or timeout."""
         import time
 
+        with conn:
+            conn.settimeout(5)
+            try:
+                if read_one_request(conn) is None:
+                    return
+            except _PEER_DISCONNECT_ERRORS:
+                return
+            except OSError as exc:
+                self.errors.append(exc)
+                raise
+            started = time.monotonic()
+            try:
+                conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n")
+                conn.settimeout(self.give_up_at)
+                if not conn.recv(1):
+                    self.aborted.append(time.monotonic() - started)
+            except TimeoutError:
+                # Client stayed connected past give_up_at without hanging up
+                # (an orphaned generation); record separately from aborted.
+                self.timed_out.append(time.monotonic() - started)
+            except _PEER_DISCONNECT_ERRORS:
+                self.aborted.append(time.monotonic() - started)
+            except OSError as exc:
+                self.errors.append(exc)
+                raise
+
+    def _serve(self):
         while True:
             try:
                 conn, _ = self.server.accept()
@@ -154,31 +182,7 @@ class StallingModel:
                     return
                 self.errors.append(exc)
                 raise
-            with conn:
-                conn.settimeout(5)
-                try:
-                    if read_one_request(conn) is None:
-                        continue
-                except _PEER_DISCONNECT_ERRORS:
-                    continue
-                except OSError as exc:
-                    self.errors.append(exc)
-                    raise
-                started = time.monotonic()
-                try:
-                    conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n")
-                    conn.settimeout(self.give_up_at)
-                    if not conn.recv(1):
-                        self.aborted.append(time.monotonic() - started)
-                except TimeoutError:
-                    # Client stayed connected past give_up_at without hanging up
-                    # (an orphaned generation); record separately from aborted.
-                    self.timed_out.append(time.monotonic() - started)
-                except _PEER_DISCONNECT_ERRORS:
-                    self.aborted.append(time.monotonic() - started)
-                except OSError as exc:
-                    self.errors.append(exc)
-                    raise
+            self._handle_connection(conn)
 
     def close(self):
         self._stop.set()

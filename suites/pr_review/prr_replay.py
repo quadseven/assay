@@ -53,6 +53,8 @@ from __future__ import annotations
 
 import argparse
 import functools
+import importlib.util
+import inspect
 import json
 import os
 import queue
@@ -63,6 +65,7 @@ import threading
 from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from types import ModuleType
 
 import prr_corpus as corpus
 
@@ -70,11 +73,12 @@ _TOOLS = str(Path(__file__).resolve().parents[2] / "tools")
 if _TOOLS not in sys.path:
     sys.path.insert(0, _TOOLS)
 
+import corpus_freeze  # noqa: E402
 import gh_client  # noqa: E402
+import provenance  # noqa: E402
 import replay_digests  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
-LANE_REVIEW = HERE.parent / "lane_review"
 DEFAULT_CACHE = HERE.parents[1] / ".cache" / "pr_review"
 _HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+\d+(?:,\d+)? @@", re.M)
 
@@ -309,8 +313,11 @@ class _Countdown:
 class _StreamingReview:
     """Typed callable wrapper marking a reviewer that consumes fixtures lazily."""
 
-    def __init__(self, fn: Callable[[Iterable[dict]], list]) -> None:
+    def __init__(
+        self, fn: Callable[[Iterable[dict]], list], *, meta: dict[str, object] | None = None
+    ) -> None:
         self._fn = fn
+        self.meta: dict[str, object] = meta if meta is not None else {}
 
     def __call__(self, fixtures: Iterable[dict]) -> list:
         return self._fn(fixtures)
@@ -443,23 +450,108 @@ def grug_sha(grug: Path) -> str:
     return done.stdout.strip()
 
 
+def _load_lr_pipeline() -> ModuleType:
+    """Load `lr_pipeline` without adding `suites/lane_review` onto `sys.path`."""
+    existing = sys.modules.get("lr_pipeline")
+    if existing is not None:
+        return existing
+    module_path = HERE.parent / "lane_review" / "lr_pipeline.py"
+    spec = importlib.util.spec_from_file_location("lr_pipeline", module_path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"cannot load lr_pipeline from {module_path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["lr_pipeline"] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def _call_replay_reviews(
+    lr_pipeline: ModuleType,
+    args: argparse.Namespace,
+    fixtures: Iterable[dict],
+    decoding: provenance.DecodingConfig,
+):
+    kwargs: dict[str, object] = {
+        "gateway_url": os.environ["LR_GATEWAY_URL"],
+        "cache_dir": args.cache,
+        "workers": args.workers,
+        "seed": args.seed,
+    }
+    params = inspect.signature(lr_pipeline.replay_reviews).parameters
+    if "decoding" in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        kwargs["decoding"] = decoding
+    return lr_pipeline.replay_reviews(args.grug, fixtures, **kwargs)
+
+
 def _pipeline_review(args: argparse.Namespace) -> _StreamingReview:
-    sys.path.insert(0, str(LANE_REVIEW))
-    import lr_pipeline
+    lr_pipeline = _load_lr_pipeline()
+    resolved_decoding = provenance.decoding_config_from_args(args)
+    meta: dict[str, object] = {}
 
     def review(fixtures: Iterable[dict]) -> list:
-        reviews, cache = lr_pipeline.replay_reviews(
-            args.grug,
-            fixtures,
-            gateway_url=os.environ["LR_GATEWAY_URL"],
-            cache_dir=args.cache,
-            workers=args.workers,
-            seed=args.seed,
-        )
+        reviews, cache = _call_replay_reviews(lr_pipeline, args, fixtures, resolved_decoding)
+        raw_models = getattr(cache, "models", None)
+        meta["models"] = dict(sorted(raw_models.items())) if raw_models is not None else {}
+        meta["decoding"] = getattr(cache, "decoding", resolved_decoding)
         print(f"model replies: {cache.hits} cached, {cache.misses} new", file=sys.stderr)
         return reviews
 
-    return _StreamingReview(review)
+    return _StreamingReview(review, meta=meta)
+
+
+def _primary_replay_model(models: dict[str, int]) -> str:
+    if models:
+        return max(models.items(), key=lambda kv: (kv[1], kv[0]))[0]
+    return "replay"
+
+
+def _verify_pr_review_corpus(
+    *,
+    allow_unfrozen: bool = False,
+    manifest_path: Path | None = None,
+    repo_root: Path | None = None,
+) -> corpus_freeze.VerificationResult:
+    """Verify the frozen pr_review corpus sidecar unless `--allow-unfrozen` is set."""
+    return corpus_freeze.verify_corpus(
+        "pr_review",
+        manifest_path=manifest_path,
+        repo_root=repo_root,
+        allow_unfrozen=allow_unfrozen,
+    )
+
+
+def _build_replay_provenance(
+    args: argparse.Namespace,
+    *,
+    resolved_grug_sha: str,
+    decoding: provenance.DecodingConfig,
+    models: dict[str, int],
+    only: list[str] | None,
+    corpus_verification: corpus_freeze.VerificationResult | None = None,
+) -> dict[str, object]:
+    prov = provenance.build_provenance(
+        suite="pr_review",
+        model=_primary_replay_model(models),
+        decoding=decoding,
+        endpoint_url=os.environ.get("LR_GATEWAY_URL"),
+        corpus_sha256=(
+            corpus_verification.actual_digest if corpus_verification is not None else corpus.fingerprint()
+        ),
+        runner_params={
+            "mode": "replay",
+            "grug_sha": resolved_grug_sha or None,
+            "workers": args.workers,
+            "gh_workers": args.gh_workers,
+            "only": only,
+            "allow_unverified": bool(args.allow_unverified),
+            "allow_unfrozen": bool(getattr(args, "allow_unfrozen", False)),
+            "models": models,
+        },
+    )
+    if corpus_verification is not None:
+        prov["frozen"] = corpus_verification.frozen
+        prov["corpus_freeze"] = corpus_verification.to_dict()
+    return prov
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -469,7 +561,7 @@ def _parser() -> argparse.ArgumentParser:
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--only", help="comma-separated case ids")
     ap.add_argument("--workers", type=int, default=2, help="cases reviewed at once")
-    ap.add_argument("--seed", type=int, default=0, help="deterministic replay seed")
+    provenance.add_decoding_args(ap)
     ap.add_argument("--cache", type=Path, default=DEFAULT_CACHE, help="model reply cache dir")
     ap.add_argument(
         "--gh-workers",
@@ -487,7 +579,27 @@ def _parser() -> argparse.ArgumentParser:
         action="store_true",
         help="skip SHA-256 replay digest verification (for unpinned local experiments only)",
     )
+    ap.add_argument(
+        "--allow-unfrozen",
+        action="store_true",
+        default=False,
+        help="allow running when suites/pr_review/corpus.sha256 is missing or drifted (records frozen=false)",
+    )
     return ap
+
+
+def _validate_live_args(ap: argparse.ArgumentParser, args: argparse.Namespace) -> provenance.DecodingConfig:
+    try:
+        decoding = provenance.decoding_config_from_args(args)
+    except ValueError as exc:
+        ap.error(str(exc))
+    if args.gh_workers < 1:
+        ap.error("--gh-workers must be >= 1")
+    if not (args.grug / "services" / "_shared" / "personas" / "code_reviewer").is_dir():
+        ap.error(f"{args.grug} is not a grug checkout (no services/_shared/personas/code_reviewer)")
+    if not os.environ.get("LR_GATEWAY_URL"):
+        ap.error("--live needs LR_GATEWAY_URL, the inference gateway's base URL")
+    return decoding
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -499,29 +611,49 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
         return 2
-    if args.gh_workers < 1:
-        ap.error("--gh-workers must be >= 1")
-    if not (args.grug / "services" / "_shared" / "personas" / "code_reviewer").is_dir():
-        ap.error(f"{args.grug} is not a grug checkout (no services/_shared/personas/code_reviewer)")
-    if not os.environ.get("LR_GATEWAY_URL"):
-        ap.error("--live needs LR_GATEWAY_URL, the inference gateway's base URL")
-    corpus.verify()
+    decoding = _validate_live_args(ap, args)
+    try:
+        corpus_verification = _verify_pr_review_corpus(allow_unfrozen=args.allow_unfrozen)
+    except (corpus_freeze.CorpusFreezeError, corpus_freeze.ManifestError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
     cases = corpus.load()
+    only_ids: list[str] | None = None
     if args.only:
         wanted = set(args.only.split(","))
+        only_ids = sorted(wanted)
         cases = [c for c in cases if c["id"] in wanted]
     digests = None if args.allow_unverified else replay_digests.load_sidecar(corpus.REPLAY_DIGESTS)
     disk_cache = gh_client.DiskCache()
+    reviewer = _pipeline_review(args)
     rows = replay(
         cases,
-        _pipeline_review(args),
+        reviewer,
         fetch_diff=functools.partial(compare_diff, cache=disk_cache, no_cache=args.no_cache),
         fetch_text=functools.partial(pr_text, cache=disk_cache, no_cache=args.no_cache),
         gh_workers=args.gh_workers,
         digests=digests,
         allow_unverified=args.allow_unverified,
     )
-    out = {"grug_sha": grug_sha(args.grug), "cases": rows}
+    resolved_grug_sha = grug_sha(args.grug)
+    meta = getattr(reviewer, "meta", {})
+    answered_models = dict(meta.get("models") or {})
+    effective_decoding = meta.get("decoding") or decoding
+    assert isinstance(effective_decoding, provenance.DecodingConfig)
+    out = {
+        "grug_sha": resolved_grug_sha,
+        "models": answered_models,
+        "frozen": corpus_verification.frozen,
+        "provenance": _build_replay_provenance(
+            args,
+            resolved_grug_sha=resolved_grug_sha,
+            decoding=effective_decoding,
+            models=answered_models,
+            only=only_ids,
+            corpus_verification=corpus_verification,
+        ),
+        "cases": rows,
+    }
     args.out.write_text(json.dumps(out, indent=1, ensure_ascii=True) + "\n", encoding="utf-8")
     errors = [cid for cid, r in rows.items() if r["status"] == "error"]
     print(f"replayed {len(rows) - len(errors)} of {len(rows)} cases; {len(errors)} errors")

@@ -260,3 +260,300 @@ def test_debug_env_vars_documented_in_readmes():
     for env_var in ("LR_GATEWAY_URL", "LR_DEBUG"):
         assert env_var in suite_readme, f"{env_var} missing from suites/lane_review/README.md"
         assert env_var in root_readme, f"{env_var} missing from README.md"
+
+
+def _isolated_grug_modules(*extra_paths):
+    """Context manager that prepends paths and restores sys.path and personas* in sys.modules."""
+    import contextlib
+    import sys
+
+    @contextlib.contextmanager
+    def _ctx():
+        saved_path = list(sys.path)
+        saved_mods = {k: v for k, v in sys.modules.items() if k == "personas" or k.startswith("personas.")}
+        for key in list(saved_mods):
+            sys.modules.pop(key, None)
+        sys.path[:0] = [str(p) for p in extra_paths]
+        try:
+            yield
+        finally:
+            sys.path[:] = saved_path
+            for key in [k for k in sys.modules if k == "personas" or k.startswith("personas.")]:
+                sys.modules.pop(key, None)
+            sys.modules.update(saved_mods)
+
+    return _ctx()
+
+
+def _make_synthetic_grug(root, *, legacy: bool = False):
+    """Create a synthetic modern or legacy grug checkout under root."""
+    cr = root / "services" / "_shared" / "personas" / "code_reviewer"
+    cr.mkdir(parents=True)
+    (cr.parent / "__init__.py").write_text("", encoding="utf-8")
+    (cr / "__init__.py").write_text("", encoding="utf-8")
+    (cr / "diff_parser.py").write_text(
+        "from typing import NamedTuple\n"
+        "class FileChange(NamedTuple):\n"
+        "    path: str\n"
+        "    status: str\n"
+        "    previous_path: str | None\n"
+        "    patch: str | None\n"
+        "    additions: int\n"
+        "    deletions: int\n"
+        "def parse_diff(diff):\n"
+        "    return [diff]\n",
+        encoding="utf-8",
+    )
+    if not legacy:
+        (cr / "lane_work.py").write_text(
+            "from types import SimpleNamespace\n"
+            "def lane_work_findings(\n"
+            "    *, diff_text, hunks, file_contents, base_line_counts, boxes,\n"
+            "    pr_title, pr_body, changes, health_issues=(),\n"
+            "):\n"
+            "    if 'BOOM' in pr_title:\n"
+            "        raise RuntimeError('synthetic failure')\n"
+            "    sev = 'high' if health_issues else 'medium'\n"
+            "    return [SimpleNamespace(rule_name='modern-rule', severity=sev)]\n",
+            encoding="utf-8",
+        )
+    else:
+        (cr / "criteria_coverage.py").write_text(
+            "from types import SimpleNamespace\n"
+            "from typing import NamedTuple\n"
+            "class LinkedCriterion(NamedTuple):\n"
+            "    issue: int\n"
+            "    number: int\n"
+            "    text: str\n"
+            "def scan_criteria_coverage(hunks, contents, *, criteria, pr_title, pr_body):\n"
+            "    return [SimpleNamespace(rule_name=f'legacy-{len(criteria)}', severity='HIGH')]\n",
+            encoding="utf-8",
+        )
+        tpm = root / "services" / "_shared" / "personas" / "tpm"
+        tpm.mkdir(parents=True)
+        (tpm / "__init__.py").write_text("", encoding="utf-8")
+        (tpm / "ticket_compliance.py").write_text(
+            "import re\n"
+            "def closes_refs(body):\n"
+            "    return [int(m) for m in re.findall(r'Closes #(\\d+)', body)]\n",
+            encoding="utf-8",
+        )
+    return root
+
+
+def _sample_fixture(fixture_id: str = "fx-1", *, label: str = "DAMAGING", title: str = "Fix ISSUE-5") -> dict:
+    """Build a minimal lane_review fixture dict for offline runner tests."""
+    return {
+        "id": fixture_id,
+        "label": label,
+        "classes": ["intent-mismatch"] if label == "DAMAGING" else [],
+        "title": title,
+        "body": "Closes ISSUE-5",
+        "diff": (
+            "diff --git a/new.py b/new.py\n"
+            "new file mode 100644\n"
+            "--- /dev/null\n"
+            "+++ b/new.py\n"
+            "@@ -0,0 +1,2 @@\n"
+            "+x = 1\n"
+            "+y = 2\n"
+        ),
+        "files": [
+            {"path": "new.py", "status": "added", "additions": 2, "deletions": 0},
+            {
+                "path": "old.py",
+                "status": "modified",
+                "previous_path": "prev.py",
+                "base_lines": 10,
+                "additions": 1,
+                "deletions": 0,
+            },
+        ],
+        "linked": [
+            {
+                "number": 5,
+                "health": True,
+                "criteria": [{"state": "open", "text": "Keep ISSUE-5 working"}],
+            }
+        ],
+        "elder_live": {"conclusion": "failure", "title": "Elder blocked"},
+    }
+
+
+def test_added_file_contents_handles_full_truncated_and_unmatched_diffs():
+    """Verify _added_file_contents extracts full added files and skips truncated/header-only/unmatched ones."""
+    diff = (
+        "diff --git a/full.py b/full.py\n"
+        "--- /dev/null\n"
+        "+++ b/full.py\n"
+        "@@ -0,0 +1,2 @@\n"
+        "+line1\n"
+        "+line2\n"
+        "diff --git a/trunc.py b/trunc.py\n"
+        "--- /dev/null\n"
+        "+++ b/trunc.py\n"
+        "@@ -0,0 +1,1 @@\n"
+        "+part\n"
+        "\\ truncated: 10 lines\n"
+        "diff --git a/empty.py b/empty.py\n"
+        "new file mode 100644\n"
+        "diff --git a/other.py b/other.py\n"
+        "@@ -0,0 +1,1 @@\n"
+        "+ignored\n"
+    )
+    contents = lr_runner._added_file_contents(diff, {"full.py", "trunc.py", "empty.py"})
+    assert contents == {"full.py": "line1\nline2\n"}
+
+
+def test_sample_returns_deterministic_per_label_slice():
+    """Verify lr_runner.sample returns at most N fixtures per label in deterministic hash order."""
+    fixtures = [
+        _sample_fixture("d1", label="DAMAGING"),
+        _sample_fixture("d2", label="DAMAGING"),
+        _sample_fixture("g1", label="GOOD"),
+        _sample_fixture("g2", label="GOOD"),
+    ]
+    picked = lr_runner.sample(fixtures, 1)
+    assert len(picked) == 2
+    assert [f["label"] for f in picked] == ["DAMAGING", "GOOD"]
+    assert lr_runner.sample(list(reversed(fixtures)), 1) == picked
+
+
+def test_replay_modern_checkout_passes_health_issues_and_isolates_errors(tmp_path):
+    """Verify replay invokes modern lane_work_findings with health_issues and isolates exceptions."""
+    checkout = _make_synthetic_grug(tmp_path / "grug_modern", legacy=False)
+    with _isolated_grug_modules(checkout / "services" / "_shared"):
+        ok = lr_runner.replay(_sample_fixture("fx-ok"))
+        assert ok.error == ""
+        assert ok.findings == (("modern-rule", "high"),)
+
+        bad = lr_runner.replay(_sample_fixture("fx-bad", title="BOOM"))
+        assert bad.findings == ()
+        assert "RuntimeError: synthetic failure" in bad.error
+
+
+def test_replay_legacy_checkout_falls_back_to_criteria_coverage(tmp_path):
+    """Verify replay falls back to criteria_coverage and closes_refs when lane_work is absent."""
+    checkout = _make_synthetic_grug(tmp_path / "grug_legacy", legacy=True)
+    with _isolated_grug_modules(checkout / "services" / "_shared"):
+        verdict = lr_runner.replay(_sample_fixture("fx-legacy"))
+        assert verdict.error == ""
+        assert verdict.findings == (("legacy-1", "high"),)
+
+
+def test_report_show_and_write_format_and_persist_results(tmp_path, capsys):
+    """Verify _report, _show, and _write format scores, filter verdicts, and write JSON."""
+    verdicts = [
+        v("DAMAGING", [], classes=("intent-mismatch",)),
+        v("GOOD", [("fp-rule", "high")], classes=()),
+        v("DAMAGING", error="boom"),
+    ]
+    score = lr_score.score(verdicts)
+    report = lr_runner._report("synthetic-run", score)
+    assert "## synthetic-run" in report
+    assert "errored fixtures (left out): 1" in report
+
+    lr_runner._show(verdicts, "missed")
+    missed_out = capsys.readouterr().out
+    assert "DAMAGING" in missed_out and "GOOD" not in missed_out
+
+    lr_runner._show(verdicts, "fp")
+    fp_out = capsys.readouterr().out
+    assert "GOOD" in fp_out and "DAMAGING" not in fp_out
+
+    lr_runner._show(verdicts, "all")
+    assert len(capsys.readouterr().out.strip().splitlines()) == 3
+
+    out_path = tmp_path / "result.json"
+    lr_runner._write(out_path, "synthetic-run", score, verdicts)
+    saved = json.loads(out_path.read_text(encoding="utf-8"))
+    assert saved["source"] == "synthetic-run"
+    assert len(saved["verdicts"]) == 3
+
+
+def test_check_and_selected_validate_args_and_filter_corpus(tmp_path, monkeypatch):
+    """Verify _check rejects invalid flag combinations and _selected applies --only and --sample."""
+    ap = lr_runner._parser()
+    not_grug = tmp_path / "empty"
+    not_grug.mkdir()
+    with pytest.raises(SystemExit):
+        lr_runner._check(ap, ap.parse_args(["--grug", str(not_grug)]))
+    with pytest.raises(SystemExit):
+        lr_runner._check(ap, ap.parse_args(["--live", "--pipeline"]))
+
+    checkout = _make_synthetic_grug(tmp_path / "grug", legacy=False)
+    monkeypatch.delenv("LR_GATEWAY_URL", raising=False)
+    with pytest.raises(SystemExit):
+        lr_runner._check(ap, ap.parse_args(["--grug", str(checkout), "--pipeline"]))
+
+    corpus_path = tmp_path / "mini.jsonl"
+    rows = [_sample_fixture("d1", label="DAMAGING"), _sample_fixture("g1", label="GOOD")]
+    corpus_path.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+
+    only_args = ap.parse_args(["--live", "--corpus", str(corpus_path), "--only", "g1"])
+    assert [f["id"] for f in lr_runner._selected(only_args)] == ["g1"]
+
+    sample_args = ap.parse_args(["--live", "--corpus", str(corpus_path), "--sample", "1"])
+    assert len(lr_runner._selected(sample_args)) == 2
+
+
+def test_replay_checkout_verdicts_and_main_cli(tmp_path, monkeypatch, capsys):
+    """Verify _replay_checkout, _replay_pipeline, _verdicts, and main CLI end-to-end offline."""
+    from collections import Counter
+    from types import SimpleNamespace
+
+    import lr_pipeline
+
+    checkout = _make_synthetic_grug(tmp_path / "grug", legacy=False)
+    corpus_path = tmp_path / "custom.jsonl"
+    rows = [_sample_fixture("d1", label="DAMAGING"), _sample_fixture("g1", label="GOOD")]
+    corpus_path.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+    out_path = tmp_path / "out.json"
+
+    monkeypatch.setattr(
+        lr_runner.subprocess,
+        "run",
+        lambda *_a, **_k: SimpleNamespace(stdout="abc12345\n", returncode=0),
+    )
+
+    with _isolated_grug_modules():
+        rc = lr_runner.main(
+            [
+                "--grug",
+                str(checkout),
+                "--corpus",
+                str(corpus_path),
+                "--sample",
+                "1",
+                "--show",
+                "all",
+                "--out",
+                str(out_path),
+            ]
+        )
+    assert rc == 0
+    stdout = capsys.readouterr().out
+    assert "deterministic replay of grug abc12345 on custom.jsonl, fixed sample of 1 per label" in stdout
+    assert json.loads(out_path.read_text(encoding="utf-8"))["source"].startswith(
+        "deterministic replay of grug abc12345"
+    )
+
+    ap = lr_runner._parser()
+    live_args = ap.parse_args(["--live", "--corpus", str(corpus_path)])
+    live_verdicts, live_name = lr_runner._verdicts(live_args, rows)
+    assert len(live_verdicts) == 2 and "Elder at merge" in live_name and "on custom.jsonl" in live_name
+
+    monkeypatch.setenv("LR_GATEWAY_URL", "http://127.0.0.1:8000")
+    monkeypatch.setattr(
+        lr_pipeline,
+        "replay_pipeline",
+        lambda *_a, **_k: (
+            [v("DAMAGING", [("r", "high")])],
+            SimpleNamespace(hits=1, misses=0, models=Counter({"stub-model": 1})),
+        ),
+    )
+    pipe_args = ap.parse_args(["--grug", str(checkout), "--pipeline", "--corpus", str(corpus_path)])
+    pipe_verdicts, pipe_name = lr_runner._verdicts(pipe_args, rows[:1])
+    assert len(pipe_verdicts) == 1
+    assert "full pipeline replay of grug abc12345" in pipe_name
+    assert "1 cached, 0 new; stub-model 1" in capsys.readouterr().out

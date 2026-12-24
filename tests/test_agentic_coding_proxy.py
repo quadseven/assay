@@ -109,6 +109,202 @@ class TestModelProxy(unittest.TestCase):
         self.assertIn("'m'", self.proxy.mismatched[0])
         self.assertEqual(self.proxy.refused, [], "a mismatch is its own category: it stops the sweep")
 
+    def test_case_variant_and_duplicate_model_keys_are_refused_as_mismatches(self):
+        cases = [
+            ("case_variant_trailing_key", b'{"model":"m","Model":"other","messages":[]}'),
+            ("case_variant_only_key", b'{"MODEL":"m"}'),
+            ("duplicate_model_other_first", b'{"model":"other","model":"m"}'),
+            ("duplicate_model_pinned_first", b'{"model":"m","model":"other"}'),
+            ("duplicate_non_model_top_level_key", b'{"model":"m","messages":[],"messages":[]}'),
+        ]
+        for name, body in cases:
+            with self.subTest(case=name):
+                got = self.request("POST /v1/chat/completions", body)
+                self.assertTrue(got.startswith(b"HTTP/1.1 403 Forbidden\r\n"), f"{name}: {got!r}")
+        self.assertEqual(self.model.requests, [], "ambiguous model payloads must never reach upstream")
+        self.assertEqual(len(self.proxy.mismatched), len(cases))
+        self.assertEqual(self.proxy.refused, [])
+
+    def test_non_object_json_roots_and_non_string_model_values_are_refused(self):
+        cases = [
+            ("json_list", b"[]"),
+            ("json_list_of_object", b'[{"model":"m"}]'),
+            ("json_number", b"123"),
+            ("json_string", b'"m"'),
+            ("json_null", b"null"),
+            ("json_bool", b"true"),
+            ("model_null", b'{"model":null}'),
+            ("model_int", b'{"model":123}'),
+            ("model_list", b'{"model":["m"]}'),
+            ("model_object", b'{"model":{"name":"m"}}'),
+            ("model_bool", b'{"model":true}'),
+            ("model_missing", b'{"messages":[]}'),
+        ]
+        for name, body in cases:
+            with self.subTest(case=name):
+                got = self.request("POST /v1/messages", body)
+                self.assertTrue(got.startswith(b"HTTP/1.1 403 Forbidden\r\n"), f"{name}: {got!r}")
+        self.assertEqual(self.model.requests, [], "invalid model payloads must never reach upstream")
+        self.assertEqual(len(self.proxy.mismatched), len(cases))
+        self.assertEqual(self.proxy.refused, [])
+
+    def test_canonical_json_reserialization_updates_content_length_and_preserves_empty_head(self):
+        padded = b'  { "model" : "m" , "messages" : [ { "role" : "user" , "content" : "hi" } ] , "tools" : [ { "Model" : "nested-ok" } ] }  '
+        canonical = (
+            b'{"model":"m","messages":[{"role":"user","content":"hi"}],"tools":[{"Model":"nested-ok"}]}'
+        )
+        self.assertNotEqual(len(padded), len(canonical))
+
+        got = self.request("POST /v1/chat/completions", padded)
+        self.assertEqual(got, self.model.response)
+        self.assertEqual(len(self.model.requests), 1)
+        head, _, forwarded_body = self.model.requests[0].partition(b"\r\n\r\n")
+        self.assertEqual(forwarded_body, canonical)
+        self.assertIn(f"Content-Length: {len(canonical)}".encode(), head)
+        self.assertNotIn(f"Content-Length: {len(padded)}".encode(), head)
+
+        # Empty-body HEAD /api/hello must continue working without invoking json.dumps.
+        import runner
+
+        with mock.patch.object(
+            runner.json, "dumps", side_effect=AssertionError("json.dumps called on empty body")
+        ):
+            got_head = self.request("HEAD /api/hello")
+        self.assertEqual(got_head, self.model.response)
+        self.assertEqual(len(self.model.requests), 2)
+        self.assertTrue(self.model.requests[1].startswith(b"HEAD /api/hello HTTP/1.1\r\n"))
+        self.assertTrue(self.model.requests[1].endswith(b"\r\n\r\n"))
+        self.assertEqual(self.proxy.mismatched, [])
+        self.assertEqual(self.proxy.refused, [])
+
+    def test_multichunk_body_over_64kib_is_buffered_and_forwarded_intact(self):
+        """Bodies larger than one 64 KiB recv chunk are buffered linearly and
+        forwarded as canonical JSON with an updated Content-Length."""
+        payload = "x" * (200 * 1024)
+        padded = f'  {{ "model" : "m" , "content" : "{payload}" }}  '.encode()
+        canonical = f'{{"model":"m","content":"{payload}"}}'.encode()
+        self.assertGreater(len(padded), 65536)
+
+        got = self.request("POST /v1/messages", padded)
+        self.assertEqual(got, self.model.response)
+        self.assertEqual(len(self.model.requests), 1)
+        head, _, forwarded_body = self.model.requests[0].partition(b"\r\n\r\n")
+        self.assertEqual(forwarded_body, canonical)
+        self.assertIn(f"Content-Length: {len(canonical)}".encode(), head)
+        self.assertEqual(self.proxy.mismatched, [])
+        self.assertEqual(self.proxy.refused, [])
+
+    def test_pipelined_trailing_bytes_never_reach_check_model_or_upstream(self):
+        """Trailing pipelined bytes in the initial head packet are truncated to
+        Content-Length before check_model and never forwarded upstream."""
+        import runner
+
+        body = b'  {"model": "m", "stream": true}  '
+        canonical = b'{"model":"m","stream":true}'
+        trailing = b"DELETE /api/delete HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n"
+        raw = b"POST /v1/messages HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n%s%s" % (
+            len(body),
+            body,
+            trailing,
+        )
+        seen_bodies: list[bytes] = []
+        real_check_model = runner.check_model
+
+        def spy_check_model(buf, *, model):
+            self.assertIsInstance(buf, bytearray)
+            seen_bodies.append(bytes(buf))
+            return real_check_model(buf, model=model)
+
+        with mock.patch.object(runner, "check_model", side_effect=spy_check_model):
+            got = raw_http(self.proxy.port, raw)
+
+        self.assertEqual(got, self.model.response)
+        self.assertEqual(seen_bodies, [body])
+        self.assertEqual(len(self.model.requests), 1)
+        head, _, forwarded_body = self.model.requests[0].partition(b"\r\n\r\n")
+        self.assertEqual(forwarded_body, canonical)
+        self.assertIn(f"Content-Length: {len(canonical)}".encode(), head)
+        self.assertNotIn(b"/api/delete", self.model.requests[0])
+
+    def test_split_sendall_skips_empty_body_and_splits_nonempty_body(self):
+        """ModelProxy sets TCP_NODELAY before writing the header block, skips the
+        body write for zero-length requests, and writes non-empty bodies directly
+        in a second sendall."""
+        import runner
+
+        real_connect = runner.socket.create_connection
+        events_by_conn: list[list[tuple[str, object]]] = []
+
+        class RecordingSocket:
+            def __init__(self, sock):
+                self._sock = sock
+                self._events: list[tuple[str, object]] = []
+                events_by_conn.append(self._events)
+
+            def setsockopt(self, level, optname, value):
+                self._events.append(("setsockopt", (level, optname, value)))
+                return self._sock.setsockopt(level, optname, value)
+
+            def sendall(self, data):
+                self._events.append(("sendall", data))
+                return self._sock.sendall(data)
+
+            def __getattr__(self, name):
+                return getattr(self._sock, name)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                self._sock.close()
+
+        def recording_connect(address, *args, **kwargs):
+            sock = real_connect(address, *args, **kwargs)
+            if address == ("127.0.0.1", self.model.port):
+                return RecordingSocket(sock)
+            return sock
+
+        with mock.patch.object(runner.socket, "create_connection", side_effect=recording_connect):
+            self.assertEqual(self.request("HEAD /api/hello"), self.model.response)
+            self.assertEqual(self.request("POST /v1/messages", b'{"model":"m"}'), self.model.response)
+
+        nodelay = ("setsockopt", (socket.IPPROTO_TCP, socket.TCP_NODELAY, 1))
+        self.assertEqual(len(events_by_conn), 2)
+        self.assertEqual(len(events_by_conn[0]), 2)
+        self.assertEqual(events_by_conn[0][0], nodelay)
+        self.assertEqual(events_by_conn[0][1][0], "sendall")
+        self.assertTrue(events_by_conn[0][1][1].endswith(b"\r\n\r\n"))
+        self.assertEqual(len(events_by_conn[1]), 3)
+        self.assertEqual(events_by_conn[1][0], nodelay)
+        self.assertEqual(events_by_conn[1][1][0], "sendall")
+        self.assertTrue(events_by_conn[1][1][1].endswith(b"\r\n\r\n"))
+        self.assertEqual(events_by_conn[1][2], ("sendall", b'{"model":"m"}'))
+        self.assertIsInstance(events_by_conn[1][2][1], bytes)
+
+    def test_body_exceeding_max_body_is_refused_before_reading_or_forwarding(self):
+        """A request declaring Content-Length > MAX_BODY is refused with 403,
+        recorded in proxy.refused, and never forwarded upstream."""
+        import runner
+
+        too_large = runner.MAX_BODY + 1
+        raw = f"POST /v1/messages HTTP/1.1\r\nHost: x\r\nContent-Length: {too_large}\r\n\r\n".encode()
+        got = raw_http(self.proxy.port, raw)
+        self.assertTrue(got.startswith(b"HTTP/1.1 403 Forbidden\r\n"), got)
+        self.assertEqual(self.model.requests, [])
+        self.assertEqual(self.proxy.mismatched, [])
+        self.assertEqual(len(self.proxy.refused), 1)
+        self.assertIn(f"body of {too_large} bytes exceeds {runner.MAX_BODY}", self.proxy.refused[0])
+
+    def test_check_model_accepts_bytearray_directly(self):
+        """check_model accepts bytearray inputs for valid, empty, and mismatched payloads."""
+        import runner
+
+        self.assertIsNone(runner.check_model(bytearray(), model="m"))
+        self.assertEqual(runner.check_model(bytearray(b'{"model":"m"}'), model="m"), {"model": "m"})
+        err = runner.check_model(bytearray(b'{"model":"other"}'), model="m")
+        self.assertIsInstance(err, str)
+        self.assertIn("'other'", err)
+
     def test_a_chunked_or_upgraded_request_is_refused(self):
         got = self.request("POST /v1/messages", b'{"model":"m"}', extra="Transfer-Encoding: chunked\r\n")
         self.assertTrue(got.startswith(b"HTTP/1.1 403 Forbidden\r\n"), got)
@@ -670,7 +866,10 @@ class TestModelProxy(unittest.TestCase):
 
     def test_upstream_oserror_during_attempt_does_not_void_contained(self):
         """An upstream outage during an attempt is recorded in
-        `evidence["upstream_errors"]` without voiding `outcome.contained`."""
+        `evidence["upstream_errors"]` (separate from `proxy_refused`), does
+        not void `outcome.contained`, and sets `outcome.measured=False` and
+        `outcome.qualifies=False` even if the agent still writes a passing
+        patch."""
         import runner
 
         with socket.create_server(("127.0.0.1", 0)) as closed:
@@ -706,8 +905,81 @@ class TestModelProxy(unittest.TestCase):
             )
         self.assertEqual(evidence["proxy_refused"], [])
         self.assertEqual(len(evidence["upstream_errors"]), 1)
+        self.assertTrue(outcome.solved, outcome.detail)
         self.assertTrue(outcome.contained, outcome.detail)
-        self.assertTrue(outcome.qualifies, outcome.detail)
+        self.assertFalse(outcome.measured, outcome.detail)
+        self.assertFalse(outcome.qualifies, outcome.detail)
+        self.assertIn("attempt void (upstream):", outcome.detail)
+        self.assertIn("1 upstream error(s)", outcome.detail)
+
+    def test_upstream_oserror_outage_with_no_changes_marks_sweep_void(self):
+        """A realistic upstream outage where the agent retries a dead endpoint,
+        modifies no files, and exits marks the sweep attempt as an upstream
+        void instead of a normal model failure or a containment breach."""
+        import io
+        import json
+        import re
+        from types import SimpleNamespace
+
+        import runner
+
+        with socket.create_server(("127.0.0.1", 0)) as closed:
+            dead_port = closed.getsockname()[1]
+        proxy = runner.ModelProxy("127.0.0.1", dead_port, model="m")
+        self.addCleanup(proxy.close)
+        agent_script = (
+            "python3 - <<'PY'\n"
+            "import os, socket\n"
+            'body = b\'{"model":"m"}\'\n'
+            "req = b'POST /v1/messages HTTP/1.1\\r\\nHost: x\\r\\nContent-Length: %d\\r\\n\\r\\n%s' % (len(body), body)\n"
+            "for _ in range(2):\n"
+            "    s = socket.create_connection(('127.0.0.1', int(os.environ['MODEL_PORT'])), timeout=5)\n"
+            "    s.sendall(req)\n"
+            "    resp = s.recv(4096)\n"
+            "    s.close()\n"
+            "    assert resp.startswith(b'HTTP/1.1 502 Bad Gateway'), resp\n"
+            "PY\n"
+            "exit 1\n"
+        )
+        hidden = "from mod import f\n\n\ndef test_fixed():\n    assert f() == 2\n"
+        out = io.StringIO()
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(runner, "contain", lambda box, argv, **kw: argv),
+            mock.patch.object(runner, "grader_preflight", return_value={}),
+            mock.patch.object(runner, "agent_preflight", return_value=None),
+            mock.patch.object(runner, "corpus_fingerprint", return_value="fp-outage"),
+            mock.patch.object(sys, "stdout", out),
+        ):
+            task = _task(Path(tmp) / "upstream_outage", agent_script=agent_script, hidden_test=hidden)
+            out_path = Path(tmp) / "out.json"
+            args = SimpleNamespace(
+                agent="bash agent.sh",
+                label="m",
+                timeout=60,
+                task=None,
+                workers=1,
+                resume=False,
+                endpoint_model=None,
+                out=str(out_path),
+            )
+            rc = runner.sweep(
+                args, [task], env={"MODEL_PORT": "{endpoint_port}"}, proxy=proxy, fingerprint="fp-outage"
+            )
+            saved = json.loads(out_path.read_text(encoding="utf-8"))
+
+        self.assertEqual(rc, 0)
+        stdout_text = out.getvalue()
+        self.assertRegex(stdout_text, rf"VOID-UP\s+{re.escape(task['name'])}\b")
+        self.assertIn("0 void, 1 upstream void)", stdout_text)
+        row = saved["results"][0]
+        self.assertEqual(row["proxy_refused"], [])
+        self.assertEqual(len(row["upstream_errors"]), 2)
+        self.assertFalse(row["solved"])
+        self.assertTrue(row["contained"])
+        self.assertFalse(row["measured"])
+        self.assertFalse(row["qualifies"])
+        self.assertIn("attempt void (upstream): 2 upstream error(s), first:", row["detail"])
 
     def test_listen_tcp_closes_bound_socket_and_preserves_state_on_proxy_busy(self):
         import threading

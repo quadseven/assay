@@ -114,7 +114,8 @@ Static-arm CLI flags:
 | `--fingerprint` | print the corpus fingerprint and exit 0 |
 | `--list` | list case ids and titles and exit 0 |
 | `--only` | repeatable case id filter; a caller that changes only hooks passes the hook cases |
-| `--out` | write the full result as JSON |
+| `--out` | write the full result as JSON (including untruncated `live_reply` / `live_error` when the live arm runs) |
+| `--rescore` | re-grade a stored result JSON file offline via `fs_grade.grade_answer` with zero network/model calls and exit non-zero on mismatch |
 | `--md` | write the summary as markdown |
 | `--journal` | record the pass rate for Fleet Scorecard (`--journal-cmd` first, falling back to `results/fleet_scorecard.jsonl`) |
 | `--journal-cmd` | journal command, e.g. `wow-journal` |
@@ -123,6 +124,10 @@ Static-arm CLI flags:
 | `--engine-key-env` | environment variable holding the engine key |
 | `--engine-timeout` | per-request timeout in seconds for the live arm (default `120`) |
 | `--jobs` | concurrent live-arm requests (default `4`; values below `1` clamp to `1`) |
+| `--checkpoint` | optional JSONL checkpoint file (via `tools/checkpoint.py`) for resuming interrupted live-arm runs without re-running completed cases |
+| `--temperature` | decoding temperature for the live arm (default `0.0`; non-zero requires `--allow-nondeterministic`) |
+| `--seed` | fixed decoding seed integer for the live arm, or `none` with `--allow-nondeterministic` (default `0`) |
+| `--allow-nondeterministic` | explicitly permit non-zero `--temperature` or `--seed none` |
 
 The two owning repositories call this suite through
 `.github/workflows/check.fleet-steering.yml`, a reusable workflow maintained in
@@ -265,6 +270,9 @@ uv run python suites/fleet_steering/fs_behave.py compare \
   --head /tmp/steering-evals/head.json \
   --gate suites/fleet_steering/behave/gate.json \
   --head-sha <pr head>
+
+# re-grade every persisted sample Trace in a saved run offline with zero agent calls
+uv run python suites/fleet_steering/fs_behave.py --rescore /tmp/steering-evals/head.json
 ```
 
 CLI subcommands and flags:
@@ -279,7 +287,8 @@ CLI subcommands and flags:
 
 Engine flags shared by `run` and `gate`: `--cases`, `--only`, `--engine`,
 `--binary`, `--model`, `--codex-auth`, `--samples` (default 3), `--jobs`
-(default 4), `--timeout`, and `--no-early-stop`.
+(default 4), `--timeout`, `--no-early-stop`, and `--allow-unfrozen` (run on
+cases that do not match `behave/corpus.sha256`).
 
 First run (2026-12-12, codex/gpt-6-luna, one sample): main's steering passed
 14 of 21 (`results/2026-12-12-behave-base.md`). A head with the merge-gate,

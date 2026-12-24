@@ -1262,3 +1262,28 @@ def test_replay_legacy_fetchers_without_semaphore_still_bound_concurrency():
     )
     assert list(rows) == ["c0", "c1", "c2", "c3"]
     assert tracker.peak <= 2
+
+
+def test_prr_replay_does_not_insert_lane_review_onto_sys_path(tmp_path, monkeypatch):
+    """Verify prr_replay loads lr_pipeline without mutating sys.path with suites/lane_review."""
+    import sys
+    from pathlib import Path
+
+    source = Path(replay.__file__).read_text(encoding="utf-8")
+    assert "LANE_REVIEW" not in source
+    assert "sys.path.insert" in source  # only for tools/
+
+    lane_review_dir = str((Path(replay.__file__).resolve().parent.parent / "lane_review").resolve())
+    saved_path = list(sys.path)
+    saved_mod = sys.modules.pop("lr_pipeline", None)
+    try:
+        sys.path[:] = [p for p in sys.path if Path(p).resolve() != Path(lane_review_dir)]
+        loaded = replay._load_lr_pipeline()
+        assert hasattr(loaded, "replay_reviews")
+        assert all(Path(p).resolve() != Path(lane_review_dir) for p in sys.path)
+    finally:
+        sys.path[:] = saved_path
+        if saved_mod is not None:
+            sys.modules["lr_pipeline"] = saved_mod
+        else:
+            sys.modules.pop("lr_pipeline", None)

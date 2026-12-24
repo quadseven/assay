@@ -112,16 +112,11 @@ def _open_and_read_at(
     return _read_fd_text(fd, max_bytes=max_bytes)
 
 
-def _walk_dir_fd(
+def _scan_dir_fd_entries(
     dir_fd: int,
-    prefix: tuple[str, ...],
-    *,
     skip_dirs: AbstractSet[str],
-    max_bytes: int | None,
-    include: Callable[[str], bool] | None,
-    dir_flags: int,
-    nofollow: int,
-) -> Iterator[tuple[tuple[str, ...], str]]:
+) -> tuple[list[str], list[str]] | None:
+    """Return `(subdirs, file_names)` for non-symlink entries in `dir_fd`, or None on OSError."""
     subdirs: list[str] = []
     file_names: list[str] = []
     try:
@@ -140,7 +135,24 @@ def _walk_dir_fd(
                 except OSError:
                     continue
     except OSError:
+        return None
+    return subdirs, file_names
+
+
+def _walk_dir_fd(
+    dir_fd: int,
+    prefix: tuple[str, ...],
+    *,
+    skip_dirs: AbstractSet[str],
+    max_bytes: int | None,
+    include: Callable[[str], bool] | None,
+    dir_flags: int,
+    nofollow: int,
+) -> Iterator[tuple[tuple[str, ...], str]]:
+    scanned = _scan_dir_fd_entries(dir_fd, skip_dirs)
+    if scanned is None:
         return
+    subdirs, file_names = scanned
 
     for name in file_names:
         parts = (*prefix, name)

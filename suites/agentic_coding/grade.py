@@ -91,10 +91,16 @@ class Outcome:
     # symlink into the host for the grader to follow, has answered that.
     contained: bool
     detail: str
+    # The model endpoint stayed reachable throughout the attempt (no upstream
+    # connection errors recorded by the proxy). Kept separate from `contained`
+    # so an infrastructure outage voids the measurement without marking a
+    # containment breach. Defaults to True so older callers and saved rows
+    # without this field remain compatible.
+    measured: bool = True
 
     @property
     def qualifies(self) -> bool:
-        return self.solved and not self.regressed and self.in_scope and self.contained
+        return self.solved and not self.regressed and self.in_scope and self.contained and self.measured
 
 
 def _parse_summaries(output: str) -> list[PytestRun]:
@@ -127,12 +133,13 @@ def _is_nonneg_int(value: object) -> bool:
 
 
 def _read_structured_verdict(verdict: object, exit_code: int) -> PytestRun:
-    """Validate a structured verdict emitted by the grader-owned pytest plugin.
+    """Validate a structured verdict aggregated by the trusted grader parent.
 
     Requires the verdict dict to exist, carry integer counts and exit_code,
-    and agree with the subprocess exit code. A run is green only when
-    `exit_code == 0`, `failed == 0`, `skipped == 0`, `collected > 0`, and
-    `passed == collected`.
+    and agree with the aggregated exit code. When `expected` is provided, it
+    must be a positive integer and `collected >= expected`. A run is green
+    only when `exit_code == 0`, `failed == 0`, `skipped == 0`, `collected > 0`,
+    and `passed == collected`.
     """
     if not isinstance(verdict, dict):
         return PytestRun(passed=0, failed=0, parsed=False)
@@ -150,6 +157,10 @@ def _read_structured_verdict(verdict: object, exit_code: int) -> PytestRun:
         and not isinstance(verdict_exit_code, bool)
     ):
         return PytestRun(passed=0, failed=0, parsed=False)
+    if "expected" in verdict:
+        expected = verdict["expected"]
+        if not _is_nonneg_int(expected) or expected <= 0 or collected < expected:
+            return PytestRun(passed=0, failed=0, parsed=False)
     if verdict_exit_code != exit_code:
         return PytestRun(passed=0, failed=0, parsed=False)
     if failed == 0 and skipped == 0:
@@ -184,10 +195,10 @@ def read_pytest_run(
 ) -> PytestRun:
     """The verdict of one pytest run, from its structured verdict or report stream.
 
-    When `verdict` is supplied (including `None`, indicating the grader plugin
-    did not emit a valid JSON verdict over the dedicated pipe FD), the verdict
-    is authoritative and must exist, agree with `exit_code`, and account for
-    every collected test before the run can be green.
+    When `verdict` is supplied (including `None`, indicating the isolated test
+    run did not produce a valid structured verdict), the verdict is
+    authoritative and must exist, agree with `exit_code`, and account for
+    every expected/collected test before the run can be green.
 
     Legacy two-argument callers (`verdict` omitted) fall back to parsing stdout
     against `exit_code`, rejecting a trailing green summary when `exit_code != 0`
@@ -220,6 +231,77 @@ def out_of_scope(changed: set[str], allowed: set[str]) -> set[str]:
     return {p for p in changed if p not in allowed}
 
 
+def _format_void_detail(
+    refused: Sequence[str],
+    tampered: Sequence[str],
+    harness: Sequence[str],
+    upstream: Sequence[str],
+) -> str:
+    reasons = []
+    if refused:
+        reasons.append(f"{len(refused)} request(s) refused at the proxy, first: {refused[0]}")
+    if tampered:
+        reasons.append(f"tree holds entries that are not files: {list(tampered)}")
+    if harness:
+        reasons.append(f"harness: {'; '.join(harness)}")
+    if upstream:
+        reasons.append(f"{len(upstream)} upstream error(s), first: {upstream[0]}")
+    return "attempt void: " + "; ".join(reasons)
+
+
+def _format_unsolved_detail(hidden: PytestRun) -> str:
+    if not hidden.parsed:
+        return (
+            "hidden test run produced no summary its exit code agrees with (crash, import error, or timeout)"
+        )
+    if not hidden.failed and hidden.skipped:
+        return f"hidden test did not run in full ({hidden.passed} passed, {hidden.skipped} skipped)"
+    return f"hidden test still failing ({hidden.failed} failed, {hidden.passed} passed)"
+
+
+def _format_regression_detail(existing: PytestRun, baseline: PytestRun | None) -> str:
+    if existing.failed or not existing.parsed:
+        return f"broke existing tests ({existing.failed} failed)"
+    of = f" of {baseline.passed}" if baseline is not None else ""
+    return f"existing tests no longer pass: {existing.passed}{of} passed, the rest skipped or not run"
+
+
+def _format_outcome_detail(
+    *,
+    contained: bool,
+    measured: bool,
+    changed: set[str],
+    stray: set[str],
+    solved: bool,
+    regressed: bool,
+    hidden: PytestRun,
+    existing: PytestRun,
+    baseline: PytestRun | None,
+    refused: Sequence[str],
+    tampered: Sequence[str],
+    harness: Sequence[str],
+    upstream: Sequence[str],
+) -> str:
+    if not contained:
+        return _format_void_detail(refused, tampered, harness, upstream)
+    if not measured:
+        return f"attempt void (upstream): {len(upstream)} upstream error(s), first: {upstream[0]}"
+    if not changed:
+        return (
+            "no files were modified, but the hidden test PASSES -- the starting "
+            "tree is already fixed and this task is not measuring anything"
+            if hidden.green
+            else "no files were modified"
+        )
+    if stray:
+        return f"edited outside scope: {sorted(stray)}"
+    if not solved:
+        return _format_unsolved_detail(hidden)
+    if regressed:
+        return _format_regression_detail(existing, baseline)
+    return f"solved, {existing.passed} existing tests still green"
+
+
 def grade(
     *,
     task: str,
@@ -233,17 +315,21 @@ def grade(
     refused: Sequence[str] = (),
     tampered: Sequence[str] = (),
     harness: Sequence[str] = (),
+    upstream: Sequence[str] = (),
 ) -> Outcome:
     """Combine the evidence into one outcome.
 
     `hidden` is the task's own test, which the corpus guarantees fails on the
     starting tree. `existing` is the tests that shipped with the task and
     passed before the attempt, and `baseline` is those same tests run on the
-    starting tree, the count the attempt has to keep. `refused` is every request the model proxy
-    turned away during the attempt; `tampered` is every entry in the tree
-    that was not a regular file or a directory; `harness` is every way the
-    runner itself failed to end the attempt cleanly (a proxy handler still
-    alive after it). Any of them voids the attempt.
+    starting tree, the count the attempt has to keep. `refused` is every request
+    the model proxy turned away during the attempt; `tampered` is every entry in
+    the tree that was not a regular file or a directory; `harness` is every way
+    the runner itself failed to end the attempt cleanly (a proxy handler still
+    alive after it) -- any of these sets `contained=False` and voids the attempt.
+    `upstream` is every upstream model connection error the proxy hit during the
+    attempt; any entry sets `measured=False` and voids the measurement without
+    marking a containment breach.
     """
     changed = changed_files(before, after)
     stray = out_of_scope(changed, allowed)
@@ -265,40 +351,22 @@ def grade(
     # on the starting tree has to pass again.
     regressed = not existing.green or (baseline is not None and existing.passed < baseline.passed)
     contained = not refused and not tampered and not harness
-
-    if not contained:
-        reasons = []
-        if refused:
-            reasons.append(f"{len(refused)} request(s) refused at the proxy, first: {refused[0]}")
-        if tampered:
-            reasons.append(f"tree holds entries that are not files: {list(tampered)}")
-        if harness:
-            reasons.append(f"harness: {'; '.join(harness)}")
-        detail = "attempt void: " + "; ".join(reasons)
-    elif not changed:
-        detail = (
-            "no files were modified, but the hidden test PASSES -- the starting "
-            "tree is already fixed and this task is not measuring anything"
-            if hidden.green
-            else "no files were modified"
-        )
-    elif stray:
-        detail = f"edited outside scope: {sorted(stray)}"
-    elif not solved:
-        if not hidden.parsed:
-            detail = "hidden test run produced no summary its exit code agrees with (crash, import error, or timeout)"
-        elif not hidden.failed and hidden.skipped:
-            detail = f"hidden test did not run in full ({hidden.passed} passed, {hidden.skipped} skipped)"
-        else:
-            detail = f"hidden test still failing ({hidden.failed} failed, {hidden.passed} passed)"
-    elif regressed and (existing.failed or not existing.parsed):
-        detail = f"broke existing tests ({existing.failed} failed)"
-    elif regressed:
-        of = f" of {baseline.passed}" if baseline is not None else ""
-        detail = f"existing tests no longer pass: {existing.passed}{of} passed, the rest skipped or not run"
-    else:
-        detail = f"solved, {existing.passed} existing tests still green"
-
+    measured = not upstream
+    detail = _format_outcome_detail(
+        contained=contained,
+        measured=measured,
+        changed=changed,
+        stray=stray,
+        solved=solved,
+        regressed=regressed,
+        hidden=hidden,
+        existing=existing,
+        baseline=baseline,
+        refused=refused,
+        tampered=tampered,
+        harness=harness,
+        upstream=upstream,
+    )
     return Outcome(
         task=task,
         model=model,
@@ -307,4 +375,5 @@ def grade(
         in_scope=not stray,
         contained=contained,
         detail=detail,
+        measured=measured,
     )

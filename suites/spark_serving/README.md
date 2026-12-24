@@ -106,8 +106,14 @@ uv run python suites/spark_serving/probe.py --url http://192.0.2.1:8000 --model 
   prompt token target for the `context` sentinel-recall probe (close to the
   ~25k-token agentic prompts used in fleet runs, configurable for smaller or
   larger windows).
-- `--seed` (optional, default `null`): integer seed attached alongside
-  `temperature: 0` to every contract and decode request for reproducibility.
+- `--temperature` (optional, default `0.0`): decoding temperature attached to
+  every contract and decode request (non-zero requires
+  `--allow-nondeterministic`).
+- `--seed` (optional, default `0`): integer seed attached alongside
+  `--temperature` to every contract and decode request for reproducibility
+  (pass `none` with `--allow-nondeterministic` to omit `seed`).
+- `--allow-nondeterministic` (optional, default `false`): explicitly permit
+  non-zero `--temperature` or `--seed none`.
 - `--fail-fast` / `--no-fail-fast` (optional, default `--fail-fast`):
   contracts run sequentially in order (`json_object`, `tool_calling`, `vision`,
   `context`). With `--fail-fast`, the probe stops remaining trials after any
@@ -120,6 +126,23 @@ uv run python suites/spark_serving/probe.py --url http://192.0.2.1:8000 --model 
   `vision` is omitted and long prompt construction when `context` is omitted).
   Partial runs always set `qualifies` to `false`, even when every selected
   contract holds, because qualification requires all four contracts.
+- `--workers` (optional, default `1`, minimum `1`): maximum concurrent
+  contract/trial requests executed via `tools/exec_pool.py`. Decode-throughput
+  sampling stays sequential so concurrent requests do not skew `decode_tok_s`.
+- `--checkpoint` (optional, default `None`): JSONL checkpoint file (via
+  `tools/checkpoint.py`) for resuming interrupted contract/trial runs without
+  re-running completed trials while preserving decode-throughput measurement.
+- `--out` (optional, default `None`): path to write a raw evidence JSON file
+  containing the probe summary, run configuration, complete untruncated OpenAI
+  API response bodies (plus HTTP 4xx error details and grading metadata) for
+  every executed contract trial, and raw decode-sample responses.
+- `--rescore` (optional, default `None`): path to a stored raw evidence JSON
+  file written by `--out`. Re-grades every contract offline via `contracts.py`
+  with zero network or model calls, exiting `0` when the recomputed summary
+  matches the stored summary and non-zero with a diff on mismatch.
+- `--allow-unfrozen` (optional, default `false`): explicitly permit running
+  when `suites/spark_serving/corpus.sha256` is missing or drifted (records
+  `frozen: false` in the probe output and provenance).
 - HTTP error handling: authentication/authorization errors (`401`, `403`),
   transient HTTP errors (`408`, `429`, `5xx`), and transport errors propagate
   so broken credentials or an unhealthy server are never recorded as model
@@ -133,14 +156,18 @@ uv run python suites/spark_serving/probe.py --url http://192.0.2.1:8000 --model 
   reaching the vision probe aborts at runtime instead of recording
   `vision: held=False` against the model.
 
-The probe prints a JSON object to stdout with the following 9 top-level fields:
+The probe prints a JSON object to stdout with the following 11 top-level fields:
 
 - `contract_version`: integer contract schema version (`CONTRACT_VERSION = 3`)
 - `model`: the `--model` value passed on the command line
 - `url`: the `--url` base URL passed on the command line
 - `trials`: the `--trials` count configured per contract
 - `context_tokens`: the `--context-tokens` target used for the `context` probe
-- `seed`: the `--seed` value passed on the command line (or `null` if omitted)
+- `seed`: the `--seed` value passed on the command line (`0` by default, or
+  `null` when `--seed none` is passed with `--allow-nondeterministic`)
+- `frozen`: boolean (`true` when `suites/spark_serving/corpus.sha256` verified
+  cleanly; `false` when `--allow-unfrozen` overrode a missing or drifted
+  sidecar)
 - `qualifies`: boolean (`true` only when all four contracts run and hold across
   all trials; `false` on partial `--contracts` runs or any failure)
 - `contracts`: list of aggregated verdict objects (`name`, `held`, `detail`) for
@@ -149,6 +176,10 @@ The probe prints a JSON object to stdout with the following 9 top-level fields:
   executed trials (`json_object_s`, `tool_calling_s`, `vision_s`, `context_s`)
   plus median decode throughput across 3 deterministic prompts (`decode_tok_s`,
   `decode_tokens`)
+- `provenance`: structured run provenance object (via `tools/provenance.py`)
+  recording `schema_version`, `suite`, `timestamp_utc`, `assay_git_sha`,
+  `model`, sanitized `endpoint`, effective `decoding` (including provider
+  fallback status), `prompt_sha256`, and `runner_params`
 
 ## Results
 

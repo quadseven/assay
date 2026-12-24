@@ -58,6 +58,7 @@ regression case for the fix it prompted, not a sample: replay it with
 uv run python suites/lane_review/lr_runner.py --live                   # the bot's verdicts at merge
 uv run python suites/lane_review/lr_runner.py --grug ../grug           # replay a grug checkout
 uv run python suites/lane_review/lr_runner.py --grug ../grug --show missed --out suites/lane_review/results/x.json
+uv run python suites/lane_review/lr_runner.py --rescore suites/lane_review/results/x.json
 ```
 
 `--grug` imports `personas.code_reviewer.lane_work.lane_work_findings` from
@@ -69,17 +70,21 @@ the shipped code. A checkout from before that module replays its
 
 | Option / variable | Meaning |
 |---|---|
-| `--grug PATH` | Local grug checkout to replay (mutually exclusive with `--live`; one is required). |
-| `--live` | Score Elder's recorded verdict at merge from each fixture (mutually exclusive with `--grug`). |
+| `--grug PATH` | Local grug checkout to replay (mutually exclusive with `--live` and `--rescore`; one is required). |
+| `--live` | Score Elder's recorded verdict at merge from each fixture (mutually exclusive with `--grug` and `--rescore`). |
+| `--rescore PATH` | Re-grade a stored result JSON file offline (no model or corpus IO) and exit non-zero on any score or verdict mismatch (mutually exclusive with `--grug` and `--live`). |
 | `--corpus PATH` | Corpus JSONL file to replay (default `fixtures/corpus.jsonl`). |
-| `--out PATH` | Write the aggregate score and per-fixture verdicts as JSON. |
+| `--out PATH` | Write the aggregate score and per-fixture verdicts (including `classes`, `findings`, `error`, and `elder_live` for `--live` runs) as JSON for offline `--rescore`. |
 | `--show {missed,fp,all}` | Print matching fixtures: `missed` (unblocked DAMAGING), `fp` (blocked GOOD), or `all`. |
 | `--pipeline` | With `--grug`, replay the whole review including model calls via `lr_pipeline.py` (needs `LR_GATEWAY_URL`). |
 | `--cache PATH` | Model reply cache directory for `--pipeline` (default `.cache/lane_review`). |
 | `--workers N` | Concurrent fixtures reviewed at once in `--pipeline` mode (default `2`). |
-| `--seed N` | Deterministic replay seed for `--pipeline` mode (default `0`). |
+| `--temperature FLOAT` | Decoding temperature for `--pipeline` calls (default `0.0`; non-zero requires `--allow-nondeterministic`). |
+| `--seed N` | Deterministic replay seed for `--pipeline` mode, or `none` with `--allow-nondeterministic` (default `0`). |
+| `--allow-nondeterministic` | Explicitly allow non-zero `--temperature` or `--seed none`. |
 | `--only IDS` | Comma-separated fixture IDs to replay. |
 | `--sample N` | Replay a fixed hash-ordered sample of `N` fixtures of each label. |
+| `--allow-unfrozen` | Run on fixtures that do not match `corpus.sha256`. |
 | `LR_GATEWAY_URL` | Inference gateway base URL (required by `--pipeline`). |
 | `LR_DEBUG` | When set to a non-empty value, prints per-call model trace lines (`LRDBG ...`) to stderr. |
 

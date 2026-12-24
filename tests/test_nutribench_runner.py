@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import ast
 import hashlib
-import http.client
 import json
 import math
 import re
@@ -20,11 +19,14 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import duckdb
+import http_client
 import httpx
 import nutribench_core as core
 import nutribench_http
 import nutribench_judge as judge
+import nutribench_provider as provider_mod
 import nutribench_runner as runner
+import nutribench_runner_cloud as cloud_runner
 import nutribench_runner_cot as cot_runner
 import nutribench_runner_rag as rag_runner
 import pytest
@@ -64,7 +66,8 @@ def test_base_runner_records_every_frozen_slice_response(monkeypatch, tmp_path, 
     assert all(request["model"] == model for request in requests)
     assert all(request.get("think") is (False if no_think else None) for request in requests)
     assert all(
-        request["options"] == {"temperature": 0, "num_ctx": 2048, "num_predict": 200} for request in requests
+        request["options"] == {"temperature": 0.0, "seed": 0, "num_ctx": 2048, "num_predict": 200}
+        for request in requests
     )
     assert "parse rate: 100.0%  (30/30)" in capsys.readouterr().out
     record = json.loads(output.read_text())
@@ -457,7 +460,7 @@ def test_post_json_does_not_retry_non_transient_client_errors(monkeypatch, statu
     client = httpx.Client(transport=httpx.MockTransport(handler))
     monkeypatch.setattr(runner, "get_http_client", lambda: client)
     try:
-        with pytest.raises(http.client.HTTPException, match=f"HTTP {status_code}"):
+        with pytest.raises(http_client.HTTPStatusError, match=f"HTTP {status_code}"):
             runner._post_json("http://localhost:11434/api/generate", {"model": "m"}, timeout=5.0)
         assert client.is_closed is False
     finally:
@@ -478,9 +481,9 @@ def test_ollama_runners_separate_transport_errors_and_exit_nonzero(monkeypatch, 
     )
     outcomes: list[object] = [
         {"response": passing_payload},
-        http.client.HTTPException("HTTP 503 Service Unavailable"),
+        http_client.HTTPStatusError("HTTP 503 Service Unavailable", status_code=503),
         {"response": passing_payload},
-        http.client.HTTPException("HTTP 429 Too Many Requests"),
+        http_client.HTTPStatusError("HTTP 429 Too Many Requests", status_code=429),
     ]
     it = iter(outcomes)
 
@@ -516,7 +519,7 @@ def test_base_runner_output_refuses_to_write_http_error_into_frozen_slice(monkey
         nonlocal calls
         calls += 1
         if calls == 2:
-            raise http.client.HTTPException("HTTP 503 Service Unavailable")
+            raise http_client.HTTPStatusError("HTTP 503 Service Unavailable", status_code=503)
         return {"response": '{"energy": 290, "protein": 12.33, "carb": 30, "fat": 5}'}
 
     monkeypatch.setattr(runner, "_post_json", fake_post)
@@ -811,3 +814,232 @@ def test_base_runner_frozen_slice_replay_identical_at_concurrency_1_and_4(monkey
     rates_c4 = re.findall(r"^ +(\w+) +([\d.]+%) +MAE=([\d.]+) +MAPE=([\d.]+%)$", stdout_c4, re.MULTILINE)
     assert len(rates_c1) == 4
     assert rates_c1 == rates_c4
+
+
+def test_portion_normalization_protocol_has_canonical_four_steps():
+    """Verify nutribench_core defines the canonical four-step portion-normalization protocol."""
+    protocol = core.PORTION_NORMALIZATION_PROTOCOL
+    assert "NORMALIZE FOR PORTION FIRST." in protocol
+    for step in ("1. PORTION:", "2. NORMALIZE:", "3. ESTIMATE:", "4. VALIDATE:"):
+        assert step in protocol
+
+
+def test_all_nutribench_runners_and_provider_embed_canonical_protocol(monkeypatch):
+    """Verify all four NutriBench runners and nutribench_provider compose the shared protocol."""
+    protocol = core.PORTION_NORMALIZATION_PROTOCOL
+    assert protocol in runner.SYSTEM_PROMPT
+    assert protocol in cloud_runner.SYSTEM_PROMPT
+    assert protocol in cloud_runner.STRICT_RETRY_PROMPT
+    assert protocol in cot_runner.COT_SYSTEM_PROMPT
+    assert protocol in rag_runner.build_rag_prompt("1 apple (95 cal), ate half", [])
+    assert protocol in provider_mod.OLLAMA_SYSTEM_PROMPT
+    assert protocol in provider_mod.CLOUD_SYSTEM_PROMPT
+
+    seen_ollama: list[dict] = []
+
+    def fake_post(url: str, body: dict, *, timeout: float) -> dict:
+        seen_ollama.append(body)
+        return {"response": '{"energy": 50, "protein": 0, "carb": 12, "fat": 0}'}
+
+    monkeypatch.setattr(provider_mod, "_post_json", fake_post)
+    provider_mod._ollama_call(
+        base_url="http://127.0.0.1:11434",
+        model="stub-model",
+        meal="1 apple (95 cal), ate half",
+    )
+    assert len(seen_ollama) == 1
+    assert protocol in seen_ollama[0]["prompt"]
+
+    _, _, cloud_body, _ = core.build_cloud_request(
+        provider=core.PROVIDERS["openai"],
+        model="gpt-4o-mini",
+        api_key="inert-test-key",
+        system_prompt=provider_mod.CLOUD_SYSTEM_PROMPT,
+        meal_description="1 apple (95 cal), ate half",
+    )
+    assert protocol in cloud_body["messages"][0]["content"]
+
+
+def test_nutribench_core_has_no_tools_imports():
+    """Verify nutribench_core.py stays pure stdlib with zero imports from tools/."""
+    tools_modules = {p.stem for p in (Path(core.__file__).resolve().parents[2] / "tools").glob("*.py")}
+    tree = ast.parse(Path(core.__file__).read_text(encoding="utf-8"))
+    imported: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported.update(alias.name.split(".")[0] for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            imported.add(node.module.split(".")[0])
+    assert imported.isdisjoint(tools_modules)
+
+
+@pytest.mark.parametrize("mod", [runner, cot_runner, rag_runner], ids=["base", "cot", "rag"])
+def test_local_nutrition_runners_support_checkpoint_resume_and_skip_transport_errors(
+    monkeypatch, tmp_path, capsys, mod
+):
+    """Verify --checkpoint persists non-error rows, skips them on resume, and retries transport errors."""
+    import checkpoint as checkpoint_mod
+
+    rows = [
+        {"meal_description": f"meal {i}", "energy": 400.0, "protein": 20.0, "carb": 50.0, "fat": 10.0}
+        for i in range(3)
+    ]
+    ckpt_path = tmp_path / f"{mod.__name__}.checkpoint.jsonl"
+    ok_payload = (
+        '{"reasoning": "ok", "energy": 400, "protein": 20, "carb": 50, "fat": 10}'
+        if mod is cot_runner
+        else '{"energy": 400, "protein": 20, "carb": 50, "fat": 10}'
+    )
+    first_calls: list[str] = []
+
+    def fail_on_second(url, payload, *, headers=None, timeout):
+        first_calls.append(payload["prompt"])
+        if "meal 1" in payload["prompt"]:
+            raise RuntimeError("transient network drop")
+        return {"response": ok_payload}
+
+    monkeypatch.setattr(mod, "_post_json", fail_on_second)
+    monkeypatch.setattr(mod, "load_split", lambda split, max_rows: rows)
+    if mod is rag_runner:
+        monkeypatch.setattr(mod, "retrieve_for_row", lambda desc: ([], ["meal"]))
+    argv = [
+        f"{mod.__name__}.py",
+        "--model",
+        "local-model",
+        "--max-rows",
+        "3",
+        "--concurrency",
+        "2",
+        "--checkpoint",
+        str(ckpt_path),
+    ]
+    monkeypatch.setattr(sys, "argv", argv)
+    assert mod.main() == 1
+    assert len(first_calls) == 3
+
+    resume_calls: list[str] = []
+
+    def succeed_remaining(url, payload, *, headers=None, timeout):
+        resume_calls.append(payload["prompt"])
+        return {"response": ok_payload}
+
+    monkeypatch.setattr(mod, "_post_json", succeed_remaining)
+    assert mod.main() == 0
+    assert len(resume_calls) == 1
+    assert "meal 1" in resume_calls[0]
+    assert "parse rate: 100.0%  (3/3)" in capsys.readouterr().out
+
+    # Mismatched model metadata must fail cleanly with CheckpointError.
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [f"{mod.__name__}.py", "--model", "other-model", "--max-rows", "3", "--checkpoint", str(ckpt_path)],
+    )
+    with pytest.raises(checkpoint_mod.CheckpointError, match="metadata mismatch"):
+        mod.main()
+
+
+def test_base_runner_load_inputs_supports_slice_file_and_split(monkeypatch, tmp_path):
+    """Verify _load_inputs loads frozen CSV slices and delegates split mode to load_split."""
+    import argparse
+
+    csv_path = tmp_path / "slice.csv"
+    csv_path.write_text(
+        "meal_description,expected_energy,expected_protein,expected_carb,expected_fat\n"
+        "oatmeal bowl,350,12,55,7\n",
+        encoding="utf-8",
+    )
+    parser = argparse.ArgumentParser()
+    slice_args = argparse.Namespace(slice_file=csv_path, split="v2", max_rows=5)
+    rows, corpus, source = runner._load_inputs(slice_args, parser)
+    assert len(rows) == 1
+    assert rows[0]["meal_description"] == "oatmeal bowl"
+    assert corpus == csv_path.read_bytes()
+    assert source == f"slice-file={csv_path}"
+
+    stub_rows = [{"meal_description": "salad", "energy": 200.0, "protein": 15.0, "carb": 10.0, "fat": 8.0}]
+    monkeypatch.setattr(runner, "load_split", lambda split, max_rows: stub_rows)
+    split_args = argparse.Namespace(slice_file=None, split="v2", max_rows=1)
+    rows2, corpus2, source2 = runner._load_inputs(split_args, parser)
+    assert rows2 == stub_rows
+    assert corpus2 == b""
+    assert source2 == "split=v2"
+
+
+def test_base_runner_record_and_print_row_and_summary_helpers(capsys, tmp_path):
+    """Verify base runner row recording, summary formatting, and slice output helpers."""
+    row = {"meal_description": "chicken bowl", "energy": 400.0, "protein": 30.0, "carb": 40.0, "fat": 10.0}
+    metrics = RunMetrics()
+    responses: list[dict] = []
+
+    runner._record_and_print_row(1, 3, row, (None, 0.5, "http_error: timeout"), metrics, responses=responses)
+    runner._record_and_print_row(2, 3, row, (None, 0.4, "not json"), metrics, responses=responses)
+    runner._record_and_print_row(
+        3,
+        3,
+        row,
+        ({"energy": 400, "protein": 30, "carb": 40, "fat": 10}, 1.2, '{"energy": 400}'),
+        metrics,
+        responses=responses,
+    )
+    runner._print_summary("local-model", "v2", metrics)
+
+    out = capsys.readouterr().out
+    assert "HTTP-ERROR" in out
+    assert "PARSE-FAIL" in out
+    assert "e=ok p=ok c=ok f=ok" in out
+    assert "RESULTS  --  local-model on v2" in out
+    assert "parse rate: 50.0%  (1/2)" in out
+    assert len(responses) == 2
+
+    out_path = tmp_path / "out.json"
+    runner._finalize_slice_output(
+        out_path, model="local-model", corpus=b"csv", responses=responses, think=False, error_rows=1
+    )
+    assert not out_path.exists()
+    assert "refusing to write --output" in capsys.readouterr().err
+
+    runner._finalize_slice_output(
+        out_path, model="local-model", corpus=b"csv", responses=responses, think=False, error_rows=0
+    )
+    written = json.loads(out_path.read_text(encoding="utf-8"))
+    assert written["model"] == "local-model"
+    assert written["think"] is False
+    assert len(written["responses"]) == 2
+
+
+def test_cot_runner_row_and_summary_helpers(capsys):
+    """Verify CoT row scoring, reasoning display/word counting, and summary helpers."""
+    row = {"meal_description": "turkey wrap", "energy": 450.0, "protein": 32.0, "carb": 42.0, "fat": 14.0}
+    metrics = RunMetrics()
+    reasoning_tokens: list[int] = []
+
+    cot_runner._record_and_print_cot_row(
+        1, 3, row, (None, 0.3, "http_error: 503"), metrics, reasoning_tokens, show_reasoning=True
+    )
+    cot_runner._record_and_print_cot_row(
+        2, 3, row, (None, 0.4, "bad json"), metrics, reasoning_tokens, show_reasoning=True
+    )
+    cot_runner._record_and_print_cot_row(
+        3,
+        3,
+        row,
+        (
+            {"reasoning": "wrap plus turkey equals 450", "energy": 450, "protein": 32, "carb": 42, "fat": 14},
+            1.5,
+            "{}",
+        ),
+        metrics,
+        reasoning_tokens,
+        show_reasoning=True,
+    )
+    cot_runner._print_cot_summary("local-model", "v2", metrics, reasoning_tokens)
+
+    out = capsys.readouterr().out
+    assert "HTTP-ERROR" in out
+    assert "PARSE-FAIL" in out
+    assert "rsn=  5w" in out
+    assert "+- wrap plus turkey equals 450" in out
+    assert "RESULTS  --  local-model on v2 (CoT)" in out
+    assert "reasoning length (words): mean=5, max=5" in out
+    assert reasoning_tokens == [5]

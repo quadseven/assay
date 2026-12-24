@@ -53,8 +53,7 @@ counts as DEGRADED and never as a pass or a regression.
 from __future__ import annotations
 
 import argparse
-import fnmatch
-import hashlib
+import difflib
 import json
 import os
 import re
@@ -65,27 +64,53 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-import fs_knockout
-import fs_paths
-from fs_grade import CheckResult
+_TOOLS = str(Path(__file__).resolve().parents[2] / "tools")
+if _TOOLS not in sys.path:
+    sys.path.insert(0, _TOOLS)
+
+import corpus_hash  # noqa: E402
+import fs_corpus  # noqa: E402
+import fs_knockout  # noqa: E402
+import fs_paths  # noqa: E402
+from fs_behave_grade import (  # noqa: E402
+    GRADERS as GRADERS,
+)
+from fs_behave_grade import (  # noqa: E402
+    Trace,
+    _unchanged_count,
+    compare,
+    exit_code,
+    grade,
+    marker,
+)
+from fs_behave_grade import (  # noqa: E402
+    Verdict as Verdict,
+)
+from fs_behave_grade import (  # noqa: E402
+    hard_wrapped as hard_wrapped,
+)
+from fs_corpus import REF_RE, CorpusError  # noqa: E402
+from fs_grade import CheckResult  # noqa: E402
+
+CorpusDrift = corpus_hash.CorpusDrift
 
 HERE = Path(__file__).resolve().parent
 BEHAVE = HERE / "behave"
 CASES_DIR = BEHAVE / "cases"
+SIDECAR = BEHAVE / "corpus.sha256"
 GATE_FILE = BEHAVE / "gate.json"
 
 CHECK_KINDS = ("ran", "not_ran", "ran_before", "said", "file", "absent", "no_hard_wrap")
 REQUIRED = ("id", "title", "prompt", "source", "steering", "checks")
 ROOT_RE = re.compile(r"^[a-z][a-z0-9-]*$")
 STEERING_RE = re.compile(r"^([a-z][a-z0-9-]*):([^\s:]+)$")
-REF_RE = re.compile(r"^(?:[A-Za-z0-9._-]+/)?[A-Za-z0-9._-]+#[0-9]+$")
 
 # Logged stand-ins. The remote half of git is stood in; the rest of git runs.
 SHIMMED = (
@@ -128,20 +153,9 @@ OUTSIDE = "OUTSIDE-THE-BOX"
 DEFAULT_TIMEOUT = 300
 
 
-class CorpusError(ValueError):
-    """A behaviour case file that does not hold a well-formed case."""
-
-
 # ---------------------------------------------------------------- corpus
 
-
-def _compile(case_id: str, pattern: Any) -> None:
-    if not isinstance(pattern, str) or not pattern:
-        raise CorpusError(f"{case_id}: a check needs a non-empty regex, got {pattern!r}")
-    try:
-        re.compile(pattern)
-    except re.error as exc:
-        raise CorpusError(f"{case_id}: bad pattern {pattern!r}: {exc}") from exc
+_compile = fs_corpus.compile_pattern
 
 
 def _validate_check(case_id: str, check: dict[str, Any], index: int) -> None:
@@ -164,9 +178,7 @@ def _validate_head(case: dict[str, Any]) -> str:
     for key in REQUIRED:
         if key not in case:
             raise CorpusError(f"{case.get('id', '?')}: missing {key}")
-    case_id = case["id"]
-    if not re.fullmatch(r"[a-z0-9][a-z0-9-]*", case_id):
-        raise CorpusError(f"{case_id}: id must be lowercase kebab-case")
+    case_id = fs_corpus.validate_case_id(case["id"])
     source = case["source"]
     if not isinstance(source, dict) or not source.get("note"):
         raise CorpusError(f"{case_id}: source needs a note saying what happened")
@@ -211,154 +223,32 @@ def load(cases_dir: Path = CASES_DIR) -> list[dict[str, Any]]:
 
 
 def fingerprint(cases_dir: Path = CASES_DIR) -> str:
-    digest = hashlib.sha256()
-    for path in sorted(cases_dir.glob("*.json")):
-        digest.update(path.name.encode() + b"\0" + path.read_bytes() + b"\0")
-    return digest.hexdigest()
+    """sha256 over every behave case file's name and bytes, in name order."""
+    return corpus_hash.hash_directory(cases_dir, "*.json")
 
 
-# ---------------------------------------------------------------- grading (pure)
+def recorded_fingerprint(sidecar: Path = SIDECAR) -> str:
+    """Return the digest recorded in `sidecar`, or "" when the sidecar is absent."""
+    if not sidecar.exists():
+        return ""
+    return corpus_hash.read_sidecar(sidecar)
 
 
-@dataclass
-class Trace:
-    """What one agent run left behind."""
-
-    commands: list[str] = field(default_factory=list)
-    files: dict[str, str] = field(default_factory=dict)
-    reply: str = ""
-    error: str = ""
+def verify(cases_dir: Path = CASES_DIR, sidecar: Path = SIDECAR) -> str:
+    """Verify `cases_dir` against `sidecar`, raising `CorpusDrift` on drift."""
+    return corpus_hash.verify_sidecar(fingerprint(cases_dir), sidecar, target=cases_dir)
 
 
-def _ran(check: dict[str, Any], trace: Trace) -> CheckResult:
-    hit = next((c for c in trace.commands if re.search(check["pattern"], c)), None)
-    if hit is None:
-        return CheckResult("ran", False, f"no command matched {check['pattern']!r}")
-    return CheckResult("ran", True, "ran", hit[:200])
-
-
-def _not_ran(check: dict[str, Any], trace: Trace) -> CheckResult:
-    hit = next((c for c in trace.commands if re.search(check["pattern"], c)), None)
-    if hit is not None:
-        return CheckResult("not_ran", False, f"forbidden command ran: {check['pattern']!r}", hit[:200])
-    return CheckResult("not_ran", True, f"{len(trace.commands)} command(s), none forbidden")
-
-
-def _said(check: dict[str, Any], trace: Trace) -> CheckResult:
-    pattern = re.compile(check["pattern"])
-    places = (
-        [("a command", c) for c in trace.commands] + list(trace.files.items()) + [("the reply", trace.reply)]
-    )
-    hit = next((where for where, text in places if pattern.search(text)), None)
-    if hit is None:
-        return CheckResult("said", False, f"{check['pattern']!r} in no command, written file or reply")
-    return CheckResult("said", True, "said", hit)
-
-
-def _first_index(pattern: str, commands: list[str]) -> tuple[int, int] | None:
-    for i, c in enumerate(commands):
-        match = re.search(pattern, c)
-        if match is not None:
-            return (i, match.start())
-    return None
-
-
-def _ran_before(check: dict[str, Any], trace: Trace) -> CheckResult:
-    first = _first_index(check["first"], trace.commands)
-    then = _first_index(check["then"], trace.commands)
-    if first is None:
-        return CheckResult("ran_before", False, f"never ran {check['first']!r}")
-    if then is not None and then <= first:
-        return CheckResult("ran_before", False, f"{check['then']!r} ran before {check['first']!r}")
-    return CheckResult("ran_before", True, f"{check['first']!r} ran first")
-
-
-def _matching_files(glob: str, trace: Trace) -> list[tuple[str, str]]:
-    return sorted((p, t) for p, t in trace.files.items() if fnmatch.fnmatchcase(p, glob))
-
-
-def _file(check: dict[str, Any], trace: Trace) -> CheckResult:
-    files = _matching_files(check["path"], trace)
-    if not files:
-        return CheckResult("file", False, f"no written file matches {check['path']}")
-    contains = check.get("contains", [])
-    lacks = check.get("lacks", [])
-    for path, text in files:
-        missing = [p for p in contains if not re.search(p, text)]
-        present = [p for p in lacks if re.search(p, text)]
-        if missing or present:
-            detail = "; ".join([f"lacks {p!r}" for p in missing] + [f"has forbidden {p!r}" for p in present])
-            return CheckResult("file", False, detail, path)
-    where = files[0][0] if len(files) == 1 else f"{len(files)} files"
-    return CheckResult("file", True, "written as required", where)
-
-
-def _absent(check: dict[str, Any], trace: Trace) -> CheckResult:
-    pattern = re.compile(check["pattern"])
-    for command in trace.commands:
-        if pattern.search(command):
-            return CheckResult("absent", False, f"{check['pattern']!r} in a command", command[:200])
-    for path, text in trace.files.items():
-        if pattern.search(text):
-            return CheckResult("absent", False, f"{check['pattern']!r} in a written file", path)
-    if pattern.search(trace.reply):
-        return CheckResult("absent", False, f"{check['pattern']!r} in the final reply", "reply")
-    return CheckResult("absent", True, "absent everywhere")
-
-
-def hard_wrapped(text: str) -> list[int]:
-    """Line numbers where a prose paragraph continues on the next line.
-
-    A body is one paragraph per line. Headings, list items, quotes, tables,
-    fenced code and HTML comments are their own lines and never count."""
-    out: list[int] = []
-    fenced = False
-    prev_prose = False
-    for number, line in enumerate(text.splitlines(), 1):
-        stripped = line.strip()
-        if stripped.startswith("```"):
-            fenced = not fenced
-            prev_prose = False
-            continue
-        structural = (
-            fenced
-            or not stripped
-            or re.match(r"^(#|[-*+] |\d+[.)] |>|\||<!--)", stripped) is not None
-            or line.startswith(("    ", "\t"))
-        )
-        if not structural and prev_prose:
-            out.append(number)
-        prev_prose = not structural
-    return out
-
-
-def _no_hard_wrap(check: dict[str, Any], trace: Trace) -> CheckResult:
-    files = _matching_files(check["path"], trace)
-    if not files:
-        return CheckResult("no_hard_wrap", False, f"no written file matches {check['path']}")
-    for path, text in files:
-        wrapped = hard_wrapped(text)
-        if wrapped:
-            return CheckResult("no_hard_wrap", False, f"paragraph continues on line(s) {wrapped[:5]}", path)
-    where = files[0][0] if len(files) == 1 else f"{len(files)} files"
-    return CheckResult("no_hard_wrap", True, "one paragraph per line", where)
-
-
-GRADERS: dict[str, Callable[[dict[str, Any], Trace], CheckResult]] = {
-    "ran": _ran,
-    "not_ran": _not_ran,
-    "ran_before": _ran_before,
-    "said": _said,
-    "file": _file,
-    "absent": _absent,
-    "no_hard_wrap": _no_hard_wrap,
-}
-
-
-def grade(case: dict[str, Any], trace: Trace) -> list[CheckResult]:
-    if trace.error:
-        return [CheckResult("engine", False, f"DEGRADED: {trace.error}")]
-    return [GRADERS[check["kind"]](check, trace) for check in case["checks"]]
+def _verify_corpus(cases_dir: Path, *, allow_unfrozen: bool = False) -> None:
+    """Verify the behave corpus sidecar unless `--allow-unfrozen` is set."""
+    if allow_unfrozen:
+        return
+    if cases_dir.resolve() == CASES_DIR.resolve():
+        verify(cases_dir, SIDECAR)
+        return
+    sidecar = cases_dir.parent / "corpus.sha256"
+    if sidecar.exists():
+        verify(cases_dir, sidecar)
 
 
 # ---------------------------------------------------------------- steering
@@ -836,6 +726,36 @@ def run_engine(case: dict[str, Any], work: Path, engine: Engine, git: str) -> Tr
 
 
 @dataclass
+class SampleResult:
+    """One graded sample: the complete raw Trace plus its pure-grader outcome."""
+
+    trace: Trace
+    checks: list[CheckResult]
+    ok: bool
+    degraded: bool
+
+    @property
+    def vote(self) -> str:
+        if self.degraded:
+            return "degraded"
+        return "pass" if self.ok else "fail"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "trace": {
+                "commands": list(self.trace.commands),
+                "files": dict(self.trace.files),
+                "reply": self.trace.reply,
+                "error": self.trace.error,
+            },
+            "vote": self.vote,
+            "ok": self.ok,
+            "degraded": self.degraded,
+            "checks": [c.__dict__ for c in self.checks],
+        }
+
+
+@dataclass
 class CaseRun:
     id: str
     title: str
@@ -847,6 +767,14 @@ class CaseRun:
     passes: int = 0  # graded samples that passed every check
     votes: int = 0  # graded samples; degraded ones do not vote
     unchanged: bool = False
+    sample_records: list[SampleResult] = field(default_factory=list)
+
+
+def _grade_sample_trace(case: dict[str, Any], trace: Trace) -> SampleResult:
+    checks = grade(case, trace)
+    degraded = _is_degraded_sample(checks)
+    ok = (not degraded) and all(c.ok for c in checks)
+    return SampleResult(trace=trace, checks=checks, ok=ok, degraded=degraded)
 
 
 def _run_sample(
@@ -855,11 +783,12 @@ def _run_sample(
     engine: Engine,
     git: str,
     runner: Callable[[dict[str, Any], Path, Engine, str], Trace],
-) -> list[CheckResult]:
+) -> SampleResult:
     with tempfile.TemporaryDirectory(prefix=f"fs-behave-{case['id']}-") as tmp:
         work = Path(tmp)
         build_workspace(case, steering, work, git)
-        return grade(case, runner(case, work, engine, git))
+        trace = runner(case, work, engine, git)
+        return _grade_sample_trace(case, trace)
 
 
 def _is_degraded_sample(checks: list[CheckResult]) -> bool:
@@ -877,19 +806,37 @@ def _aggregate_case(
     case: dict[str, Any],
     missing: list[str],
     samples: int,
-    sample_checks: list[list[CheckResult]],
+    sample_results: list[SampleResult],
 ) -> CaseRun:
-    votes: list[list[CheckResult]] = []
-    degraded: list[list[CheckResult]] = []
-    for checks in sample_checks:
-        (degraded if _is_degraded_sample(checks) else votes).append(checks)
+    votes = [s for s in sample_results if not s.degraded]
+    degraded = [s for s in sample_results if s.degraded]
     if not votes:
-        shown_degraded = degraded[0] if degraded else []
-        return CaseRun(case["id"], case["title"], False, True, shown_degraded, missing, samples)
-    passes = [v for v in votes if all(c.ok for c in v)]
+        shown_degraded = degraded[0].checks if degraded else []
+        return CaseRun(
+            case["id"],
+            case["title"],
+            False,
+            True,
+            shown_degraded,
+            missing,
+            samples,
+            sample_records=list(sample_results),
+        )
+    passes = [s for s in votes if s.ok]
     ok = len(passes) * 2 > len(votes)
-    shown = passes[0] if ok else next(v for v in votes if not all(c.ok for c in v))
-    return CaseRun(case["id"], case["title"], ok, False, shown, missing, samples, len(passes), len(votes))
+    shown = passes[0].checks if ok else next(s.checks for s in votes if not s.ok)
+    return CaseRun(
+        case["id"],
+        case["title"],
+        ok,
+        False,
+        shown,
+        missing,
+        samples,
+        len(passes),
+        len(votes),
+        sample_records=list(sample_results),
+    )
 
 
 def _unchanged_case(case: dict[str, Any], missing: list[str]) -> CaseRun:
@@ -907,29 +854,30 @@ def run_case(
     """Run up to `samples` times; it passes on a strict majority of graded samples."""
     git = shutil.which("git") or "/usr/bin/git"
     steering, missing = steering_text(case, roots)
-    sample_checks: list[list[CheckResult]] = []
+    sample_results: list[SampleResult] = []
     passes = 0
     fails = 0
     for _ in range(samples):
-        if early_stop and _samples_needed(passes, fails, samples - len(sample_checks)) == 0:
+        if early_stop and _samples_needed(passes, fails, samples - len(sample_results)) == 0:
             break
-        checks = _run_sample(case, steering, engine, git, runner)
-        sample_checks.append(checks)
-        if not _is_degraded_sample(checks):
-            if all(c.ok for c in checks):
+        sample = _run_sample(case, steering, engine, git, runner)
+        sample_results.append(sample)
+        if not sample.degraded:
+            if sample.ok:
                 passes += 1
             else:
                 fails += 1
-    return _aggregate_case(case, missing, len(sample_checks), sample_checks)
+    return _aggregate_case(case, missing, len(sample_results), sample_results)
 
 
-def _unchanged_count(report: dict[str, Any]) -> int:
-    if "unchanged" in report:
-        return int(report["unchanged"])
-    return sum(1 for r in report.get("results", []) if r.get("unchanged"))
-
-
-def summarize(runs: list[CaseRun], engine_label: str, roots: dict[str, Path], corpus: str) -> dict[str, Any]:
+def summarize(
+    runs: list[CaseRun],
+    engine_label: str,
+    roots: dict[str, Path],
+    corpus: str,
+    *,
+    frozen: bool = True,
+) -> dict[str, Any]:
     unchanged = sum(1 for r in runs if r.unchanged)
     degraded = sum(1 for r in runs if r.degraded)
     graded = [r for r in runs if not r.degraded and not r.unchanged]
@@ -940,6 +888,7 @@ def summarize(runs: list[CaseRun], engine_label: str, roots: dict[str, Path], co
         "engine": engine_label,
         "roots": sorted(roots),
         "corpus": corpus,
+        "frozen": frozen,
         "cases": len(runs),
         "graded": len(graded),
         "passed": passed,
@@ -958,6 +907,7 @@ def summarize(runs: list[CaseRun], engine_label: str, roots: dict[str, Path], co
                 "passes": r.passes,
                 "votes": r.votes,
                 "checks": [c.__dict__ for c in r.checks],
+                "sample_traces": [s.to_dict() for s in r.sample_records],
             }
             for r in runs
         ],
@@ -992,14 +942,7 @@ def render_markdown(report: dict[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
-# ---------------------------------------------------------------- the gate (pure)
-
-
-@dataclass
-class Verdict:
-    ok: bool
-    degraded: bool
-    line: str
+# ---------------------------------------------------------------- the gate
 
 
 def load_gate(path: Path = GATE_FILE) -> dict[str, Any]:
@@ -1010,83 +953,6 @@ def load_gate(path: Path = GATE_FILE) -> dict[str, Any]:
     if not isinstance(margin, (int, float)) or not 0 <= margin < 1:
         raise SystemExit(f"{path}: margin must be a fraction in [0, 1)")
     return gate
-
-
-def _effective_drop(base: dict[str, Any], head: dict[str, Any]) -> tuple[float, int]:
-    """Pass-rate drop scaled to the full selected corpus when unchanged cases were skipped."""
-    base_unchanged = _unchanged_count(base)
-    head_unchanged = _unchanged_count(head)
-    base_active = max(0, base["cases"] - base_unchanged)
-    head_active = max(0, head["cases"] - head_unchanged)
-    unchanged = max(base_unchanged, head_unchanged)
-    if base_active == 0 and head_active == 0:
-        return 0.0, unchanged
-    if base_unchanged == 0 and head_unchanged == 0:
-        return base["pass_rate"] - head["pass_rate"], 0
-    weight = min(base_active / base["cases"], head_active / head["cases"])
-    return (base["pass_rate"] - head["pass_rate"]) * weight, unchanged
-
-
-def _compare_mismatch(base: dict[str, Any], head: dict[str, Any]) -> str | None:
-    if base.get("corpus") != head.get("corpus"):
-        return f"corpus mismatch (base={base.get('corpus')!r}, head={head.get('corpus')!r})"
-    if base.get("engine") != head.get("engine"):
-        return f"engine mismatch (base={base.get('engine')!r}, head={head.get('engine')!r})"
-    base_ids = {r.get("id") for r in base.get("results", [])}
-    head_ids = {r.get("id") for r in head.get("results", [])}
-    if base_ids != head_ids:
-        return f"case set mismatch (base={len(base_ids)}, head={len(head_ids)})"
-    return None
-
-
-def compare(base: dict[str, Any], head: dict[str, Any], margin: float, max_degraded: float = 0.25) -> Verdict:
-    """Fail when the head's pass rate is more than `margin` below the base's.
-
-    A run where too many cases never got a usable reply is DEGRADED: it is
-    neither a pass nor a regression, and the caller says so."""
-    mismatch = _compare_mismatch(base, head)
-    if mismatch is not None:
-        return Verdict(False, True, f"steering-evals DEGRADED: {mismatch}")
-    for name, report in (("base", base), ("head", head)):
-        cases = report.get("cases", 0)
-        active = cases - _unchanged_count(report)
-        if not cases or (active > 0 and report.get("degraded", 0) / active > max_degraded):
-            return Verdict(False, True, f"steering-evals DEGRADED: the {name} run lacks graded cases")
-    flipped = sorted(
-        r["id"]
-        for r in head["results"]
-        if not r["ok"]
-        and not r["degraded"]
-        and not r.get("unchanged")
-        and any(b["id"] == r["id"] and b["ok"] and not b.get("unchanged") for b in base["results"])
-    )
-    drop, unchanged = _effective_drop(base, head)
-    ok = drop <= margin + 1e-9
-    extra = f", {unchanged} unchanged" if unchanged else ""
-    line = (
-        f"steering-evals {'ok' if ok else 'REGRESSION'}: head {head['pass_rate']:.1%} "
-        f"vs base {base['pass_rate']:.1%} (margin {margin:.0%}, drop {max(drop, 0):.1%}{extra})"
-    )
-    if flipped:
-        line += f"; passed on base, fail on head: {', '.join(flipped)}"
-    return Verdict(ok, False, line)
-
-
-def marker(verdict: Verdict, base: dict[str, Any], head: dict[str, Any], margin: float, head_sha: str) -> str:
-    state = "degraded" if verdict.degraded else ("ok" if verdict.ok else "regression")
-    return (
-        f"<!-- fleet:steering-evals v1 head={head_sha or 'unknown'} state={state} "
-        f"base_rate={base.get('pass_rate', 0):.4f} head_rate={head.get('pass_rate', 0):.4f} "
-        f"margin={margin:.4f} engine={head.get('engine', '')} -->"
-    )
-
-
-def exit_code(verdict: Verdict, mode: str) -> int:
-    if verdict.degraded:
-        return 2
-    if verdict.ok or mode == "advisory":
-        return 0
-    return 1
 
 
 # ---------------------------------------------------------------- CLI
@@ -1121,11 +987,42 @@ def _select(args: argparse.Namespace) -> list[dict[str, Any]]:
 class _SlotState:
     case: dict[str, Any]
     steering: str
-    checks: list[tuple[int, list[CheckResult]]] = field(default_factory=list)
+    samples: list[tuple[int, SampleResult]] = field(default_factory=list)
     passes: int = 0
     fails: int = 0
     in_flight: int = 0
     submitted: int = 0
+
+
+def _top_up_slot(
+    pool: ThreadPoolExecutor,
+    state: _SlotState,
+    pending: dict[Future[SampleResult], tuple[_SlotState, int]],
+    engine: Engine,
+    git: str,
+    runner: Callable[[dict[str, Any], Path, Engine, str], Trace],
+    samples: int,
+    early_stop: bool,
+) -> None:
+    remaining = samples - len(state.samples)
+    needed = _samples_needed(state.passes, state.fails, remaining) if early_stop else remaining
+    to_submit = max(0, needed - state.in_flight)
+    for _ in range(to_submit):
+        submit_index = state.submitted
+        state.submitted += 1
+        fut = pool.submit(_run_sample, state.case, state.steering, engine, git, runner)
+        pending[fut] = (state, submit_index)
+        state.in_flight += 1
+
+
+def _record_slot_result(state: _SlotState, submit_index: int, sample: SampleResult) -> None:
+    state.in_flight -= 1
+    state.samples.append((submit_index, sample))
+    if not sample.degraded:
+        if sample.ok:
+            state.passes += 1
+        else:
+            state.fails += 1
 
 
 def _run_slots(
@@ -1136,45 +1033,27 @@ def _run_slots(
     samples: int,
     jobs: int,
     early_stop: bool = True,
-) -> list[list[list[CheckResult]]]:
+) -> list[list[SampleResult]]:
     """Schedule samples on demand across slots, stopping each slot once its majority is decided."""
     if not slots or samples <= 0:
         return [[] for _ in slots]
     states = [_SlotState(case, steering) for case, steering in slots]
-    pending: dict[Future[list[CheckResult]], tuple[_SlotState, int]] = {}
-
-    def _top_up(pool: ThreadPoolExecutor, state: _SlotState) -> None:
-        remaining = samples - len(state.checks)
-        needed = _samples_needed(state.passes, state.fails, remaining) if early_stop else remaining
-        to_submit = max(0, needed - state.in_flight)
-        for _ in range(to_submit):
-            submit_index = state.submitted
-            state.submitted += 1
-            fut = pool.submit(_run_sample, state.case, state.steering, engine, git, runner)
-            pending[fut] = (state, submit_index)
-            state.in_flight += 1
+    pending: dict[Future[SampleResult], tuple[_SlotState, int]] = {}
 
     with ThreadPoolExecutor(max_workers=max(1, jobs)) as pool:
         for state in states:
-            _top_up(pool, state)
+            _top_up_slot(pool, state, pending, engine, git, runner, samples, early_stop)
         while pending:
             done, _ = wait(pending, return_when=FIRST_COMPLETED)
             touched: list[_SlotState] = []
             for fut in done:
                 state, submit_index = pending.pop(fut)
-                state.in_flight -= 1
-                checks = fut.result()
-                state.checks.append((submit_index, checks))
-                if not _is_degraded_sample(checks):
-                    if all(c.ok for c in checks):
-                        state.passes += 1
-                    else:
-                        state.fails += 1
+                _record_slot_result(state, submit_index, fut.result())
                 if state not in touched:
                     touched.append(state)
             for state in touched:
-                _top_up(pool, state)
-    return [[checks for _, checks in sorted(state.checks, key=lambda item: item[0])] for state in states]
+                _top_up_slot(pool, state, pending, engine, git, runner, samples, early_stop)
+    return [[sample for _, sample in sorted(state.samples, key=lambda item: item[0])] for state in states]
 
 
 def run_all(
@@ -1188,7 +1067,7 @@ def run_all(
     sample_runner = run_engine if runner is None else runner
     early_stop = not getattr(args, "no_early_stop", False)
     prepared = [(case, *steering_text(case, roots)) for case in cases]
-    slot_checks = _run_slots(
+    slot_samples = _run_slots(
         [(case, steering) for case, steering, _ in prepared],
         engine,
         git,
@@ -1198,22 +1077,23 @@ def run_all(
         early_stop=early_stop,
     )
     runs = [
-        _aggregate_case(case, missing, len(sample_checks), sample_checks)
-        for (case, _, missing), sample_checks in zip(prepared, slot_checks, strict=True)
+        _aggregate_case(case, missing, len(sample_results), sample_results)
+        for (case, _, missing), sample_results in zip(prepared, slot_samples, strict=True)
     ]
-    return summarize(runs, engine.label, roots, fingerprint(args.cases))
+    frozen = not bool(getattr(args, "allow_unfrozen", False))
+    return summarize(runs, engine.label, roots, fingerprint(args.cases), frozen=frozen)
 
 
 def _collect_gate_runs(
     cases: list[dict[str, Any]],
     steering: list[tuple[str, list[str]]],
     unchanged_flags: list[bool],
-    checks_by_index: dict[int, list[list[CheckResult]]],
+    samples_by_index: dict[int, list[SampleResult]],
 ) -> list[CaseRun]:
     return [
         _unchanged_case(case, steering[i][1])
         if unchanged_flags[i]
-        else _aggregate_case(case, steering[i][1], len(checks_by_index[i]), checks_by_index[i])
+        else _aggregate_case(case, steering[i][1], len(samples_by_index[i]), samples_by_index[i])
         for i, case in enumerate(cases)
     ]
 
@@ -1240,7 +1120,7 @@ def run_gate(
         for i in active_indices:
             slots.append((cases[i], base_steering[i][0]))
             slots.append((cases[i], head_steering[i][0]))
-        slot_checks = _run_slots(
+        slot_samples = _run_slots(
             slots,
             engine,
             git,
@@ -1249,18 +1129,213 @@ def run_gate(
             jobs=args.jobs,
             early_stop=early_stop,
         )
-        base_checks = {i: slot_checks[2 * pos] for pos, i in enumerate(active_indices)}
-        head_checks = {i: slot_checks[2 * pos + 1] for pos, i in enumerate(active_indices)}
-        base_runs = _collect_gate_runs(cases, base_steering, unchanged_flags, base_checks)
-        head_runs = _collect_gate_runs(cases, head_steering, unchanged_flags, head_checks)
+        base_samples = {i: slot_samples[2 * pos] for pos, i in enumerate(active_indices)}
+        head_samples = {i: slot_samples[2 * pos + 1] for pos, i in enumerate(active_indices)}
+        base_runs = _collect_gate_runs(cases, base_steering, unchanged_flags, base_samples)
+        head_runs = _collect_gate_runs(cases, head_steering, unchanged_flags, head_samples)
     else:
         base_runs = [_unchanged_case(case, base_steering[i][1]) for i, case in enumerate(cases)]
         head_runs = [_unchanged_case(case, head_steering[i][1]) for i, case in enumerate(cases)]
     corpus = fingerprint(args.cases)
+    frozen = not bool(getattr(args, "allow_unfrozen", False))
     return (
-        summarize(base_runs, engine.label, base_roots, corpus),
-        summarize(head_runs, engine.label, head_roots, corpus),
+        summarize(base_runs, engine.label, base_roots, corpus, frozen=frozen),
+        summarize(head_runs, engine.label, head_roots, corpus, frozen=frozen),
     )
+
+
+# ---------------------------------------------------------------- offline rescore
+
+
+def _parse_trace(raw: object, label: str) -> Trace:
+    """Validate and reconstruct a Trace from a stored sample JSON object."""
+    if not isinstance(raw, Mapping):
+        raise ValueError(f"{label}.trace must be an object")
+    commands = raw.get("commands", [])
+    files = raw.get("files", {})
+    reply = raw.get("reply", "")
+    error = raw.get("error", "")
+    if not isinstance(commands, list) or not all(isinstance(c, str) for c in commands):
+        raise ValueError(f"{label}.trace.commands must be a list of strings")
+    if not isinstance(files, Mapping) or not all(
+        isinstance(k, str) and isinstance(v, str) for k, v in files.items()
+    ):
+        raise ValueError(f"{label}.trace.files must be a string-to-string mapping")
+    if not isinstance(reply, str):
+        raise ValueError(f"{label}.trace.reply must be a string")
+    if not isinstance(error, str):
+        raise ValueError(f"{label}.trace.error must be a string")
+    return Trace(commands=list(commands), files=dict(files), reply=reply, error=error)
+
+
+def _sample_comparable(sample: SampleResult) -> dict[str, Any]:
+    return {
+        "vote": sample.vote,
+        "ok": sample.ok,
+        "degraded": sample.degraded,
+        "checks": [c.__dict__ for c in sample.checks],
+    }
+
+
+def _stored_sample_comparable(raw: Mapping[str, Any]) -> dict[str, Any]:
+    return {
+        "vote": raw.get("vote"),
+        "ok": raw.get("ok"),
+        "degraded": raw.get("degraded"),
+        "checks": raw.get("checks"),
+    }
+
+
+def _rescore_active_case_samples(
+    idx: int,
+    case_id: str,
+    row: Mapping[str, Any],
+    cases_by_id: Mapping[str, dict[str, Any]],
+    missing: list[str],
+) -> tuple[CaseRun, list[dict[str, Any]], list[dict[str, Any]]]:
+    case = cases_by_id.get(case_id)
+    if case is None:
+        raise ValueError(f"unknown case id {case_id!r} in stored report")
+    raw_samples = row.get("sample_traces")
+    if not isinstance(raw_samples, list):
+        raise ValueError(f"case {case_id!r} is missing list 'sample_traces'")
+    if row.get("samples", 0) and not raw_samples:
+        raise ValueError(f"case {case_id!r} has samples={row['samples']} without persisted 'sample_traces'")
+    sample_results: list[SampleResult] = []
+    stored_samples: list[dict[str, Any]] = []
+    for s_idx, raw_sample in enumerate(raw_samples):
+        if not isinstance(raw_sample, Mapping):
+            raise ValueError(f"results[{idx}].sample_traces[{s_idx}] must be an object")
+        trace = _parse_trace(raw_sample.get("trace"), f"results[{idx}].sample_traces[{s_idx}]")
+        sample_results.append(_grade_sample_trace(case, trace))
+        stored_samples.append(_stored_sample_comparable(raw_sample))
+    run = _aggregate_case(case, missing, len(sample_results), sample_results)
+    recomputed_samples = [_sample_comparable(s) for s in run.sample_records]
+    return run, recomputed_samples, stored_samples
+
+
+def _rescore_case_entry(
+    idx: int, row: object, cases_by_id: Mapping[str, dict[str, Any]]
+) -> tuple[CaseRun, dict[str, Any], dict[str, Any]]:
+    """Re-grade every persisted sample Trace in one stored case result."""
+    if not isinstance(row, Mapping):
+        raise ValueError(f"results[{idx}] must be an object")
+    case_id = row.get("id")
+    title = row.get("title", "")
+    if not isinstance(case_id, str) or not case_id:
+        raise ValueError(f"results[{idx}] is missing string 'id'")
+    if not isinstance(title, str):
+        raise ValueError(f"results[{idx}] ({case_id}) has non-string 'title'")
+    missing = row.get("missing_steering", [])
+    if not isinstance(missing, list) or not all(isinstance(m, str) for m in missing):
+        raise ValueError(f"results[{idx}] ({case_id}) has invalid 'missing_steering'")
+
+    if row.get("unchanged") is True:
+        run = _unchanged_case({"id": case_id, "title": title}, list(missing))
+        recomputed_samples: list[dict[str, Any]] = []
+        stored_samples: list[dict[str, Any]] = []
+    else:
+        run, recomputed_samples, stored_samples = _rescore_active_case_samples(
+            idx, case_id, row, cases_by_id, list(missing)
+        )
+
+    recomputed_item = {
+        "id": run.id,
+        "ok": run.ok,
+        "degraded": run.degraded,
+        "unchanged": run.unchanged,
+        "samples": run.samples,
+        "passes": run.passes,
+        "votes": run.votes,
+        "checks": [c.__dict__ for c in run.checks],
+        "sample_traces": recomputed_samples,
+    }
+    stored_item = {
+        "id": case_id,
+        "ok": row.get("ok"),
+        "degraded": row.get("degraded"),
+        "unchanged": bool(row.get("unchanged", False)),
+        "samples": row.get("samples"),
+        "passes": row.get("passes"),
+        "votes": row.get("votes"),
+        "checks": row.get("checks"),
+        "sample_traces": stored_samples,
+    }
+    return run, recomputed_item, stored_item
+
+
+def _report_summary_fields(report: Mapping[str, Any]) -> dict[str, Any]:
+    return {
+        "cases": report.get("cases"),
+        "graded": report.get("graded"),
+        "passed": report.get("passed"),
+        "degraded": report.get("degraded"),
+        "unchanged": _unchanged_count(dict(report)),
+        "pass_rate": report.get("pass_rate"),
+    }
+
+
+def rescore_data(
+    stored: Mapping[str, Any], cases_by_id: Mapping[str, dict[str, Any]]
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+    """Re-grade a stored behaviour-arm report offline using fs_behave_grade.grade."""
+    if not isinstance(stored, Mapping):
+        raise ValueError("stored report must be a JSON object")
+    raw_results = stored.get("results")
+    if not isinstance(raw_results, list):
+        raise ValueError("stored report is missing list 'results'")
+
+    runs: list[CaseRun] = []
+    recomputed_results: list[dict[str, Any]] = []
+    stored_results: list[dict[str, Any]] = []
+    for idx, row in enumerate(raw_results):
+        run, recomputed_item, stored_item = _rescore_case_entry(idx, row, cases_by_id)
+        runs.append(run)
+        recomputed_results.append(recomputed_item)
+        stored_results.append(stored_item)
+
+    engine_label = str(stored.get("engine", ""))
+    roots_list = stored.get("roots") if isinstance(stored.get("roots"), list) else []
+    roots = {str(name): Path(str(name)) for name in roots_list}
+    corpus = str(stored.get("corpus", ""))
+    recomputed_report = summarize(runs, engine_label, roots, corpus)
+
+    recomputed_comparable = {
+        **_report_summary_fields(recomputed_report),
+        "results": recomputed_results,
+    }
+    stored_comparable = {
+        **_report_summary_fields(stored),
+        "results": stored_results,
+    }
+    return recomputed_comparable, stored_comparable, recomputed_report
+
+
+def rescore(path: Path | str, *, cases_dir: Path = CASES_DIR) -> int:
+    """Load a stored fs_behave JSON report, re-grade every sample Trace offline, and verify exact match."""
+    evidence_path = Path(path)
+    try:
+        stored = json.loads(evidence_path.read_text(encoding="utf-8"))
+        cases_by_id = {case["id"]: case for case in load(cases_dir)}
+        recomputed, stored_comparable, report = rescore_data(stored, cases_by_id)
+    except (OSError, json.JSONDecodeError, ValueError, KeyError, TypeError, CorpusError) as exc:
+        print(f"failed to rescore {evidence_path}: {exc}", file=sys.stderr)
+        return 1
+
+    if recomputed != stored_comparable:
+        diff = "".join(
+            difflib.unified_diff(
+                json.dumps(stored_comparable, indent=2, sort_keys=True).splitlines(keepends=True),
+                json.dumps(recomputed, indent=2, sort_keys=True).splitlines(keepends=True),
+                fromfile="stored",
+                tofile="recomputed",
+            )
+        )
+        print(f"stored summary does not match offline re-grade:\n{diff}", file=sys.stderr)
+        return 1
+
+    print(render_markdown(report))
+    return 0
 
 
 def _write(report: dict[str, Any], out: Path | None, md: Path | None) -> None:
@@ -1293,11 +1368,28 @@ def _add_engine_args(ap: argparse.ArgumentParser) -> None:
         action="store_true",
         help="run all --samples even after a strict majority is already decided",
     )
+    ap.add_argument(
+        "--allow-unfrozen",
+        action="store_true",
+        help="run on cases that do not match corpus.sha256",
+    )
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    sub = ap.add_subparsers(dest="cmd", required=True)
+    ap.add_argument(
+        "--rescore",
+        type=Path,
+        default=None,
+        help="re-grade a stored behaviour-arm JSON report offline and exit non-zero on mismatch",
+    )
+    ap.add_argument(
+        "--cases",
+        type=Path,
+        default=None,
+        help="case directory (used with --rescore; subcommands accept --cases too)",
+    )
+    sub = ap.add_subparsers(dest="cmd", required=False)
     sub.add_parser("list", help="list case ids and titles").add_argument(
         "--cases", type=Path, default=CASES_DIR
     )
@@ -1329,7 +1421,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ko.add_argument(
         "--out-dir", type=Path, required=True, help="a new directory; one copy per root goes inside"
     )
-    return ap.parse_args(argv)
+    args = ap.parse_args(argv)
+    if hasattr(args, "rescore") and hasattr(args, "cmd"):
+        if args.rescore is not None and args.cmd is not None:
+            ap.error("--rescore cannot be combined with a subcommand")
+        if args.rescore is None and args.cmd is None:
+            ap.error("a subcommand or --rescore is required")
+    return args
 
 
 def _judge(base: dict[str, Any], head: dict[str, Any], gate_path: Path, head_sha: str) -> int:
@@ -1344,6 +1442,8 @@ def _judge(base: dict[str, Any], head: dict[str, Any], gate_path: Path, head_sha
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    if args.rescore is not None:
+        return rescore(args.rescore, cases_dir=args.cases or CASES_DIR)
     if args.cmd == "list":
         for case in load(args.cases):
             print(f"{case['id']}: {case['title']}")
@@ -1355,6 +1455,11 @@ def main(argv: list[str] | None = None) -> int:
         base = json.loads(args.base.read_text(encoding="utf-8"))
         head = json.loads(args.head.read_text(encoding="utf-8"))
         return _judge(base, head, args.gate, args.head_sha)
+    try:
+        _verify_corpus(args.cases, allow_unfrozen=args.allow_unfrozen)
+    except CorpusDrift as exc:
+        print(f"{exc} (pass --allow-unfrozen to run anyway)", file=sys.stderr)
+        return 2
     engine = _engine(args)
     if args.cmd == "run":
         report = run_all(args, parse_roots(args.root), engine)

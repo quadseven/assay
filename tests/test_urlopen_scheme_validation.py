@@ -1,4 +1,4 @@
-"""URL scheme validation and http.client POST behavior across evaluation modules.
+"""URL scheme validation and httpx POST behavior across evaluation modules.
 
 Every configurable endpoint must be http or https with a hostname so that
 file:// (including fragment-suffixed bypasses like file:///path#), ftp://,
@@ -9,13 +9,13 @@ local files or open unexpected transports.
 from __future__ import annotations
 
 import asyncio
-import http.client
 import importlib.util
 import json
 import sys
 from pathlib import Path
 
 import fs_engine
+import http_client
 import httpx
 import nutribench_core
 import nutribench_provider
@@ -77,55 +77,55 @@ VALID_ENDPOINTS = [
 ]
 
 
-class _FakeResponse:
-    def __init__(self, status: int, reason: str, body: bytes):
-        self.status = status
-        self.reason = reason
-        self._body = body
-
-    def read(self) -> bytes:
-        return self._body
-
-
-def _forbid_connections(monkeypatch):
+def _forbid_fs_engine_httpx(monkeypatch):
     def _forbid(*_args, **_kwargs):
-        raise AssertionError("http.client connection must not be opened for a rejected URL")
+        raise AssertionError("httpx.Client must not be opened for a rejected URL")
 
-    monkeypatch.setattr(http.client, "HTTPConnection", _forbid)
-    monkeypatch.setattr(http.client, "HTTPSConnection", _forbid)
+    monkeypatch.setattr(http_client.httpx, "Client", _forbid)
 
 
-def _install_fake_connections(monkeypatch, *, status: int = 200, reason: str = "OK", response_body: bytes):
+def _install_fake_fs_engine_httpx(
+    monkeypatch, *, status: int = 200, reason: str = "OK", response_body: bytes
+):
     records: list[dict] = []
+    real_client = httpx.Client
 
-    def _make_conn_cls(scheme: str):
-        class _FakeConnection:
-            def __init__(self, host, port=None, timeout=None):
-                self.record = {
-                    "scheme": scheme,
-                    "host": host,
-                    "port": port,
-                    "timeout": timeout,
-                    "closed": False,
-                }
-                records.append(self.record)
+    def handler(request: httpx.Request) -> httpx.Response:
+        records.append(
+            {
+                "scheme": request.url.scheme,
+                "host": request.url.host,
+                "port": request.url.port,
+                "method": request.method,
+                "target": request.url.raw_path.decode("ascii"),
+                "body": request.content,
+                "headers": dict(request.headers),
+                "closed": False,
+            }
+        )
+        return httpx.Response(
+            status_code=status,
+            content=response_body,
+            extensions={"reason_phrase": reason.encode("ascii")},
+            request=request,
+        )
 
-            def request(self, method, url, body=None, headers=None):
-                self.record["method"] = method
-                self.record["target"] = url
-                self.record["body"] = body
-                self.record["headers"] = dict(headers or {})
+    class _TrackingClient(real_client):
+        def __init__(self, *args, **kwargs):
+            kwargs.setdefault("transport", httpx.MockTransport(handler))
+            super().__init__(*args, **kwargs)
 
-            def getresponse(self):
-                return _FakeResponse(status, reason, response_body)
+        def close(self) -> None:
+            super().close()
+            for rec in records:
+                rec["closed"] = self.is_closed
 
-            def close(self):
-                self.record["closed"] = True
+        def __exit__(self, *args) -> None:
+            super().__exit__(*args)
+            for rec in records:
+                rec["closed"] = self.is_closed
 
-        return _FakeConnection
-
-    monkeypatch.setattr(http.client, "HTTPConnection", _make_conn_cls("http"))
-    monkeypatch.setattr(http.client, "HTTPSConnection", _make_conn_cls("https"))
+    monkeypatch.setattr(http_client.httpx, "Client", _TrackingClient)
     return records
 
 
@@ -174,14 +174,14 @@ def _install_fake_httpx_transport(
 
 @pytest.mark.parametrize(("bad_url", "expected_scheme"), BAD_SCHEME_CASES)
 def test_fs_engine_post_rejects_non_http_schemes(monkeypatch, bad_url, expected_scheme):
-    _forbid_connections(monkeypatch)
+    _forbid_fs_engine_httpx(monkeypatch)
     with pytest.raises(ValueError, match=f"got scheme {expected_scheme!r}"):
         fs_engine._post(bad_url, {"model": "test"}, {}, timeout=5)
 
 
 @pytest.mark.parametrize("bad_url", MISSING_HOST_CASES)
 def test_fs_engine_post_rejects_missing_hostname(monkeypatch, bad_url):
-    _forbid_connections(monkeypatch)
+    _forbid_fs_engine_httpx(monkeypatch)
     with pytest.raises(ValueError, match="must include a hostname"):
         fs_engine._post(bad_url, {"model": "test"}, {}, timeout=5)
 
@@ -189,7 +189,7 @@ def test_fs_engine_post_rejects_missing_hostname(monkeypatch, bad_url):
 @pytest.mark.parametrize("bad_url", INVALID_PORT_CASES)
 def test_fs_engine_post_rejects_invalid_port(monkeypatch, bad_url):
     """fs_engine._post rejects invalid ports before opening a connection."""
-    _forbid_connections(monkeypatch)
+    _forbid_fs_engine_httpx(monkeypatch)
     with pytest.raises(ValueError, match="port"):
         fs_engine._post(bad_url, {"model": "test"}, {}, timeout=5)
 
@@ -208,7 +208,7 @@ def test_fs_engine_complete_blocks_local_file_canary(tmp_path):
 @pytest.mark.parametrize(("base_url", "scheme", "host", "port", "prefix"), VALID_ENDPOINTS)
 def test_fs_engine_post_allows_http_and_https(monkeypatch, base_url, scheme, host, port, prefix):
     body = json.dumps({"choices": [{"message": {"content": "ok"}}]}).encode("utf-8")
-    records = _install_fake_connections(monkeypatch, response_body=body)
+    records = _install_fake_fs_engine_httpx(monkeypatch, response_body=body)
     target = f"{base_url}/v1/chat/completions?trace=1"
     out = fs_engine.complete(target, "test-model", [{"role": "user", "content": "ping"}], key="tok")
     assert out == "ok"
@@ -219,22 +219,22 @@ def test_fs_engine_post_allows_http_and_https(monkeypatch, base_url, scheme, hos
     assert rec["port"] == port
     assert rec["method"] == "POST"
     assert rec["target"] == f"{prefix}/v1/chat/completions?trace=1"
-    assert rec["headers"]["Authorization"] == "Bearer tok"
+    assert rec["headers"]["authorization"] == "Bearer tok"
     assert rec["closed"] is True
 
 
 def test_fs_engine_post_raises_and_closes_on_non_2xx(monkeypatch):
-    records = _install_fake_connections(
+    records = _install_fake_fs_engine_httpx(
         monkeypatch, status=502, reason="Bad Gateway", response_body=b"upstream down"
     )
-    with pytest.raises(http.client.HTTPException, match="HTTP 502 Bad Gateway: upstream down"):
+    with pytest.raises(http_client.HTTPStatusError, match="HTTP 502 Bad Gateway: upstream down"):
         fs_engine._post("https://example.com:8443/v1/chat/completions", {"model": "m"}, {}, timeout=5)
     assert len(records) == 1
     assert records[0]["closed"] is True
 
 
 def test_fs_engine_complete_preserves_injectable_transport(monkeypatch):
-    _forbid_connections(monkeypatch)
+    _forbid_fs_engine_httpx(monkeypatch)
     calls: list[tuple[str, dict, dict, int]] = []
 
     def fake_transport(url, payload, headers, timeout):

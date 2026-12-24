@@ -294,6 +294,17 @@ def extract_required_cli_flags(tree: ast.AST) -> set[str]:
     return found
 
 
+def _collect_add_parser_subcommands(node: ast.Call, subcommands: set[str]) -> None:
+    """Collect subcommand name and aliases from an `add_parser(...)` AST call."""
+    if node.args and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str):
+        subcommands.add(node.args[0].value)
+    for kw in node.keywords:
+        if kw.arg == "aliases" and isinstance(kw.value, (ast.List, ast.Tuple, ast.Set)):
+            for elt in kw.value.elts:
+                if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
+                    subcommands.add(elt.value)
+
+
 def extract_cli_spec(tree: ast.AST) -> CliSpec:
     """Extract all `add_argument` flags and `add_parser` subcommands from an AST."""
     flags: set[str] = {"-h", "--help"}
@@ -307,13 +318,7 @@ def extract_cli_spec(tree: ast.AST) -> CliSpec:
                 if isinstance(arg, ast.Constant) and isinstance(arg.value, str) and arg.value.startswith("-"):
                     flags.add(arg.value)
         elif node.func.attr == "add_parser":
-            if node.args and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str):
-                subcommands.add(node.args[0].value)
-            for kw in node.keywords:
-                if kw.arg == "aliases" and isinstance(kw.value, (ast.List, ast.Tuple, ast.Set)):
-                    for elt in kw.value.elts:
-                        if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
-                            subcommands.add(elt.value)
+            _collect_add_parser_subcommands(node, subcommands)
 
     return CliSpec(flags=frozenset(flags), subcommands=frozenset(subcommands))
 
@@ -491,6 +496,43 @@ def join_shell_continuations(block: str) -> list[str]:
     return commands
 
 
+def _flush_segment(buf: list[str], segments: list[str]) -> None:
+    """Append the trimmed segment buffer to `segments` if non-empty and clear `buf`."""
+    seg = "".join(buf).strip()
+    if seg:
+        segments.append(seg)
+    buf.clear()
+
+
+def _consume_quoted_segment_char(
+    cmd: str,
+    i: int,
+    buf: list[str],
+    in_single: bool,
+    in_double: bool,
+) -> tuple[int, bool, bool]:
+    """Consume one character (or escape pair) while inside single or double quotes."""
+    ch = cmd[i]
+    if in_single:
+        buf.append(ch)
+        return i + 1, ch != "'", in_double
+    if ch == "\\" and i + 1 < len(cmd):
+        buf.append(cmd[i : i + 2])
+        return i + 2, in_single, in_double
+    buf.append(ch)
+    return i + 1, in_single, ch != '"'
+
+
+def _split_operator_width(cmd: str, i: int) -> int:
+    """Return separator width (1 for `;`, 2 for `&&`/`||`), or 0 if `cmd[i:]` is not a separator."""
+    ch = cmd[i]
+    if ch == ";":
+        return 1
+    if i + 1 < len(cmd) and ((ch == "&" and cmd[i + 1] == "&") or (ch == "|" and cmd[i + 1] == "|")):
+        return 2
+    return 0
+
+
 def split_shell_segments(cmd: str) -> list[str]:
     """Split a shell command on unquoted `&&`, `||`, and `;`, respecting quotes and `$(...)`."""
     segments: list[str] = []
@@ -502,86 +544,82 @@ def split_shell_segments(cmd: str) -> list[str]:
     subst_depth = 0
 
     while i < n:
+        if in_single or in_double:
+            i, in_single, in_double = _consume_quoted_segment_char(cmd, i, buf, in_single, in_double)
+            continue
+
         ch = cmd[i]
-
-        if in_single:
-            buf.append(ch)
-            if ch == "'":
-                in_single = False
-            i += 1
-            continue
-
-        if in_double:
-            if ch == "\\" and i + 1 < n:
-                buf.append(cmd[i : i + 2])
-                i += 2
-                continue
-            buf.append(ch)
-            if ch == '"':
-                in_double = False
-            i += 1
-            continue
-
-        # Outside quotes.
         if ch == "\\" and i + 1 < n:
             buf.append(cmd[i : i + 2])
             i += 2
             continue
-
-        if ch == "'":
-            in_single = True
+        if ch in ("'", '"'):
+            in_single = ch == "'"
+            in_double = ch == '"'
             buf.append(ch)
             i += 1
             continue
-
-        if ch == '"':
-            in_double = True
-            buf.append(ch)
-            i += 1
-            continue
-
         if ch == "$" and i + 1 < n and cmd[i + 1] == "(":
             subst_depth += 1
             buf.append("$(")
             i += 2
             continue
-
         if subst_depth > 0:
-            if ch == "(":
-                subst_depth += 1
-            elif ch == ")":
-                subst_depth -= 1
+            subst_depth += 1 if ch == "(" else (-1 if ch == ")" else 0)
             buf.append(ch)
             i += 1
             continue
-
-        # Unquoted inline comment starts at `#` when preceded by start or whitespace.
         if ch == "#" and (i == 0 or cmd[i - 1].isspace()):
             break
 
-        if ch == ";":
-            seg = "".join(buf).strip()
-            if seg:
-                segments.append(seg)
-            buf = []
-            i += 1
-            continue
-
-        if (ch == "&" and i + 1 < n and cmd[i + 1] == "&") or (ch == "|" and i + 1 < n and cmd[i + 1] == "|"):
-            seg = "".join(buf).strip()
-            if seg:
-                segments.append(seg)
-            buf = []
-            i += 2
+        sep_width = _split_operator_width(cmd, i)
+        if sep_width:
+            _flush_segment(buf, segments)
+            i += sep_width
             continue
 
         buf.append(ch)
         i += 1
 
-    tail = "".join(buf).strip()
-    if tail:
-        segments.append(tail)
+    _flush_segment(buf, segments)
     return segments
+
+
+def _consume_double_quoted(text: str, pos: int) -> int:
+    """Advance from an opening `"` to the index immediately past its matching closing `"`."""
+    n = len(text)
+    pos += 1
+    while pos < n:
+        if text[pos] == "\\" and pos + 1 < n:
+            pos += 2
+        elif text[pos] == '"':
+            return pos + 1
+        else:
+            pos += 1
+    return pos
+
+
+def _consume_command_subst(text: str, pos: int) -> int:
+    """Advance from `$(` to the index immediately past its matching `)`."""
+    n = len(text)
+    depth = 1
+    pos += 2
+    while pos < n and depth > 0:
+        c = text[pos]
+        if c == "'":
+            end = text.find("'", pos + 1)
+            pos = n if end == -1 else end + 1
+        elif c == '"':
+            pos = _consume_double_quoted(text, pos)
+        elif c == "(":
+            depth += 1
+            pos += 1
+        elif c == ")":
+            depth -= 1
+            pos += 1
+        else:
+            pos += 1
+    return pos
 
 
 def _consume_env_value(text: str, pos: int) -> int:
@@ -593,39 +631,12 @@ def _consume_env_value(text: str, pos: int) -> int:
             end = text.find("'", pos + 1)
             pos = n if end == -1 else end + 1
         elif ch == '"':
-            pos += 1
-            while pos < n:
-                if text[pos] == "\\" and pos + 1 < n:
-                    pos += 2
-                elif text[pos] == '"':
-                    pos += 1
-                    break
-                else:
-                    pos += 1
+            pos = _consume_double_quoted(text, pos)
         elif ch == "<":
             end = text.find(">", pos + 1)
             pos = n if end == -1 else end + 1
         elif ch == "$" and pos + 1 < n and text[pos + 1] == "(":
-            depth = 1
-            pos += 2
-            while pos < n and depth > 0:
-                c = text[pos]
-                if c == "'":
-                    end = text.find("'", pos + 1)
-                    pos = n if end == -1 else end + 1
-                elif c == '"':
-                    pos += 1
-                    while pos < n and text[pos] != '"':
-                        pos += 2 if text[pos] == "\\" and pos + 1 < n else 1
-                    pos = min(pos + 1, n)
-                elif c == "(":
-                    depth += 1
-                    pos += 1
-                elif c == ")":
-                    depth -= 1
-                    pos += 1
-                else:
-                    pos += 1
+            pos = _consume_command_subst(text, pos)
         else:
             pos += 1
     return pos

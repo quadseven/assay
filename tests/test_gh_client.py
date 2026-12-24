@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import functools
 import json
+import os
 import subprocess
 import threading
 import time
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import gh_client
@@ -227,6 +229,92 @@ def test_disk_cache_does_not_persist_on_fetch_error(tmp_path):
     with pytest.raises(gh_client.GitHubError, match="network down"):
         cache.get_or_fetch(key, boom)
     assert cache.read(key) == (False, None)
+
+
+def test_disk_cache_skips_fsync_by_default(tmp_path, monkeypatch):
+    cache = gh_client.DiskCache(tmp_path)
+    fsync_calls: list[int] = []
+    monkeypatch.setattr(gh_client.os, "fsync", fsync_calls.append)
+
+    cache.write(("write", "example/widgets", "1"), {"ok": True})
+    fetched = cache.get_or_fetch(("fetch", "example/widgets", "2"), lambda: {"ok": 2})
+
+    assert fetched == {"ok": 2}
+    assert cache.read(("write", "example/widgets", "1")) == (True, {"ok": True})
+    assert cache.read(("fetch", "example/widgets", "2")) == (True, {"ok": 2})
+    assert fsync_calls == []
+    assert not list(tmp_path.rglob("*.tmp"))
+
+
+def test_disk_cache_write_fsync_opt_in_syncs_before_replace(tmp_path, monkeypatch):
+    cache = gh_client.DiskCache(tmp_path)
+    key = ("durable", "example/widgets", "1")
+    events: list[str] = []
+    real_fsync = os.fsync
+    real_replace = os.replace
+
+    def tracked_fsync(fd: int) -> None:
+        events.append("fsync")
+        real_fsync(fd)
+
+    def tracked_replace(src, dst) -> None:
+        events.append("replace")
+        real_replace(src, dst)
+
+    monkeypatch.setattr(gh_client.os, "fsync", tracked_fsync)
+    monkeypatch.setattr(gh_client.os, "replace", tracked_replace)
+
+    cache.write(key, {"durable": True}, fsync=True)
+
+    assert events == ["fsync", "replace"]
+    assert cache.read(key) == (True, {"durable": True})
+    assert not list(tmp_path.rglob("*.tmp"))
+
+
+def test_disk_cache_write_cleans_up_temp_file_on_failure(tmp_path, monkeypatch):
+    cache = gh_client.DiskCache(tmp_path)
+    key = ("fail", "example/widgets", "1")
+    cache.write(key, {"v": "original"})
+
+    real_fdopen = os.fdopen
+
+    class _FailingHandle:
+        def __init__(self, inner) -> None:
+            self._inner = inner
+
+        def write(self, _data: str) -> int:
+            raise OSError("disk full")
+
+        def __enter__(self) -> _FailingHandle:
+            self._inner.__enter__()
+            return self
+
+        def __exit__(self, exc_type, exc, tb) -> None:
+            self._inner.__exit__(exc_type, exc, tb)
+
+    def failing_fdopen(fd: int, *args, **kwargs) -> _FailingHandle:
+        return _FailingHandle(real_fdopen(fd, *args, **kwargs))
+
+    monkeypatch.setattr(gh_client.os, "fdopen", failing_fdopen)
+
+    with pytest.raises(OSError, match="disk full"):
+        cache.write(key, {"v": "corrupted"})
+
+    assert not list(tmp_path.rglob("*.tmp"))
+    assert cache.read(key) == (True, {"v": "original"})
+
+
+def test_disk_cache_recovers_from_invalid_utf8_entry(tmp_path):
+    cache = gh_client.DiskCache(tmp_path)
+    key = ("diff", "example/widgets", "invalid-utf8")
+    path = cache.path_for(key)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"\xff\xfe")
+
+    # Invalid UTF-8 bytes are treated as a miss and atomically replaced.
+    assert cache.read(key) == (False, None)
+    assert cache.get_or_fetch(key, lambda: {"recovered": True}) == {"recovered": True}
+    assert cache.read(key) == (True, {"recovered": True})
 
 
 # --- gh_client: transient retry & rate-limit backoff -------------------------
@@ -541,6 +629,9 @@ def test_prr_replay_concurrent_ordering_and_error_isolation():
 
 
 def _lanes_pr_list_response(repo: str) -> list[dict]:
+    now = datetime.now(UTC).replace(microsecond=0)
+    created_at = (now - timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    merged_at = (now - timedelta(hours=23)).strftime("%Y-%m-%dT%H:%M:%SZ")
     return [
         {
             "number": 1,
@@ -548,8 +639,8 @@ def _lanes_pr_list_response(repo: str) -> list[dict]:
             "headRefName": "loom/1-a",
             "body": f"Loom ticket {repo.replace('/', '.')}-5, lane codex, model m.",
             "state": "MERGED",
-            "createdAt": "2026-10-05T00:00:00Z",
-            "mergedAt": "2026-10-05T01:00:00Z",
+            "createdAt": created_at,
+            "mergedAt": merged_at,
             "url": f"https://github.com/{repo}/pull/1",
         },
         {
@@ -558,8 +649,8 @@ def _lanes_pr_list_response(repo: str) -> list[dict]:
             "headRefName": "loom/2-b",
             "body": f"Loom ticket {repo.replace('/', '.')}-6, lane codex, model m.",
             "state": "MERGED",
-            "createdAt": "2026-10-05T00:00:00Z",
-            "mergedAt": "2026-10-05T01:00:00Z",
+            "createdAt": created_at,
+            "mergedAt": merged_at,
             "url": f"https://github.com/{repo}/pull/2",
         },
     ]

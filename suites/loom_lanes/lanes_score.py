@@ -29,10 +29,24 @@ What it reads, all of it written by Loom itself:
 
 from __future__ import annotations
 
+import argparse
+import difflib
+import json
 import re
 import statistics
+import sys
 from collections.abc import Iterable
 from datetime import UTC, datetime
+from pathlib import Path
+
+_TOOLS = str(Path(__file__).resolve().parents[2] / "tools")
+if _TOOLS not in sys.path:
+    sys.path.insert(0, _TOOLS)
+
+import corpus_freeze  # noqa: E402
+
+HERE = Path(__file__).resolve().parent
+DEFAULT_FIXTURE = HERE / "fixtures" / "collected.json"
 
 _OWNER_RE = r"[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?"
 _REPO_NAME_RE = r"[A-Za-z0-9._][A-Za-z0-9._-]*"
@@ -54,6 +68,7 @@ SLOT_RE = re.compile(r"-[0-9]+$")
 
 UNKNOWN_MODEL = "unknown"
 HIGH = {"critical", "high"}
+OMISSION_REASONS = ("unallowlisted", "visibility_failed", "fetch_failed")
 
 # Failure classes, first match wins. Each pattern is a reason the lane runner
 # or the station actually writes; anything else is `other`, so a new reason
@@ -180,11 +195,29 @@ def fix_rounds(events: Iterable[dict], pr: tuple[str, int]) -> int:
     return sum(1 for e in events if e["kind"] == "pushed" and e.get("pr") == pr)
 
 
+def _review_comment_login(comment: dict) -> str:
+    """Return author login from a raw GitHub review comment or legacy flattened dict."""
+    user = comment.get("user")
+    if isinstance(user, dict) and isinstance(user.get("login"), str):
+        return user["login"]
+    login = comment.get("login")
+    return login if isinstance(login, str) else ""
+
+
+def _review_comment_is_reply(comment: dict) -> bool:
+    """Return True when a review comment is a reply in either raw or legacy format."""
+    if "in_reply_to_id" in comment:
+        return comment.get("in_reply_to_id") is not None
+    return bool(comment.get("reply"))
+
+
 def review_findings(review_comments: Iterable[dict], bot: str) -> tuple[int, int]:
     """(findings, high-severity findings) the review bot raised inline."""
     total = high = 0
     for c in review_comments:
-        if c.get("login") != bot or c.get("reply"):
+        if not isinstance(c, dict):
+            continue
+        if _review_comment_login(c) != bot or _review_comment_is_reply(c):
             continue
         m = SEVERITY_RE.match((c.get("body") or "").lstrip())
         if not m:
@@ -230,13 +263,22 @@ def _minutes(start: str, end: str) -> float:
     return (b - a).total_seconds() / 60
 
 
-def _in(at: str, window: tuple[str, str]) -> bool:
+def in_window(at: str | None, start: str, end: str | None = None) -> bool:
+    """Return True when `at` parses as an ISO-8601 timestamp in `[start, end)` (or `>= start` when `end` is None)."""
     dt = _parse_ts(at)
-    start = _parse_ts(window[0])
-    end = _parse_ts(window[1])
-    if dt is None or start is None or end is None:
+    start_dt = _parse_ts(start)
+    if dt is None or start_dt is None:
         return False
-    return start <= dt < end
+    if end is None:
+        return dt >= start_dt
+    end_dt = _parse_ts(end)
+    if end_dt is None:
+        return False
+    return start_dt <= dt < end_dt
+
+
+def _in(at: str, window: tuple[str, str]) -> bool:
+    return in_window(at, window[0], window[1])
 
 
 def _row(rows: dict, lane: str, model: str) -> dict:
@@ -248,6 +290,8 @@ def _row(rows: dict, lane: str, model: str) -> dict:
             "tickets": set(),
             "prs_opened": 0,
             "merged": 0,
+            "merged_with_ticket": 0,
+            "merged_unlinked": 0,
             "merged_no_fix": 0,
             "fix_rounds_on_merged": 0,
             "failures": {},
@@ -363,10 +407,13 @@ def _add_pr(
     if merged_at and _in(merged_at, window):
         row["merged"] += 1
         if has_ticket:
+            row["merged_with_ticket"] += 1
             rounds = fix_rounds(events, ref)
             row["fix_rounds_on_merged"] += rounds
             if rounds == 0:
                 row["merged_no_fix"] += 1
+        else:
+            row["merged_unlinked"] += 1
     minutes = _claim_to_pr(events, ref, footer["lane"])
     if minutes is not None:
         row["claim_to_pr"].append(minutes)
@@ -382,6 +429,8 @@ def _result_rows(rows: dict) -> list[dict]:
     for (lane, model), row in sorted(rows.items()):
         opened = row["prs_opened"]
         merged = row["merged"]
+        merged_with_ticket = row["merged_with_ticket"]
+        merged_unlinked = row["merged_unlinked"]
         times = row["claim_to_pr"]
         out.append(
             {
@@ -390,8 +439,12 @@ def _result_rows(rows: dict) -> list[dict]:
                 "tickets_taken": len(row["tickets"]),
                 "prs_opened": opened,
                 "merged": merged,
+                "merged_with_ticket": merged_with_ticket,
+                "merged_unlinked": merged_unlinked,
                 "merged_no_fix": row["merged_no_fix"],
-                "fix_rounds_per_merged": round(row["fix_rounds_on_merged"] / merged, 2) if merged else None,
+                "fix_rounds_per_merged": (
+                    round(row["fix_rounds_on_merged"] / merged_with_ticket, 2) if merged_with_ticket else None
+                ),
                 "failures": dict(sorted(row["failures"].items())),
                 "median_minutes_claim_to_pr": round(statistics.median(times), 1) if times else None,
                 "findings_per_pr": round(row["findings"] / opened, 2) if opened else None,
@@ -420,6 +473,21 @@ def score(
     return _result_rows(rows)
 
 
+def _dropped_cross_repo_tickets(repos: list[dict]) -> dict[str, int]:
+    """Aggregate count-only cross-repo omission totals across repos."""
+    counts = {reason: 0 for reason in OMISSION_REASONS}
+    total = 0
+    for repo in repos:
+        for item in repo.get("omitted_cross_repo_tickets") or ():
+            if not isinstance(item, dict):
+                continue
+            reason = item.get("reason")
+            if reason in counts:
+                counts[reason] += 1
+                total += 1
+    return {"total": total, **counts}
+
+
 def publish(
     repos: list[dict], window: tuple[str, str], bot: str, measured: str, trusted: set[str] | None = None
 ) -> dict:
@@ -438,6 +506,7 @@ def publish(
             "public": sorted(r["repo"] for r in repos if not r["private"]),
             "private": sum(1 for r in repos if r["private"]),
         },
+        "dropped_cross_repo_tickets": _dropped_cross_repo_tickets(repos),
         "caveat": (
             "Measured from what Loom wrote on GitHub, not from a controlled run: lanes take "
             "different tickets, so a row compares a lane with its own workload, not with "
@@ -445,3 +514,151 @@ def publish(
         ),
         "rows": score(repos, window, bot, trusted),
     }
+
+
+def _parse_window(raw_window: object) -> tuple[str, str]:
+    """Validate and return a (start, end) ISO-8601 window tuple."""
+    if (
+        not isinstance(raw_window, (list, tuple))
+        or len(raw_window) != 2
+        or not all(isinstance(v, str) and v for v in raw_window)
+    ):
+        raise ValueError("saved collection is missing a 2-element string 'window'")
+    return (raw_window[0], raw_window[1])
+
+
+def _parse_trusted_authors(raw_trusted: object) -> set[str] | None:
+    """Validate saved trusted_authors (list of strings or None)."""
+    if raw_trusted is None:
+        return None
+    if isinstance(raw_trusted, list) and all(isinstance(a, str) for a in raw_trusted):
+        return set(raw_trusted)
+    raise ValueError("saved collection has invalid trusted_authors")
+
+
+def rescore_collection(
+    saved: object,
+    *,
+    bot: str | None = None,
+    trusted: set[str] | None = None,
+    use_saved_trusted: bool = True,
+    default_bot: str = "grug-tribe[bot]",
+) -> dict:
+    """Re-grade a saved loom_lanes collection dict offline without IO."""
+    if not isinstance(saved, dict):
+        raise ValueError("saved collection must be a JSON object")
+    repos = saved.get("repos")
+    if not isinstance(repos, list):
+        raise ValueError("saved collection is missing list 'repos'")
+    window = _parse_window(saved.get("window"))
+    measured = saved.get("measured")
+    if not isinstance(measured, str) or not measured:
+        raise ValueError("saved collection is missing string 'measured'")
+    saved_bot = saved.get("bot")
+    if bot is not None:
+        resolved_bot = bot
+    elif isinstance(saved_bot, str) and saved_bot:
+        resolved_bot = saved_bot
+    elif saved_bot is None:
+        resolved_bot = default_bot
+    else:
+        raise ValueError("saved collection has invalid 'bot'")
+    resolved_trusted = _parse_trusted_authors(saved.get("trusted_authors")) if use_saved_trusted else trusted
+    return publish(repos, window, resolved_bot, measured, resolved_trusted)
+
+
+def summary_diff(stored: dict, recomputed: dict) -> str:
+    """Return a unified diff between stored and recomputed summaries, or empty string if equal."""
+    if stored == recomputed:
+        return ""
+    stored_lines = json.dumps(stored, indent=2, sort_keys=True).splitlines(keepends=True)
+    recomputed_lines = json.dumps(recomputed, indent=2, sort_keys=True).splitlines(keepends=True)
+    return "".join(
+        difflib.unified_diff(stored_lines, recomputed_lines, fromfile="stored", tofile="recomputed")
+    )
+
+
+def verify_corpus(
+    *,
+    allow_unfrozen: bool = False,
+    manifest_path: Path | None = None,
+    repo_root: Path | None = None,
+) -> corpus_freeze.VerificationResult:
+    """Verify the frozen loom_lanes corpus sidecar unless `--allow-unfrozen` is set."""
+    return corpus_freeze.verify_corpus(
+        "loom_lanes",
+        manifest_path=manifest_path,
+        repo_root=repo_root,
+        allow_unfrozen=allow_unfrozen,
+    )
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(description="Score a saved loom_lanes collection offline.")
+    ap.add_argument(
+        "--input",
+        type=Path,
+        default=DEFAULT_FIXTURE,
+        help="Path to a collected loom_lanes JSON file (default: fixtures/collected.json).",
+    )
+    ap.add_argument("--bot", default=None, help="Override review bot login.")
+    ap.add_argument(
+        "--trusted-author",
+        dest="commenter_filter",
+        action="append",
+        default=None,
+        help="Count only ticket comments by this login; repeatable.",
+    )
+    ap.add_argument(
+        "--all-authors",
+        action="store_true",
+        default=False,
+        help="Disable trusted-author filtering.",
+    )
+    ap.add_argument("--out", type=Path, default=None, help="Optional JSON output path.")
+    ap.add_argument(
+        "--allow-unfrozen",
+        action="store_true",
+        default=False,
+        help="Allow running when suites/loom_lanes/corpus.sha256 is missing or drifted (records frozen=false).",
+    )
+    return ap
+
+
+def main(argv: list[str] | None = None) -> int:
+    """CLI entry point: verify corpus freeze, score a collection offline, and emit JSON."""
+    ap = _build_parser()
+    args = ap.parse_args(argv)
+    if args.commenter_filter and args.all_authors:
+        ap.error("cannot combine --trusted-author with --all-authors")
+    try:
+        verification = verify_corpus(allow_unfrozen=args.allow_unfrozen)
+    except (corpus_freeze.CorpusFreezeError, corpus_freeze.ManifestError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+    try:
+        saved = json.loads(args.input.read_text(encoding="utf-8"))
+        commenter_filter = set(args.commenter_filter) if args.commenter_filter else None
+        use_saved_trusted = not (args.commenter_filter or args.all_authors)
+        doc = rescore_collection(
+            saved,
+            bot=args.bot,
+            trusted=commenter_filter,
+            use_saved_trusted=use_saved_trusted,
+        )
+    except (OSError, json.JSONDecodeError, ValueError, KeyError, TypeError) as exc:
+        print(f"ERROR: failed to score {args.input}: {exc}", file=sys.stderr)
+        return 1
+    doc["frozen"] = verification.frozen
+    doc["corpus_freeze"] = verification.to_dict()
+    rendered = json.dumps(doc, indent=2) + "\n"
+    if args.out is not None:
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        args.out.write_text(rendered, encoding="utf-8")
+    else:
+        print(rendered, end="")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

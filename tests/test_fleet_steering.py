@@ -10,12 +10,12 @@ from __future__ import annotations
 
 import argparse
 import gc
-import http.client
 import json
 import logging
 import os
 import re
 import subprocess
+import sys
 import threading
 import time
 import warnings
@@ -31,12 +31,45 @@ import fs_engine
 import fs_grade
 import fs_paths
 import fs_runner
+import http_client
 import pytest
 
 HERE = Path(__file__).resolve().parent.parent
 SUITE = HERE / "suites" / "fleet_steering"
 CASES = SUITE / "cases"
 AT_GRUG = "\x40" + "grug"
+
+
+def test_static_runner_without_site_packages(tmp_path):
+    runner = [sys.executable, "-E", "-S", str(SUITE / "fs_runner.py")]
+    fingerprint = subprocess.run([*runner, "--fingerprint"], capture_output=True, text=True)
+    assert fingerprint.returncode == 0, fingerprint.stderr
+    assert fingerprint.stdout.strip() == fs_corpus.fingerprint(CASES)
+
+    # An empty root must reach the grader and fail the selected case.
+    check = subprocess.run(
+        [
+            *runner,
+            "--root",
+            str(tmp_path),
+            "--check",
+            "--only",
+            "owner-write-hook",
+            "--min-cases",
+            "1",
+            "--no-baseline",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert check.returncode == 1
+    assert "0/1 cases pass" in check.stdout
+    assert "FAIL owner-write-hook" in check.stderr
+
+
+def test_live_timeout_matches_engine_default():
+    assert fs_runner.parse_args([]).engine_timeout == fs_engine.DEFAULT_TIMEOUT == 120
+    assert fs_runner.parse_args(["--engine-timeout", "9"]).engine_timeout == 9
 
 
 def _file(root: str, path: str, text: str) -> fs_grade.File:
@@ -638,7 +671,7 @@ def test_http_connection_pool_validates_urls():
             pool.post("file:///tmp/canary.json", {}, {}, timeout=5)
         with pytest.raises(ValueError, match="must include a hostname"):
             pool.post("http:///v1/chat/completions", {}, {}, timeout=5)
-        assert len(pool._all_conns) == 0
+        assert pool.is_closed is False
 
 
 def test_http_connection_pool_evicts_on_connection_close():
@@ -658,38 +691,32 @@ def test_http_connection_pool_evicts_on_connection_close():
             assert server.accepted_connections == 2
 
 
-def test_http_connection_pool_evicts_on_non_2xx():
+def test_http_connection_pool_handles_non_2xx_and_stays_usable():
     def handler(prompt: str, _req_num: int):
         if prompt == "fail-me":
             return 502, {"error": "bad gateway"}, False, False
         return 200, _reply_body("ok"), False, False
 
-    with _mock_keepalive_server(handler) as (server, url):
+    with _mock_keepalive_server(handler) as (_server, url):
         with fs_engine.HttpConnectionPool() as pool:
-            with pytest.raises(http.client.HTTPException, match="HTTP 502"):
+            with pytest.raises(http_client.HTTPStatusError, match="HTTP 502"):
                 fs_engine.complete(url, "m", [{"role": "user", "content": "fail-me"}], transport=pool.post)
-            assert server.accepted_connections == 1
-            assert len(pool._all_conns) == 0
             reply = fs_engine.complete(url, "m", [{"role": "user", "content": "ok"}], transport=pool.post)
             assert reply == "ok"
-            assert server.accepted_connections == 2
 
 
-def test_http_connection_pool_evicts_on_malformed_json():
+def test_http_connection_pool_handles_malformed_json_and_stays_usable():
     def handler(prompt: str, _req_num: int):
         if prompt == "bad-json":
             return 200, b"{not-json", False, False
         return 200, _reply_body("ok"), False, False
 
-    with _mock_keepalive_server(handler) as (server, url):
+    with _mock_keepalive_server(handler) as (_server, url):
         with fs_engine.HttpConnectionPool() as pool:
             with pytest.raises(json.JSONDecodeError):
                 fs_engine.complete(url, "m", [{"role": "user", "content": "bad-json"}], transport=pool.post)
-            assert server.accepted_connections == 1
-            assert len(pool._all_conns) == 0
             reply = fs_engine.complete(url, "m", [{"role": "user", "content": "ok"}], transport=pool.post)
             assert reply == "ok"
-            assert server.accepted_connections == 2
 
 
 def test_http_connection_pool_closes_all_connections_cleanly_on_exit():
@@ -709,9 +736,9 @@ def test_http_connection_pool_closes_all_connections_cleanly_on_exit():
             with pytest.raises(RuntimeError, match="boom"):
                 with pool:
                     pool.post(url, {"messages": [{"role": "user", "content": "x"}]}, {}, timeout=5)
-                    assert len(pool._all_conns) == 1
+                    assert pool.is_closed is False
                     raise RuntimeError("boom")
-            assert len(pool._all_conns) == 0
+            assert pool.is_closed is True
         gc.collect()
 
     resource_warnings = [w for w in caught if issubclass(w.category, ResourceWarning)]
@@ -721,30 +748,23 @@ def test_http_connection_pool_closes_all_connections_cleanly_on_exit():
 def test_http_connection_pool_logs_close_errors_at_debug(caplog):
     closed: list[str] = []
 
-    class _FlakyConn:
-        def __init__(self, name: str, fail: bool) -> None:
-            self.name = name
-            self.fail = fail
+    class _FlakyClient:
+        is_closed = False
 
         def close(self) -> None:
-            closed.append(self.name)
-            if self.fail:
-                raise OSError("socket already closed")
+            closed.append("client")
+            raise OSError("socket already closed")
 
     pool = fs_engine.HttpConnectionPool()
-    evict_conn = _FlakyConn("evict", fail=True)
-    bad_conn = _FlakyConn("bad", fail=True)
-    good_conn = _FlakyConn("good", fail=False)
-    conns: dict[fs_engine._PoolKey, object] = {("http", "127.0.0.1", 80, 5): evict_conn}
-    pool._all_conns.update([evict_conn, bad_conn, good_conn])  # type: ignore[arg-type]
+    pool.close()
+    pool._client = _FlakyClient()  # type: ignore[assignment]
 
-    with caplog.at_level(logging.DEBUG, logger=fs_engine.__name__):
-        pool._evict(conns, ("http", "127.0.0.1", 80, 5), evict_conn)  # type: ignore[arg-type]
+    with caplog.at_level(logging.DEBUG, logger=http_client.__name__):
         pool.close()
 
-    assert set(closed) == {"evict", "bad", "good"}
-    assert len(caplog.records) == 2
-    assert all("ignoring error closing pooled HTTP connection" in r.message for r in caplog.records)
+    assert closed == ["client"]
+    assert len(caplog.records) == 1
+    assert "ignoring error closing pooled HTTP client" in caplog.records[0].message
 
 
 def _unique_globs(cases: list[dict]) -> set[str]:
@@ -1245,3 +1265,264 @@ def test_readme_documents_fs_runner_cli_flags(monkeypatch):
     # Guard against false passes: removing a tracked flag must be detected.
     without_min_cases = re.sub(r"(?<![\w-])--min-cases(?![\w-])", "--removed", readme)
     assert "--min-cases" in _missing_runner_cli_docs(without_min_cases, flags)
+
+
+def test_run_live_checkpoint_writes_resumes_and_preserves_order_and_verdicts(tmp_path):
+    """Verify --checkpoint persists completed live cases, skips them on resume, and retries engine errors."""
+    cases = _synthetic_live_cases(4)
+    index = _index(_file("fleet", "RULES.md", "rule\n"))
+    ckpt_path = tmp_path / "fleet.checkpoint.jsonl"
+    seen_first: list[str] = []
+
+    def handler_first(prompt: str, _req_num: int):
+        seen_first.append(prompt)
+        if prompt == "prompt-02":
+            return 503, {"error": "overloaded"}, False, False
+        return 200, _reply_body(prompt.replace("prompt-", "answer-")), False, False
+
+    with _mock_keepalive_server(handler_first) as (_srv, url):
+        args = fs_runner.parse_args(
+            ["--engine-url", url, "--engine-model", "m", "--jobs", "2", "--checkpoint", str(ckpt_path)]
+        )
+        first_live = fs_runner.run_live(cases, index, args)
+
+    assert len(seen_first) == 4
+    assert first_live["case-02"][0].kind == "engine"
+    assert first_live["case-02"][0].ok is False
+    assert ckpt_path.exists()
+
+    seen_resume: list[str] = []
+
+    def handler_resume(prompt: str, _req_num: int):
+        seen_resume.append(prompt)
+        return 200, _reply_body(prompt.replace("prompt-", "answer-")), False, False
+
+    with _mock_keepalive_server(handler_resume) as (_srv, resume_url):
+        # Reuse the exact URL recorded in checkpoint metadata via a direct transport patch.
+        resume_args = fs_runner.parse_args(
+            ["--engine-url", url, "--engine-model", "m", "--jobs", "2", "--checkpoint", str(ckpt_path)]
+        )
+        with fs_engine.HttpConnectionPool() as pool:
+            orig_complete = fs_engine.complete
+
+            def redirected_complete(_u, model, messages, *, key=None, timeout=120, transport=None):
+                return orig_complete(
+                    resume_url, model, messages, key=key, timeout=timeout, transport=pool.post
+                )
+
+            mp = pytest.MonkeyPatch()
+            mp.setattr(fs_engine, "complete", redirected_complete)
+            try:
+                resumed_live = fs_runner.run_live(cases, index, resume_args)
+            finally:
+                mp.undo()
+
+    assert seen_resume == ["prompt-02"]
+    assert list(resumed_live.keys()) == [c["id"] for c in cases]
+    assert all(check.ok for checks in resumed_live.values() for check in checks)
+
+
+def test_run_live_checkpoint_metadata_mismatch_and_truncated_tail(tmp_path):
+    """Verify CheckpointError on metadata mismatch and crash-safe truncated-tail recovery."""
+    import checkpoint as checkpoint_mod
+
+    cases = _synthetic_live_cases(3)
+    index = _index(_file("fleet", "RULES.md", "rule\n"))
+    ckpt_path = tmp_path / "fleet.checkpoint.jsonl"
+    calls: list[str] = []
+
+    def handler(prompt: str, _req_num: int):
+        calls.append(prompt)
+        return 200, _reply_body(prompt.replace("prompt-", "answer-")), False, False
+
+    with _mock_keepalive_server(handler) as (_srv, url):
+        args = fs_runner.parse_args(
+            ["--engine-url", url, "--engine-model", "model-a", "--jobs", "1", "--checkpoint", str(ckpt_path)]
+        )
+        fs_runner.run_live(cases, index, args)
+        assert len(calls) == 3
+
+        bad_args = fs_runner.parse_args(
+            ["--engine-url", url, "--engine-model", "model-b", "--jobs", "1", "--checkpoint", str(ckpt_path)]
+        )
+        with pytest.raises(checkpoint_mod.CheckpointError, match="metadata mismatch"):
+            fs_runner.run_live(cases, index, bad_args)
+
+        # Drop the final item and append a truncated JSON tail to simulate a mid-write crash.
+        lines = ckpt_path.read_text(encoding="utf-8").splitlines()
+        ckpt_path.write_text("\n".join(lines[:-1]) + '\n{"type":"item","key":"case-02"', encoding="utf-8")
+
+        calls.clear()
+        resumed = fs_runner.run_live(cases, index, args)
+        assert calls == ["prompt-02"]
+        assert list(resumed.keys()) == [c["id"] for c in cases]
+        assert all(check.ok for checks in resumed.values() for check in checks)
+
+
+def _valid_static_case() -> dict:
+    return {
+        "id": "synthetic-case",
+        "title": "Synthetic case",
+        "prompt": "Synthetic prompt.",
+        "source": {"note": "A synthetic incident.", "ref": "quadseven/assay#1"},
+        "checks": [{"kind": "exists", "path": "RULES.md"}],
+    }
+
+
+@pytest.mark.parametrize(
+    ("patch", "message"),
+    [
+        ({"id": "Bad_ID"}, "lowercase kebab-case"),
+        ({"id": 123}, "lowercase kebab-case"),
+        ({"checks": []}, "non-empty list"),
+        ({"checks": [{"kind": "bogus"}]}, "unknown kind"),
+        ({"checks": [{"kind": "any_of", "any_of": []}]}, "non-empty list"),
+        ({"checks": [{"kind": "exists"}]}, "exists needs a path"),
+        ({"checks": [{"kind": "order", "path": "RULES.md", "patterns": ["only-one"]}]}, "two or more"),
+        ({"checks": [{"kind": "order", "path": "RULES.md", "patterns": ["ok", "("]}]}, "bad pattern"),
+        ({"checks": [{"kind": "require", "path": "RULES.md", "pattern": ""}]}, "needs a pattern"),
+        ({"checks": [{"kind": "require", "path": "RULES.md", "pattern": "["}]}, "bad pattern"),
+        ({"source": "not-a-dict"}, "must be an object"),
+        ({"source": {"note": "x", "ref": "not-a-ref"}}, "source.ref"),
+        ({"source": {"ref": "quadseven/assay#1"}}, "needs a note"),
+        ({"answer": {"require": ["("]}}, "bad pattern"),
+        ({"answer": {"forbid": [""]}}, "non-empty regex"),
+    ],
+)
+def test_fs_corpus_validate_helpers_reject_malformed_cases(patch, message):
+    case = {**_valid_static_case(), **patch}
+    with pytest.raises(fs_corpus.CorpusError, match=message):
+        fs_corpus.validate(case)
+
+
+def test_fs_corpus_shared_case_id_and_pattern_helpers():
+    assert fs_corpus.validate_case_id("bot-identity") == "bot-identity"
+    fs_corpus.compile_pattern("bot-identity", r"gh\s+auth")
+    with pytest.raises(fs_corpus.CorpusError, match="non-empty regex"):
+        fs_corpus.compile_pattern("bot-identity", None)
+
+
+def test_fs_runner_main_helpers_cover_fingerprint_list_only_unfrozen_and_outputs(tmp_path, capsys):
+    cases_dir = tmp_path / "cases"
+    cases_dir.mkdir()
+    case = _valid_static_case()
+    (cases_dir / f"{case['id']}.json").write_text(json.dumps(case), encoding="utf-8")
+    sidecar = tmp_path / "corpus.sha256"
+
+    # --fingerprint prints the digest and exits 0.
+    assert fs_runner.main(["--cases", str(cases_dir), "--fingerprint"]) == 0
+    digest = capsys.readouterr().out.strip()
+    assert digest == fs_corpus.fingerprint(cases_dir)
+
+    # Mismatched sidecar fails with exit 2 unless --allow-unfrozen or --update-corpus.
+    sidecar.write_text("0" * 64 + "\n", encoding="utf-8")
+    assert fs_runner.main(["--cases", str(cases_dir), "--min-cases", "1"]) == 2
+    assert "corpus.sha256 does not match" in capsys.readouterr().err
+
+    # --update-corpus without --root records the fingerprint and exits 0.
+    assert fs_runner.main(["--cases", str(cases_dir), "--min-cases", "1", "--update-corpus"]) == 0
+    assert sidecar.read_text(encoding="utf-8").strip() == digest
+    assert "recorded corpus fingerprint" in capsys.readouterr().out
+
+    # --list prints matching cases and exits 0; unknown --only exits 2.
+    assert fs_runner.main(["--cases", str(cases_dir), "--list"]) == 0
+    assert "synthetic-case: Synthetic case" in capsys.readouterr().out
+    assert fs_runner.main(["--cases", str(cases_dir), "--only", "missing-id"]) == 2
+    assert "unknown case ids" in capsys.readouterr().err
+
+    # Missing --root without --update-corpus exits 2.
+    assert fs_runner.main(["--cases", str(cases_dir), "--min-cases", "1"]) == 2
+    assert "at least one --root is required" in capsys.readouterr().err
+
+    # Full run with --out and --md writes both artifacts and exits 0.
+    root = tmp_path / "fleet"
+    root.mkdir()
+    (root / "RULES.md").write_text("rule\n", encoding="utf-8")
+    out_json = tmp_path / "artifacts" / "out.json"
+    out_md = tmp_path / "artifacts" / "out.md"
+    code = fs_runner.main(
+        [
+            "--cases",
+            str(cases_dir),
+            "--root",
+            str(root),
+            "--no-baseline",
+            "--min-cases",
+            "1",
+            "--check",
+            "--out",
+            str(out_json),
+            "--md",
+            str(out_md),
+        ]
+    )
+    assert code == 0
+    payload = json.loads(out_json.read_text(encoding="utf-8"))
+    assert payload["pass_rate"] == 1.0
+    assert payload["frozen"] is True
+    assert payload["provenance"]["runner_params"]["frozen"] is True
+    assert payload["cases"][0]["id"] == "synthetic-case"
+    assert "1/1 cases pass" in out_md.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    ("sidecar_mode", "expected_err"),
+    [
+        ("missing", "cannot read corpus sidecar"),
+        ("empty", "empty file"),
+        ("whitespace", "empty file"),
+        ("malformed", "expected 64-char lowercase hex digest"),
+        ("unreadable", "cannot read corpus sidecar"),
+        ("mismatched", "corpus.sha256 does not match"),
+    ],
+)
+def test_fs_runner_fails_closed_on_bad_sidecar_and_records_unfrozen_opt_out(
+    tmp_path, capsys, sidecar_mode, expected_err
+):
+    """Missing, empty, unreadable, malformed, or mismatched corpus.sha256 fails closed unless --allow-unfrozen."""
+    cases_dir = tmp_path / "cases"
+    cases_dir.mkdir()
+    case = _valid_static_case()
+    (cases_dir / f"{case['id']}.json").write_text(json.dumps(case), encoding="utf-8")
+    sidecar = tmp_path / "corpus.sha256"
+
+    if sidecar_mode == "empty":
+        sidecar.write_text("", encoding="utf-8")
+    elif sidecar_mode == "whitespace":
+        sidecar.write_text("   \n\t\n", encoding="utf-8")
+    elif sidecar_mode == "malformed":
+        sidecar.write_text("not-a-valid-sha256\n", encoding="utf-8")
+    elif sidecar_mode == "unreadable":
+        sidecar.mkdir()
+    elif sidecar_mode == "mismatched":
+        sidecar.write_text("0" * 64 + "\n", encoding="utf-8")
+
+    root = tmp_path / "fleet"
+    root.mkdir()
+    (root / "RULES.md").write_text("rule\n", encoding="utf-8")
+    out_json = tmp_path / "out.json"
+    base_argv = [
+        "--cases",
+        str(cases_dir),
+        "--root",
+        str(root),
+        "--no-baseline",
+        "--min-cases",
+        "1",
+        "--out",
+        str(out_json),
+    ]
+
+    assert fs_runner.main(base_argv) == 2
+    err = capsys.readouterr().err
+    assert expected_err in err
+    assert "corpus.sha256" in err
+    assert "--allow-unfrozen" in err
+    assert not out_json.exists()
+
+    assert fs_runner.main([*base_argv, "--allow-unfrozen"]) == 0
+    capsys.readouterr()
+    payload = json.loads(out_json.read_text(encoding="utf-8"))
+    assert payload["frozen"] is False
+    assert payload["provenance"]["runner_params"]["frozen"] is False
+    assert payload["provenance"]["corpus_sha256"] == fs_corpus.fingerprint(cases_dir)

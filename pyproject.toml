@@ -13,8 +13,8 @@ dependencies = [
     # DuckDB reads the NutriBench and Open Food Facts parquet files directly.
     # Only `.execute(...).fetchall()` is used, so no pandas/pyarrow is needed.
     "duckdb>=1.1",
-    # Cloud runners speak OpenAI-compatible HTTP. Local Ollama calls go
-    # through stdlib urllib, so httpx is only on the cloud path.
+    # Shared HTTP transport across evaluation suites (cloud, local Ollama,
+    # Open Food Facts, and OpenAI-compatible endpoints) via tools/http_client.py.
     "httpx>=0.27",
     # spark_serving's vision probe GENERATES its red test image rather than
     # committing one. A hand-written PNG here previously produced "Failed to
@@ -31,6 +31,7 @@ llmobs = ["ddtrace>=4.15.6"]
 [dependency-groups]
 dev = [
     "pytest>=8.0",
+    "pytest-xdist>=3.6",
     "ruff==0.15.10",
 ]
 
@@ -42,7 +43,7 @@ dev = [
 # than the modules being repackaged.
 pythonpath = ["suites/nutrition", "suites/nutrition/scripts", "suites/spark_serving", "suites/agentic_coding", "suites/review_quality", "suites/persona_chat", "suites/loom_lanes", "suites/lane_review", "suites/loom_gates", "suites/pr_review", "suites/fleet_steering", "tools"]
 testpaths = ["tests"]
-addopts = "-q"
+addopts = "-q -n auto --dist worksteal"
 markers = ["integration: subprocess, socket, or sandbox integration tests"]
 
 [tool.ruff]
@@ -50,8 +51,15 @@ line-length = 110
 target-version = "py311"
 
 [tool.ruff.lint]
-select = ["E", "F", "I", "UP", "B"]
+select = ["E", "F", "I", "UP", "B", "C901"]
 ignore = ["E501"]
+
+[tool.ruff.lint.mccabe]
+max-complexity = 10
+
+[tool.ruff.lint.per-file-ignores]
+# Out of scope for this change; tracked for a dedicated review_quality cleanup.
+"suites/review_quality/rq_plants_v2.py" = ["C901"]
 
 [tool.uv]
 package = false

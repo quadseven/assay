@@ -54,6 +54,36 @@ def _num(v) -> str:
     return "--" if v is None else str(v)
 
 
+def _merged_cell(r: dict) -> str:
+    """Format the merged-no-fix cell using the linked-merge denominator."""
+    merged = r["merged"]
+    linked = r.get("merged_with_ticket", merged)
+    unlinked = r.get("merged_unlinked", merged - linked)
+    cell = f"{r['merged_no_fix']}/{linked}"
+    if unlinked > 0:
+        cell += f" ({unlinked} unlinked)"
+    return cell
+
+
+def _format_dropped_cross_repo_note(dropped: dict | None) -> str | None:
+    """Return a count-only omission note when cross-repo tickets were dropped."""
+    if not isinstance(dropped, dict):
+        return None
+    total = int(dropped.get("total") or 0)
+    if total <= 0:
+        return None
+    parts = [
+        f"{reason} {int(dropped.get(reason) or 0)}"
+        for reason in ("unallowlisted", "visibility_failed", "fetch_failed")
+        if int(dropped.get(reason) or 0) > 0
+    ]
+    detail = f" ({', '.join(parts)})" if parts else ""
+    return (
+        f"Note: {total} cross-repo ticket(s) were omitted during collection{detail}; "
+        "unlinked merges are excluded from fix-round rates."
+    )
+
+
 def render_loom_lanes(t: dict) -> str:
     """The Loom lanes table. A lane that took no ticket in the window has no
     row; a blank cell is a rate with nothing to divide by."""
@@ -82,9 +112,13 @@ def render_loom_lanes(t: dict) -> str:
             )
             lines.append(
                 f"| {r['lane']} | `{r['model']}` | {r['tickets_taken']} | {r['prs_opened']} "
-                f"| {r['merged_no_fix']}/{r['merged']} | {_num(r['fix_rounds_per_merged'])} | {fails} "
+                f"| {_merged_cell(r)} | {_num(r['fix_rounds_per_merged'])} | {fails} "
                 f"| {_num(r['median_minutes_claim_to_pr'])} | {findings} |"
             )
+    omission_note = _format_dropped_cross_repo_note(t.get("dropped_cross_repo_tickets"))
+    if omission_note:
+        lines.append("")
+        lines.append(omission_note)
     lines.append("")
     lines.append(f"- **{t['table']}** -- {t['note']}. {t['caveat']}")
     return "\n".join(lines)
@@ -93,16 +127,34 @@ def render_loom_lanes(t: dict) -> str:
 TABLE_RENDERERS = {"loom_lanes": render_loom_lanes}
 
 
-def render(suites: list[dict]) -> str:
-    """Models down, suites across. A model absent from a suite gets `--`, which
-    the legend defines as NOT RUN -- never as a poor result. A reader supplies
-    the harsher reading for free, so it has to be stated."""
+def _validate_unique_columns(suites: list[dict]) -> list[str]:
+    """Return column names across suites, raising ValueError on duplicates."""
     cols = [s["column"] for s in suites]
     seen_cols: set[str] = set()
     for col in cols:
         if col in seen_cols:
             raise ValueError(f"duplicate scoreboard column: {col!r}")
         seen_cols.add(col)
+    return cols
+
+
+def _format_measurement_cell(measurement: dict) -> str:
+    """Format one scoreboard table cell, rendering void runs without a number."""
+    # A run that measured the server or the harness instead of the
+    # model is VOID: its reason is the cell, and the number it
+    # produced is never rendered. Two rows shipped as 0/6 and 3/6
+    # with the truth only in a caveat the README does not show, and
+    # a reader compares numbers, not caveats.
+    if measurement.get("void"):
+        return f"void: {measurement['void']}"
+    return measurement["value"] + (f", {measurement['detail']}" if measurement.get("detail") else "")
+
+
+def render(suites: list[dict]) -> str:
+    """Models down, suites across. A model absent from a suite gets `--`, which
+    the legend defines as NOT RUN -- never as a poor result. A reader supplies
+    the harsher reading for free, so it has to be stated."""
+    cols = _validate_unique_columns(suites)
     # Keyed on the MODEL alone, never on (model, where). The same model reached
     # by two access paths -- vLLM directly and vLLM through the Anthropic
     # bridge -- is one model, and keying on both split it into two rows that
@@ -123,16 +175,7 @@ def render(suites: list[dict]) -> str:
                         f"(measured {measured!r} does not supersede {prev!r})"
                     )
             seen_models[model] = measured
-            # A run that measured the server or the harness instead of the
-            # model is VOID: its reason is the cell, and the number it
-            # produced is never rendered. Two rows shipped as 0/6 and 3/6
-            # with the truth only in a caveat the README does not show, and
-            # a reader compares numbers, not caveats.
-            if m.get("void"):
-                cell = f"void: {m['void']}"
-            else:
-                cell = m["value"] + (f", {m['detail']}" if m.get("detail") else "")
-            by_model.setdefault(model, {})[col] = cell
+            by_model.setdefault(model, {})[col] = _format_measurement_cell(m)
             # Shortest wins: a longer `where` is the same host plus how it was
             # reached, which belongs in the suite's own results, not here.
             if model not in where_of or len(m["where"]) < len(where_of[model]):

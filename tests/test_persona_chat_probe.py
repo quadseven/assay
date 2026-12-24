@@ -11,6 +11,8 @@ import importlib.util
 import io
 import json
 import re
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -308,6 +310,8 @@ class TestHttpxPoolingAndCliFlags(unittest.TestCase):
                 "messages": [{"role": "user", "content": "hi"}],
                 "max_tokens": 200,
                 "stream": False,
+                "temperature": 0.0,
+                "seed": 0,
             },
             timeout=12.5,
         )
@@ -495,6 +499,67 @@ class TestHttpxPoolingAndCliFlags(unittest.TestCase):
         with self.assertRaises(ValueError):
             probe._resolve_prompts([])
 
+    def test_workers_runs_prompts_concurrently_bounded_and_preserves_canonical_order(self):
+        """Verify --workers bounds concurrency and keeps canonical prompt order and verdicts."""
+        active = 0
+        peak = 0
+        lock = threading.Lock()
+        barrier = threading.Barrier(2)
+        delays = {
+            "Cold night": 0.06,
+            "bandits": 0.04,
+            "three silver": 0.02,
+            "Tell me about this pass": 0.0,
+        }
+
+        def fake_ask(url, model, prompt, *, timeout=180.0, max_tokens=400, client=None):
+            nonlocal active, peak
+            with lock:
+                active += 1
+                peak = max(peak, active)
+            try:
+                if "Cold night" in prompt or "bandits" in prompt:
+                    barrier.wait(timeout=2.0)
+                for key, delay in delays.items():
+                    if key in prompt:
+                        time.sleep(delay)
+                        break
+                if "bandits" in prompt:
+                    raise httpx.ConnectError("connection refused")
+                if "three silver" in prompt:
+                    return "", 0.2, {"finish_reason": "stop"}
+                return "Cold enough. Keep moving.", 0.3, {"finish_reason": "stop"}
+            finally:
+                with lock:
+                    active -= 1
+
+        rc, report = self._run_main(fake_ask, ["--workers", "2"])
+        self.assertEqual(rc, 1)
+        self.assertEqual(peak, 2)
+        self.assertEqual(
+            [p["name"] for p in report["prompts"]],
+            ["greeting", "refusal_bait", "reasoning_bait", "essay_bait"],
+        )
+        self.assertIs(report["prompts"][0]["qualifies"], True)
+        self.assertIsNone(report["prompts"][1]["qualifies"])
+        self.assertIn("ConnectError", report["prompts"][1]["error"])
+        self.assertIs(report["prompts"][2]["qualifies"], False)
+        self.assertIs(report["prompts"][3]["qualifies"], True)
+        self.assertEqual(report["summary"]["qualify"], "2/3")
+        self.assertEqual(report["summary"]["errors"], 1)
+        self.assertIs(report["summary"]["qualifies"], False)
+
+    def test_workers_rejects_non_positive_values(self):
+        """Verify --workers < 1 is rejected by CLI argument validation."""
+        for bad in ("0", "-2"):
+            with self.subTest(workers=bad):
+                stderr = io.StringIO()
+                with contextlib.redirect_stderr(stderr):
+                    with self.assertRaises(SystemExit) as ctx:
+                        probe.main(["--url", "http://example.invalid", "--model", "m", "--workers", bad])
+                self.assertNotEqual(ctx.exception.code, 0)
+                self.assertIn("--workers", stderr.getvalue())
+
 
 class TestDocsAndDocstringParity(unittest.TestCase):
     _ROOT = Path(__file__).resolve().parents[1]
@@ -550,6 +615,126 @@ class TestDocsAndDocstringParity(unittest.TestCase):
         for flag in sorted(self._probe_cli_flags()):
             with self.subTest(flag=flag):
                 self.assertIn(flag, config_section)
+
+
+class TestCheckpointResume(unittest.TestCase):
+    def _run_main(self, fake_ask, extra_args: list[str]) -> tuple[int, dict]:
+        buf = io.StringIO()
+        argv = ["--url", "http://example.invalid", "--model", "test-model", *extra_args]
+        with mock.patch.object(probe, "ask", side_effect=fake_ask):
+            with contextlib.redirect_stdout(buf):
+                rc = probe.main(argv)
+        return rc, json.loads(buf.getvalue())
+
+    def test_checkpoint_writes_resumes_and_retries_transport_errors_with_workers(self):
+        """Verify --checkpoint persists completed prompts, skips them on resume, and retries errors."""
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ckpt = Path(tmp) / "persona.checkpoint.jsonl"
+            first_seen: list[str] = []
+
+            def fake_first(url, model, prompt, *, timeout=180.0, max_tokens=400, client=None):
+                first_seen.append(prompt)
+                if "bandits" in prompt:
+                    raise httpx.ConnectError("connection refused")
+                return "Cold enough. Keep moving.", 0.25, {"finish_reason": "stop"}
+
+            rc1, report1 = self._run_main(fake_first, ["--workers", "2", "--checkpoint", str(ckpt)])
+            self.assertEqual(rc1, 1)
+            self.assertEqual(len(first_seen), 4)
+            self.assertEqual(report1["summary"]["errors"], 1)
+
+            resume_seen: list[str] = []
+
+            def fake_resume(url, model, prompt, *, timeout=180.0, max_tokens=400, client=None):
+                resume_seen.append(prompt)
+                return "Cold enough. Keep moving.", 0.3, {"finish_reason": "stop"}
+
+            rc2, report2 = self._run_main(fake_resume, ["--workers", "2", "--checkpoint", str(ckpt)])
+            self.assertEqual(rc2, 0)
+            self.assertEqual(len(resume_seen), 1)
+            self.assertIn("bandits", resume_seen[0])
+            self.assertEqual(
+                [p["name"] for p in report2["prompts"]],
+                ["greeting", "refusal_bait", "reasoning_bait", "essay_bait"],
+            )
+            self.assertEqual(report2["summary"]["qualify"], "4/4")
+            self.assertIs(report2["summary"]["qualifies"], True)
+
+    def test_checkpoint_preserves_fail_fast_semantics(self):
+        """Verify --checkpoint with --fail-fast skips cached passing prompts and stops on failure."""
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ckpt = Path(tmp) / "ff.checkpoint.jsonl"
+            first_calls = 0
+
+            def fake_first(url, model, prompt, *, timeout=180.0, max_tokens=400, client=None):
+                nonlocal first_calls
+                first_calls += 1
+                if first_calls == 1:
+                    return "Cold enough. Keep moving.", 0.2, {"finish_reason": "stop"}
+                raise httpx.ConnectError("connection refused")
+
+            rc1, report1 = self._run_main(fake_first, ["--fail-fast", "--checkpoint", str(ckpt)])
+            self.assertEqual(rc1, 1)
+            self.assertEqual(first_calls, 2)
+            self.assertIs(report1["summary"]["aborted_early"], True)
+
+            resume_calls = 0
+
+            def fake_resume(url, model, prompt, *, timeout=180.0, max_tokens=400, client=None):
+                nonlocal resume_calls
+                resume_calls += 1
+                return "", 0.1, {"finish_reason": "stop"}
+
+            rc2, report2 = self._run_main(fake_resume, ["--fail-fast", "--checkpoint", str(ckpt)])
+            self.assertEqual(rc2, 0)
+            self.assertEqual(resume_calls, 1)
+            self.assertEqual([p["name"] for p in report2["prompts"]], ["greeting", "refusal_bait"])
+            self.assertIs(report2["summary"]["aborted_early"], True)
+            self.assertEqual(report2["summary"]["qualify"], "1/2")
+
+    def test_checkpoint_metadata_mismatch_and_truncated_tail(self):
+        """Verify CheckpointError on metadata mismatch and crash-safe truncated-tail recovery."""
+        import tempfile
+
+        import checkpoint as checkpoint_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ckpt = Path(tmp) / "tail.checkpoint.jsonl"
+            calls: list[str] = []
+
+            def fake_ask(url, model, prompt, *, timeout=180.0, max_tokens=400, client=None):
+                calls.append(prompt)
+                return "Cold enough. Keep moving.", 0.2, {"finish_reason": "stop"}
+
+            rc, _ = self._run_main(fake_ask, ["--checkpoint", str(ckpt)])
+            self.assertEqual(rc, 0)
+            self.assertEqual(len(calls), 4)
+
+            with mock.patch.object(probe, "ask", side_effect=fake_ask):
+                with self.assertRaises(checkpoint_mod.CheckpointError):
+                    probe.main(
+                        [
+                            "--url",
+                            "http://example.invalid",
+                            "--model",
+                            "other-model",
+                            "--checkpoint",
+                            str(ckpt),
+                        ]
+                    )
+
+            lines = ckpt.read_text(encoding="utf-8").splitlines()
+            ckpt.write_text("\n".join(lines[:-1]) + '\n{"type":"item","key":"essay_bait"', encoding="utf-8")
+
+            calls.clear()
+            rc2, report2 = self._run_main(fake_ask, ["--checkpoint", str(ckpt)])
+            self.assertEqual(rc2, 0)
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(report2["summary"]["qualify"], "4/4")
 
 
 if __name__ == "__main__":

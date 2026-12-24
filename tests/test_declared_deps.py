@@ -125,19 +125,16 @@ def test_every_declared_dependency_is_actually_imported(declared):
     assert not unused, f"Declared in pyproject.toml but never imported: {sorted(unused)}"
 
 
-def test_scanner_sees_function_level_imports():
+def test_scanner_sees_function_level_imports(tmp_path):
     """Positive control for the scanner itself.
 
     A collector that only reads line-anchored top-level imports reports a
     clean tree for a file that lazily imports something undeclared inside a
     function. Prove this one does not.
     """
-    probe = _ROOT / "tests" / "_probe_lazy_import.py"
+    probe = tmp_path / "_probe_lazy_import.py"
     probe.write_text(
         "def f():\n    import some_undeclared_package\n    return some_undeclared_package\n",
         encoding="utf-8",
     )
-    try:
-        assert "some_undeclared_package" in _top_level_imports(probe)
-    finally:
-        probe.unlink()
+    assert "some_undeclared_package" in _top_level_imports(probe)

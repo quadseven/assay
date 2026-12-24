@@ -14,13 +14,19 @@ import json
 import os
 import re
 import subprocess
+import sys
 import tempfile
 import threading
 import time
 from collections.abc import Callable, Sequence
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, TypeVar
+
+_TOOLS_DIR = str(Path(__file__).resolve().parent)
+if _TOOLS_DIR not in sys.path:
+    sys.path.insert(0, _TOOLS_DIR)
+
+import exec_pool  # noqa: E402
 
 DEFAULT_WORKERS = 6
 DEFAULT_CACHE_DIR = Path(__file__).resolve().parent.parent / ".cache" / "github"
@@ -275,16 +281,7 @@ def map_bounded(
     max_workers: int = DEFAULT_WORKERS,
 ) -> list[R]:
     """Apply `fn` across `items` with a bounded ThreadPoolExecutor, preserving input order."""
-    if max_workers < 1:
-        raise ValueError("max_workers must be >= 1")
-    if not items:
-        return []
-    if max_workers == 1 or len(items) == 1:
-        return [fn(item) for item in items]
-    workers = min(max_workers, len(items))
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        futures = [pool.submit(fn, item) for item in items]
-        return [future.result() for future in futures]
+    return exec_pool.map_bounded(items, fn, max_workers=max_workers)
 
 
 class DiskCache:
@@ -292,8 +289,10 @@ class DiskCache:
 
     Keys are hashed with SHA-256 so repository names, paths, and identifiers
     never appear in cache filenames. Writes go to a temporary file in the same
-    directory and are promoted via `os.replace` so concurrent workers never
-    observe partially written entries.
+    directory and are promoted via `os.replace` for atomic visibility so
+    concurrent workers never observe partially written entries. Per-write
+    `os.fsync` is opt-in and off by default because the cache is reconstructible
+    and `read()` treats missing or corrupt entries as misses.
     """
 
     def __init__(self, cache_dir: Path = DEFAULT_CACHE_DIR) -> None:
@@ -313,15 +312,20 @@ class DiskCache:
         path = self.path_for(parts)
         try:
             raw = path.read_text(encoding="utf-8")
-        except OSError:
+        except (OSError, UnicodeDecodeError):
             return False, None
         try:
             return True, json.loads(raw)
         except json.JSONDecodeError:
             return False, None
 
-    def write(self, parts: Sequence[str | int], value: Any) -> Path:
-        """Atomically write `value` to disk using a temp file + `os.replace`."""
+    def write(self, parts: Sequence[str | int], value: Any, *, fsync: bool = False) -> Path:
+        """Atomically write `value` to disk using a temp file + `os.replace`.
+
+        `os.replace` provides atomic visibility without a per-write disk sync.
+        Pass `fsync=True` to flush and `os.fsync` the temp file before promotion
+        when durability across power loss is required.
+        """
         path = self.path_for(parts)
         path.parent.mkdir(parents=True, exist_ok=True)
         payload = json.dumps(value, ensure_ascii=True)
@@ -333,8 +337,9 @@ class DiskCache:
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
                 handle.write(payload)
-                handle.flush()
-                os.fsync(handle.fileno())
+                if fsync:
+                    handle.flush()
+                    os.fsync(handle.fileno())
             os.replace(tmp_name, path)
         except BaseException:
             try:

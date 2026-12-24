@@ -40,6 +40,7 @@ import tarfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+EXEC_POOL = HERE.parents[1] / "tools" / "exec_pool.py"
 sys.path.insert(0, str(HERE))
 
 import lg_corpus as corpus  # noqa: E402
@@ -141,6 +142,7 @@ def payload(cases: list[dict], checkouts: dict[str, Path], scanner_bytes: bytes 
             rel = path.relative_to(HERE)
             if path.is_file() and rel.parts[0] not in ("results", "cases") and "__pycache__" not in rel.parts:
                 _add_bytes(tar, f"harness/{rel}", path.read_bytes())
+        _add_bytes(tar, "harness/exec_pool.py", EXEC_POOL.read_bytes())
         _add_bytes(tar, "cases.json", json.dumps([corpus.materialize(c) for c in cases]).encode())
         for name, checkout in checkouts.items():
             _add_archive(tar, checkout, name, CHECKOUT_PATHS[name])
