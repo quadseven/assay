@@ -20,6 +20,19 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parent.parent
 
 
+REQUIRED_MEASUREMENT_FIELDS = ("model", "where", "value", "measured", "caveat")
+
+
+def _missing_measurement_fields(measurement: dict) -> list[str]:
+    """Return required field names missing or blank in a column-suite measurement."""
+    missing: list[str] = []
+    for key in REQUIRED_MEASUREMENT_FIELDS:
+        value = measurement.get(key)
+        if not isinstance(value, str) or not value.strip():
+            missing.append(key)
+    return missing
+
+
 def _load(f: Path) -> dict:
     """Read a published scoreboard, failing with its path when it is not JSON.
 
@@ -83,8 +96,28 @@ class TestMeasurementsAreReadable(unittest.TestCase):
         for f in self._files():
             for m in _load(f)["measurements"]:
                 with self.subTest(model=m.get("model")):
-                    for key in ("model", "where", "value", "measured"):
-                        self.assertTrue(str(m.get(key, "")).strip(), f"missing {key}")
+                    missing = _missing_measurement_fields(m)
+                    self.assertEqual(missing, [], f"missing or blank required field(s): {', '.join(missing)}")
+
+    def test_missing_or_blank_caveat_fails_validation(self):
+        base = {
+            "model": "model-a",
+            "where": "local, Ollama",
+            "value": "3/3",
+            "measured": "2026-09-02",
+        }
+        cases = [
+            ("omitted", dict(base)),
+            ("empty", {**base, "caveat": ""}),
+            ("whitespace", {**base, "caveat": "   \t\n"}),
+            ("none", {**base, "caveat": None}),
+        ]
+        for label, measurement in cases:
+            with self.subTest(case=label):
+                self.assertIn("caveat", _missing_measurement_fields(measurement))
+
+        valid = {**base, "caveat": "single node, warm decode"}
+        self.assertEqual(_missing_measurement_fields(valid), [])
 
     def test_a_void_run_never_publishes_the_number_it_produced(self):
         """Two rows shipped as 0/6 and 3/6 with 'not a measurement of the

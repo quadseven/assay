@@ -233,10 +233,10 @@ assay holds eval suites that measure language models, with every result publishe
 ## Layout
 
 - `suites/<name>/`: one suite per question: `agentic_coding`, `spark_serving`, `nutrition`, `persona_chat`, `loom_lanes`, `loom_gates`, `lane_review`, `review_quality`, `pr_review`, `fleet_steering`. `suites/README.md` gives the file shape and how to add a suite.
-- `tools/leakscan.py`: this repo's own leak scanner. `tools/scoreboard.py`: renders the README scoreboard.
+- `tools/`: shared repo utilities and opt-in suite primitives: `tools/leakscan.py` (public-repo leak scanner), `tools/scoreboard.py` (renders the README scoreboard), `tools/gh_client.py` (shared `gh` CLI runner with bounded concurrency, retries, and `.cache/github/` disk cache), `tools/http_client.py` (pooled `httpx` client and URL validation), `tools/exec_pool.py` (bounded worker pool), `tools/checkpoint.py` (JSONL run checkpointing and reply cache), `tools/corpus_hash.py`, `tools/corpus_freeze.py`, and `tools/corpus_manifest.json` (corpus hashing and freeze verification), `tools/provenance.py` (decoding controls and run provenance), `tools/fs_containment.py` (symlink-safe path containment), `tools/elder_verdict.py` (degraded review check-run classifier), and `tools/replay_digests.py` (compare-diff fetching and SHA-256 replay digest verification).
 - `tests/`: one test module per suite plus repo guards. Tests need no model server and no downloaded corpus.
 - `.loom/validation.conf`: the lane contract. `tests/test_validation_contract.py` keeps it equal to `.github/workflows/ci.yml`, so a change to one needs the other.
-- `suites/*/results/scoreboard.json`: curated measurements. Raw run JSON is gitignored, except `suites/loom_gates/results/*.json` and `suites/pr_review/results/20*.json`, which tests re-grade.
+- `suites/*/results/scoreboard.json`: curated measurements. Other raw run JSON is gitignored, except `suites/nutrition/results/nemotron-3-nano-*.json` (frozen default-model runs), `suites/loom_gates/results/*.json` (gate replay records, plus archived runs under `suites/loom_gates/results/archive/`), `suites/fleet_steering/results/*.json` (baseline run records), `suites/pr_review/results/20*.json` and `suites/pr_review/results/replays/` (re-graded run and replay records), and `suites/review_quality/results/chain.json` (derived reviewer chain).
 
 ## Commands
 

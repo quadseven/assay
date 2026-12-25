@@ -19,6 +19,8 @@ model for a real job who wants a measured answer instead of a vendor claim.
 
 ## Quick start
 
+Requires Python `>=3.11` and [uv](https://docs.astral.sh/uv/getting-started/installation/).
+
 ```sh
 git clone https://github.com/quadseven/assay
 cd assay
@@ -59,9 +61,11 @@ flowchart LR
 A suite owns its corpus, its runner and its grader. The runner sends each
 prompt or task to the model endpoint; the grader scores the answer. Curated
 measurements go into the suite's `results/scoreboard.json`, and
-`tools/scoreboard.py` is the only thing that writes the table below. Raw run
-archives are usually gitignored. The nutrition suite tracks the small raw
-runs that support its default-model row.
+`tools/scoreboard.py` is the only thing that writes the table below. Large raw
+run archives are gitignored; a few suites track small JSON records that tests
+re-grade or compare against (default-model runs in `nutrition`, gate and review
+records in `loom_gates`, `fleet_steering`, and `pr_review`, and the derived
+reviewer chain in `review_quality`).
 
 | Suite | What it asks |
 |---|---|
@@ -198,7 +202,7 @@ names what); the number it produced is not published.
 - **Agentic coding** -- qualify rate over the task corpus, then mean wall-clock per task
 - **Nutrition (mean MAPE)** -- lower is better; NutriBench macro extraction
 - **In-character chat** -- qualify rate over four persona prompts, then mean wall-clock per reply
-- **Serving contracts / decode** -- contracts held out of json_object, tool_calling, vision; then decode tok/s
+- **Serving contracts / decode** -- contracts held out of json_object, tool_calling, vision, context (historical /3 rows predate the context contract); then decode tok/s
 
 ### Loom lanes
 
@@ -310,8 +314,8 @@ Three findings worth more than the headline:
    Model family beat parameter count for this task.
 3. **A scratchpad beat both.** Forcing a `reasoning` field first in the JSON
    schema produced the best energy MAPE seen anywhere here (15.6%) -- on the
-   subset that fit in the token budget, which is why that number carries an
-   asterisk below.
+   subset that fit in the token budget (see
+   [What these numbers are not](#what-these-numbers-are-not) below).
 
 ### What these numbers are not
 
