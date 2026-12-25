@@ -373,3 +373,31 @@ def test_runner_labeled_comments_grades_and_renders_separate_section(tmp_path, m
     saved = json.loads(labeled_file.read_text(encoding="utf-8"))
     assert len(saved) == len(sample_labeled)
     assert all(r["status"] == "ok" and r["predicted"] == "acted_on" for r in saved)
+
+
+def test_runner_labeled_comments_transport_error_exits_1(tmp_path, monkeypatch):
+    """A transport error in the labeled slice alone fails the whole invocation."""
+    synth_case = rq_corpus.build_case("off_by_one", "10k")
+    rows, meta = rq_labeled_grade.load_verified_corpus()
+    out_dir = tmp_path / "labeled_error_out"
+
+    async def fake_call(_client, _key, _model, _extra, _prompt, system=rq_runner.SYSTEM):
+        if system == rq_runner.LABELED_SYSTEM:
+            # The shape call() returns for httpx.TransportError after its last attempt.
+            return {"failure": "error", "detail": "ConnectError", "seconds": 0.1}
+        return {"text": json.dumps({"findings": []}), "seconds": 0.1, "in_tok": 1, "out_tok": 1}
+
+    monkeypatch.setenv("OPENCODE_GO_API_KEY", "test-placeholder")
+    monkeypatch.setattr(rq_runner, "load_corpus", lambda _ver, _sizes: [synth_case])
+    monkeypatch.setattr(rq_labeled_grade, "load_verified_corpus", lambda: (rows[:1], meta))
+    monkeypatch.setattr(rq_runner, "call", fake_call)
+    argv = "rq_runner.py --models glm-5.2 --reps 1 --sizes 10k --max-plan-share 1.0 --labeled-comments"
+    monkeypatch.setattr(sys, "argv", [*argv.split(), "--out", str(out_dir)])
+
+    rc = rq_runner.main()
+    synth_rows = json.loads((out_dir / "rows.json").read_text(encoding="utf-8"))
+    labeled_rows = json.loads((out_dir / "labeled_rows.json").read_text(encoding="utf-8"))
+    assert [r["status"] for r in labeled_rows] == ["error"]
+    assert "error" not in [r["status"] for r in synth_rows]
+    # rq_runner.py's rule for the main run, applied to the labeled slice: any transport error is rc 1.
+    assert rc == 1
