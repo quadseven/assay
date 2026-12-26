@@ -257,14 +257,14 @@ python3 tools/leakscan.py .
 
 ## Checks
 
-The ruleset requires a PR, `test / check` and `Grug - Chief` (read them live with `gh api repos/quadseven/assay/rules/branches/main`). Also on each PR, and bound by the merge gate in the shared section above: `leak-scan`, `leak-scan / Scan diff and PR/issue text for private identifiers`, `Grug - Elder`, `Grug - Guard` and CodeQL.
+The ruleset requires a PR, `test / check`, `Grug - Chief` and `Grug - Elder` (read them live with `gh api repos/quadseven/assay/rules/branches/main`). Also on each PR, and bound by the merge gate in the shared section above: `leak-scan`, `leak-scan / Scan diff and PR/issue text for private identifiers`, `Grug - Guard` and CodeQL.
 
 ## Traps
 
 - On macOS, the sandbox tests in `tests/test_agentic_coding_runner.py` and `tests/test_agentic_coding_grading_box.py` can fail because the local sandbox differs from CI's: `test_the_agent_can_read_and_reach_only_its_box_and_the_models_inference_api` and `test_test_time_code_can_reach_neither_the_host_nor_the_model`. The symptom has been `sandbox-exec: execvp() ... Operation not permitted` and, on 2026-12-12, `'node-runs' not found ... node cannot start in the box`. Report them with the box error; the Ubuntu CI job is the verdict.
 - A new suite goes in `pythonpath` in `pyproject.toml`, because modules import by bare name.
 - `tests/test_declared_deps.py` fails when `pyproject.toml` and the imports drift apart.
-- `tools/leakscan.py` flags a bare issue ref of two or more digits in a tracked file. Write `assay#<n>` with the real number in code and docs.
+- `tools/leakscan.py` flags a bare issue ref of two or more digits in a tracked file. Write `assay#<n>` with the real number in code and docs. The shared scanner run by hand blocks that form unless you pass `--allow-repo-ref assay`; CI always allows it.
 - Corpus rows are third-party data: copy them verbatim, non-ASCII included.
 
 ## Deploy
@@ -334,8 +334,5 @@ The section `How work moves here` above is synced. These lines are where this re
 One line per trap that cost an agent a retry or a wrong turn: the trap, the symptom, the fix. Add a regression test or check where code can catch it.
 
 - `python3 tools/leakscan.py .` on a clone with no `tools/leakscan.local.txt`: it reports `CLEAN` and prints no `(loaded N local term(s))` line, so nicknames were never checked; say so in the PR, or run it where the terms file exists.
-- An eval case, fixture or doc that spells the review bot's at-handle so a rule can be tested against it: `check.leak-scan` fails with `[stray-mention]` (6 hits a run, 7 runs on assay#116 and assay#117, both replaced by assay#118), and `tools/leakscan.py` does not catch it; write the at-sign as `\x40` in a pattern, as `suites/fleet_steering/cases/bot-at-handle.json` does, or keep the handle in backticks, and run the shared scan before pushing: `f=$(mktemp) && gh api -H 'Accept: application/vnd.github.raw' repos/quadseven/infra-public/contents/.github/scripts/check_private_leaks.py > "$f" && python3 -I "$f" --diff origin/main...HEAD --allow-repo-ref assay --allow-repo-ref infra --allow-repo-ref infra-public --allow-repo-ref grug`.
-- The behaviour arm's stand-ins started with `/usr/bin/env python3`: on a Mac that resolves to an Apple stub which dies with `Bad CPU type in executable` inside the engine sandbox, so every `gh` call failed and every case read as a miss. The stand-ins now run `sys.executable`; `tests/test_fleet_steering_behave.py::test_stand_ins_run_the_runners_own_interpreter` pins it.
-- Judging a steering change with one sample per case, or by deleting one copy of a rule: the rule is stated in several files and a single run flips unrelated cases, so a deletion read as an improvement (14/21 on main, 16/21 without the rules). Run with the default `--samples 3` and build the head with `fs_behave.py knockout RULE`, which removes every copy.
+- `suites/fleet_steering/AGENTS.md` holds the traps of that suite.
 - A green branch can miss complexity failures when another change lands before a lint rule takes effect. After updating the base, run `uv run ruff check .` on the combined tree. See [the runner regression in assay#276](https://github.com/quadseven/assay/issues/276).
-- An eager HTTP import broke the static steering runner before grading began. After changing its imports, run `python3 -E -S suites/fleet_steering/fs_runner.py --fingerprint` to check startup without site packages. See [assay#280](https://github.com/quadseven/assay/issues/280).
