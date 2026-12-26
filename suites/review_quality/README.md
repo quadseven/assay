@@ -134,6 +134,11 @@ shape, the strata and the hashes; its labels are a placeholder pending
 maintainer labeling, and no reviewer should be graded against them as
 maintainer ground truth until a maintainer labels every row.
 
+`validate_corpus` refuses a row whose diff, comment, intent, or decline
+reason matches the repository leak scanner. Built-in patterns always run.
+Nickname terms run only when `tools/leakscan.local.txt` is present; a
+checkout without that file does not scan nicknames.
+
 `rq_labeled_grade.py` is the pure grading module for this slice: it parses
 reviewer verdicts (`acted_on` or `declined`) from model JSON output, computes
 overall accuracy, separate precision and recall (never collapsed into a single

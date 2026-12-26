@@ -8,7 +8,8 @@ The catalog contains 50 unique synthetic cases distributed evenly across all
 five change kinds (10 per kind, balanced between acted_on and declined), and
 row order is shuffled deterministically from a seed so the frozen slice is
 reproducible. Nothing here is taken from a real repository, so every row is
-public by design.
+public by design. validate_corpus also refuses a row whose published text
+matches the repository leak scanner.
 """
 
 from __future__ import annotations
@@ -16,8 +17,16 @@ from __future__ import annotations
 import hashlib
 import json
 import random
+import sys
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
+
+_TOOLS = str(Path(__file__).resolve().parents[2] / "tools")
+if _TOOLS not in sys.path:
+    sys.path.insert(0, _TOOLS)
+
+import leakscan  # noqa: E402
 
 SEED = 20261120
 SLICE_SIZE = 50
@@ -982,13 +991,48 @@ def _validate_triples(triples: dict[tuple[str, str, str], list[tuple[str, str]]]
         errors.append(f"duplicate (diff, review_comment, intent) triple across row_ids {colliding_ids}")
 
 
+def published_text(row: dict) -> str:
+    """Join the row fields that are published, in a fixed order."""
+    fields = ("diff", "review_comment", "intent", "decline_reason")
+    return "\n".join(row[name] for name in fields if isinstance(row.get(name), str))
+
+
+def leak_findings(text: str) -> list[tuple[str, str, int, str]]:
+    """Scan one block with the repo leak scanner.
+
+    Built-in patterns always run. Nickname terms run when
+    `tools/leakscan.local.txt` (or `LEAKSCAN_TERMS`) is present; a missing
+    default file loads zero terms and does not raise.
+    """
+    patterns = [*leakscan.PATTERNS, *leakscan.load_terms(None)]
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "row.txt"
+        path.write_text(text, encoding="utf-8")
+        return leakscan.scan_tree(path, patterns)
+
+
+def _leak_class_label(name: str) -> str:
+    """Class name safe to print. A local term's label embeds the term, so drop it."""
+    if name.startswith("local-term["):
+        return "local-term"
+    return name
+
+
+def _reject_leaks(row: dict, row_id: str, errors: list[str]) -> None:
+    """Record leak-scanner class names for one row. The matched text stays out."""
+    classes = sorted({_leak_class_label(name) for name, _, _, _ in leak_findings(published_text(row))})
+    if classes:
+        errors.append(f"{row_id}: leak scan found {', '.join(classes)}")
+
+
 def validate_corpus(rows: list[dict]) -> None:
     """Validate corpus invariants and fail closed on duplicates or contradictions.
 
     Checks every row for required fields, valid change_kind/judgment, matched
     decline_reason presence/absence, unique row_ids, zero contradictory labels
-    for identical (diff, review_comment, intent) triples, and zero duplicate
-    (diff, review_comment, intent) triples.
+    for identical (diff, review_comment, intent) triples, zero duplicate
+    (diff, review_comment, intent) triples, and zero leak-scanner findings in
+    the published text.
     """
     errors: list[str] = []
     seen_row_ids: dict[str, int] = {}
@@ -1006,6 +1050,7 @@ def validate_corpus(rows: list[dict]) -> None:
 
         display_id = _validate_row_id(row_id, index, seen_row_ids, errors)
         judgment = _validate_row_values(row, display_id, errors)
+        _reject_leaks(row, display_id, errors)
         triple = _triple_for(row)
         if triple is not None:
             triples.setdefault(triple, []).append((display_id, judgment))
