@@ -139,8 +139,9 @@ workflow with `live: true` and the engine inputs.
 ## Results
 
 `results/2026-12-08-fleet.json` and `.md` are the first run against the current
-fleet steering tree and the plugin's hooks: 30 of 30 cases pass. The corpus has
-30 cases, each with a source, and `corpus.sha256` freezes it.
+fleet steering tree and the plugin's hooks: 30 of 30 cases pass. The corpus now
+has 29 cases, each with a source, and `corpus.sha256` freezes it. The case
+`crosswalk-private` was retired on 2026-12-26 with the public room it guarded.
 
 ## The behaviour arm
 
