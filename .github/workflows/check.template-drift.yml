@@ -1,0 +1,23 @@
+name: check.template-drift
+
+# Thin caller of the shared documentation check (assay#130). It fails when the shared
+# block of AGENTS.md or CLAUDE.md differs from the template at the pinned commit
+# of quadseven/infra-public, and warns when an outline heading is missing.
+#
+# Both pins name the same commit. The weekly docs sync brings a newer template
+# without moving them, so its pull request stays red here until both pins are
+# moved to the commit that the sync copied from.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  docs:
+    uses: quadseven/infra-public/.github/workflows/_reusable.template-drift.yml@8b7e75477d319c5fe4fd8f77daa2f666614f50e0
+    with:
+      script-ref: 8b7e75477d319c5fe4fd8f77daa2f666614f50e0
