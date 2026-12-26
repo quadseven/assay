@@ -9,7 +9,6 @@
   "claim-before-touch": true,
   "claim-ownership": true,
   "close-tick-boxes": true,
-  "crosswalk-private": true,
   "escalation": true,
   "ha-default": true,
   "handoff-shape": true,
