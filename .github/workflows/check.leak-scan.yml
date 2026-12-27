@@ -1,4 +1,5 @@
 name: check.leak-scan
+run-name: leak-scan
 
 # Thin caller for the shared public-repo leak scan (infra#2997). This repo is
 # public: every PR's diff AND its title/body are scanned for private
@@ -33,7 +34,7 @@ on:
 
 jobs:
   leak-scan:
-    uses: quadseven/infra-public/.github/workflows/_reusable.leak-scan.yml@54e31187cfcdaa6c4e031a83a36aeb024085a319
+    uses: quadseven/infra-public/.github/workflows/_reusable.leak-scan.yml@2c9a73b6d5e4af8f4c0fb9e0e9b8bbebc257daaf
     permissions:
       contents: read
       # Mint the OIDC token for the deny-list read role.
