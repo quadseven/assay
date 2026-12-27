@@ -16,6 +16,7 @@ import copy
 import json
 from pathlib import Path
 
+import leakscan
 import pytest
 import rq_labeled_corpus
 
@@ -218,6 +219,47 @@ def test_build_corpus_rejects_out_of_range_slice_size():
         rq_labeled_corpus.build_corpus(n=-1)
     with pytest.raises(ValueError):
         rq_labeled_corpus.build_corpus(n=len(rq_labeled_corpus.CURATED_CASES) + 1)
+
+
+def _rfc1918_control() -> str:
+    """The scanner's own control for a private-range address.
+
+    Source: tools/leakscan.py PATTERNS entry rfc1918-ip, the string that class
+    must match. Not copied from the corpus builder.
+    """
+    return next(control for name, _, control in leakscan.PATTERNS if name == "rfc1918-ip")
+
+
+def test_validate_corpus_rejects_a_built_in_leak_in_published_text():
+    rows = copy.deepcopy(_load_rows())
+    row = rows[0]
+    row["review_comment"] = f"{row['review_comment']} {_rfc1918_control()}"
+
+    with pytest.raises(ValueError, match="rfc1918-ip"):
+        rq_labeled_corpus.validate_corpus(rows)
+
+
+def test_leak_error_names_the_class_and_not_a_local_term(monkeypatch):
+    # Source: tools/leakscan.py load_terms names a class local-term[<term>].
+    # The printed error must not repeat that term (AGENTS.md public-repo rule).
+    planted = "planted-term"
+    rows = _load_rows()
+
+    def _hit(_text: str):
+        return [(f"local-term[{planted}]", "row.txt", 1, planted)]
+
+    monkeypatch.setattr(rq_labeled_corpus, "leak_findings", _hit)
+    with pytest.raises(ValueError, match="local-term") as exc_info:
+        rq_labeled_corpus.validate_corpus(rows)
+    assert planted not in str(exc_info.value)
+
+
+def test_frozen_rows_pass_the_repo_leak_scan():
+    # Source: AGENTS.md leak rules. Findings come from tools/leakscan.py.
+    # When tools/leakscan.local.txt is absent, nicknames are not in the scan.
+    rows = _load_rows()
+    for row in rows:
+        assert rq_labeled_corpus.leak_findings(rq_labeled_corpus.published_text(row)) == []
 
 
 if __name__ == "__main__":
