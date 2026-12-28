@@ -11,8 +11,8 @@ shared base class or identical CLI flags would cost more than it saves. What
 they DO share is a convention -- the grading rule is a pure module with no IO,
 corpora are frozen and pinned, and results are published whether or not they
 flatter -- plus narrow, opt-in execution primitives under `tools/`
-(`tools/http_client.py`, `tools/exec_pool.py`, `tools/checkpoint.py`) that
-suites may import without coupling to a framework.
+(`tools/http_client.py`, `tools/gh_client.py`, `tools/exec_pool.py`,
+`tools/checkpoint.py`) that suites may import without coupling to a framework.
 
 ## Suites
 
@@ -43,8 +43,8 @@ Every suite under `suites/<name>/` owns:
 - Frozen corpus or task fixtures, pinned with a hash file or metadata sidecar
   when the suite grades against committed data.
 - `results/` -- curated `results/scoreboard.json` (for suites published to the
-  root scoreboard) and any small tracked artifacts; large raw run JSON stays
-  gitignored.
+  root scoreboard); other raw run JSON stays gitignored, except the paths the
+  `suites/*/results/scoreboard.json` entry of the root `AGENTS.md` lists.
 - Unit tests under root `tests/` that run with no model server and no downloaded
   corpus.
 
@@ -142,6 +142,9 @@ to re-implement boilerplate transport, concurrency, or crash-safe persistence:
 
 - `tools/http_client.py` -- pooled synchronous `httpx` transport with URL
   scheme validation and bounded transient retries.
+- `tools/gh_client.py` -- stdlib-only GitHub CLI (`gh`) runner with bounded
+  concurrency, retries, and atomic disk caching under `.cache/github/` (used by
+  `pr_review`, `loom_lanes`, and `review_quality`).
 - `tools/exec_pool.py` -- stdlib-only bounded worker pool (`map_bounded`) with
   deterministic input-order results, fail-fast cancellation, and cooperative
   stop checks.

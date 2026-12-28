@@ -1,7 +1,7 @@
 {
   "suite": "spark_serving",
   "column": "Serving contracts / decode",
-  "note": "contracts held out of json_object, tool_calling, vision; then decode tok/s",
+  "note": "contracts held out of json_object, tool_calling, vision, context (historical /3 rows predate the context contract); then decode tok/s",
   "measurements": [
     {
       "model": "deepseek-ai/DeepSeek-V4-Flash-0731",
