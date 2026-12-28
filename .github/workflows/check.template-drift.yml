@@ -18,6 +18,6 @@ permissions:
 
 jobs:
   docs:
-    uses: quadseven/infra-public/.github/workflows/_reusable.template-drift.yml@8b7e75477d319c5fe4fd8f77daa2f666614f50e0
+    uses: quadseven/infra-public/.github/workflows/_reusable.template-drift.yml@d99e664e9d3a6c0228b9c4c3c78b7932393aab35
     with:
-      script-ref: 8b7e75477d319c5fe4fd8f77daa2f666614f50e0
+      script-ref: d99e664e9d3a6c0228b9c4c3c78b7932393aab35
