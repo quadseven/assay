@@ -314,9 +314,23 @@ def collect_repo(
         "--json",
         fields,
     )
+
+    def _fetch_list(call_args: tuple[str, ...]) -> list[dict]:
+        try:
+            return _guarded(gh_json, *call_args)
+        except (SystemExit, gh_client.GitHubError) as exc:
+            if call_args[:2] == ("issue", "list") and "has disabled issues" in str(exc).lower():
+                label = "a private repository" if private else repo
+                print(
+                    f"warning: skipping issue list for {label}: repository has disabled issues",
+                    file=sys.stderr,
+                )
+                return []
+            raise
+
     prs_raw, tickets = gh_client.map_bounded(
         [pr_args, ticket_args],
-        lambda call_args: _guarded(gh_json, *call_args),
+        _fetch_list,
         max_workers=min(2, gh_workers),
     )
     limit = int(LIMIT)
