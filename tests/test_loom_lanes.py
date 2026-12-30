@@ -1601,6 +1601,73 @@ class TestCrossRepoOmissionProvenance(unittest.TestCase):
         self.assertNotIn("omitted during collection", scoreboard.render_loom_lanes(clean_doc))
 
 
+class TestDisabledIssues(unittest.TestCase):
+    def test_collect_repo_treats_disabled_issues_as_empty_ticket_list(self):
+        def fake_gh_json(*args):
+            if args == ("repo", "view", "--json", "isPrivate", "--", "example/no-issues"):
+                return {"isPrivate": False}
+            if args[:2] == ("pr", "list"):
+                return [
+                    {
+                        "number": 7,
+                        "title": "feat: example",
+                        "headRefName": "loom/7-example",
+                        "body": "Body\n",
+                        "state": "OPEN",
+                        "createdAt": "2026-10-10T10:00:00Z",
+                        "mergedAt": None,
+                        "url": "https://github.com/example/no-issues/pull/7",
+                    }
+                ]
+            if args[:2] == ("issue", "list"):
+                raise SystemExit(
+                    "gh issue list -R failed: the 'example/no-issues' repository has disabled issues"
+                )
+            raise AssertionError(f"unexpected gh_json args: {args}")
+
+        err_buf = io.StringIO()
+        with (
+            patch.object(lanes_collect, "gh_json", side_effect=fake_gh_json),
+            patch.object(lanes_collect, "gh", return_value=""),
+            redirect_stderr(err_buf),
+        ):
+            collected = lanes_collect.collect_repo(
+                "example/no-issues",
+                "2026-10-05T00:00:00Z",
+                "grug-tribe[bot]",
+                until="2026-10-12T00:00:00Z",
+                gh_workers=1,
+            )
+        self.assertEqual(collected["repo"], "example/no-issues")
+        self.assertFalse(collected["private"])
+        self.assertEqual(len(collected["prs"]), 1)
+        self.assertEqual(collected["tickets"], [])
+        self.assertIn("disabled issues", err_buf.getvalue().lower())
+
+    def test_collect_repo_still_raises_on_other_issue_list_errors(self):
+        def fake_gh_json(*args):
+            if args == ("repo", "view", "--json", "isPrivate", "--", "example/broken"):
+                return {"isPrivate": False}
+            if args[:2] == ("pr", "list"):
+                return []
+            if args[:2] == ("issue", "list"):
+                raise SystemExit("gh issue list -R failed: HTTP 404 Not Found")
+            raise AssertionError(f"unexpected gh_json args: {args}")
+
+        with (
+            patch.object(lanes_collect, "gh_json", side_effect=fake_gh_json),
+            patch.object(lanes_collect, "gh", return_value=""),
+            self.assertRaises(SystemExit),
+        ):
+            lanes_collect.collect_repo(
+                "example/broken",
+                "2026-10-05T00:00:00Z",
+                "grug-tribe[bot]",
+                until="2026-10-12T00:00:00Z",
+                gh_workers=1,
+            )
+
+
 class TestDocumentationAlignment(unittest.TestCase):
     def test_readme_documents_cli_flags(self):
         readme = (ROOT / "suites" / "loom_lanes" / "README.md").read_text()
