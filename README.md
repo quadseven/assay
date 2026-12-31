@@ -111,6 +111,8 @@ measure; these are the settings the suites read:
 | `OFF_PARQUET_OPTIONAL` | environment | Set to `1` only to permit empty retrieval when the dump is absent; this does not measure a working RAG arm. |
 | `POOLSIDE_API_KEY`, `OPENROUTER_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `OPENAI_API_KEY` | environment | Keys for the nutrition cloud arm; only the provider you pick is read. |
 | `OPENCODE_GO_API_KEY` | environment | Key for the review_quality runner. |
+| `GRUG_CHECKOUT` | environment | The grug checkout the Elder replay eval (`suites/review_quality/elder_eval`) measures; its tests need it. |
+| `GITHUB_TOKEN`, `GRUG_REVIEW_BACKEND_PRIORITY`, `GRUG_BENCH_OPENCODE_GO_KEY` | environment | Elder replay eval (`suites/review_quality/elder_eval`): token for a live replay's GitHub reads, the backend chain a `--production` run measures, and the key for its free-model confirmation eval. |
 | `LR_GATEWAY_URL`, `LR_DEBUG` | environment | Gateway required by lane_review pipeline mode and pr_review replay (`prr_replay.py`); optional debug output when `LR_DEBUG` is set. |
 | `DD_LLMOBS_ENABLED`, `DD_API_KEY` | environment | Optional nutrition telemetry: enable it and supply a Datadog key after installing the `llmobs` extra. Leave disabled for ordinary benchmarks. |
 | `DD_LLMOBS_ML_APP`, `DD_SITE` | environment | Optional telemetry app and site (defaults `nutribench-eval` and `datadoghq.com`). |

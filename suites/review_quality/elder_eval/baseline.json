@@ -1,0 +1,68 @@
+{
+  "backends": {
+    "openrouter": {
+      "anchored_cases": [
+        "quadseven/grug#1727",
+        "quadseven/grug#1728",
+        "quadseven/grug#366",
+        "quadseven/grug#477",
+        "quadseven/grug#480",
+        "quadseven/grug#482",
+        "quadseven/grug#486",
+        "quadseven/grug#489",
+        "quadseven/grug#490",
+        "quadseven/grug#492",
+        "quadseven/grug#494",
+        "quadseven/grug#501",
+        "quadseven/grug#516",
+        "quadseven/grug#543",
+        "quadseven/grug#546",
+        "quadseven/grug#562",
+        "quadseven/grug#575",
+        "quadseven/grug#762"
+      ],
+      "backend_attribution": {},
+      "cases_scored": 25,
+      "clean_cases_flagged": 1,
+      "clean_cases_scored": 2,
+      "errored_cases": [],
+      "measured_prompt_sha": "8de1f1431f2d89e08e166b7f98aa05aca2fad76382f689db138b35fc9da51275",
+      "model": "nvidia/nemotron-3-ultra-550b-a55b:free",
+      "noise_rate": 0.007462686567164179,
+      "output_truncated_cases": [],
+      "overall_catch": 0.35294117647058826,
+      "per_class_catch": {
+        "correctness": 0.4,
+        "security-scope": 0.1111111111111111,
+        "silent-failure": 0.6666666666666666,
+        "simplification": 0.0,
+        "test-gap": 0.3333333333333333,
+        "type-design": 0.0,
+        "upstream-semantics": 0.42857142857142855
+      },
+      "served_models": {
+        "nvidia/nemotron-3-ultra-550b-a55b:free": 25
+      },
+      "staged_cases": [
+        "quadseven/grug#366",
+        "quadseven/grug#477",
+        "quadseven/grug#480",
+        "quadseven/grug#482",
+        "quadseven/grug#486",
+        "quadseven/grug#489",
+        "quadseven/grug#490",
+        "quadseven/grug#492",
+        "quadseven/grug#494",
+        "quadseven/grug#501",
+        "quadseven/grug#504",
+        "quadseven/grug#516",
+        "quadseven/grug#543",
+        "quadseven/grug#546",
+        "quadseven/grug#558",
+        "quadseven/grug#575"
+      ],
+      "truncated_cases": []
+    }
+  },
+  "prompt_sha": "8de1f1431f2d89e08e166b7f98aa05aca2fad76382f689db138b35fc9da51275"
+}
