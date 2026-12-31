@@ -31,10 +31,26 @@ _ALLOWED_UNDECLARED = {
     "pytest": "declared in [dependency-groups].dev",
     # lane_review imports the checks under test from a grug checkout the
     # caller names with --grug; it is the code being measured, not a dependency.
-    "personas": "loaded from the --grug checkout at run time (suites/lane_review)",
-    "llm_client": "loaded from the --grug checkout at run time (suites/lane_review --pipeline)",
-    "adapters": "loaded from the --grug checkout at run time (suites/lane_review --pipeline)",
+    "personas": "loaded from the --grug checkout at run time (suites/lane_review, suites/review_quality/elder_eval)",
+    "llm_client": "loaded from the --grug checkout at run time (suites/lane_review --pipeline, suites/review_quality/elder_eval)",
+    "adapters": "loaded from the --grug checkout at run time (suites/lane_review --pipeline, suites/review_quality/elder_eval)",
     "github_app_auth": "loaded from the --grug checkout at run time (suites/lane_review --pipeline)",
+    # The Elder replay eval does the same from the checkout GRUG_CHECKOUT names:
+    # the grug modules it measures, and grug's shared pytest fixtures.
+    "best_practices": "loaded from the GRUG_CHECKOUT at run time (suites/review_quality/elder_eval)",
+    "code_review_prompt": "loaded from the GRUG_CHECKOUT at run time (suites/review_quality/elder_eval)",
+    "few_shot": "loaded from the GRUG_CHECKOUT at run time (suites/review_quality/elder_eval)",
+    "ledger": "loaded from the GRUG_CHECKOUT at run time (suites/review_quality/elder_eval)",
+    "model_availability": "loaded from the GRUG_CHECKOUT at run time (suites/review_quality/elder_eval)",
+    "opencode_go_free": "loaded from the GRUG_CHECKOUT at run time (suites/review_quality/elder_eval)",
+    "review_evidence": "loaded from the GRUG_CHECKOUT at run time (suites/review_quality/elder_eval)",
+    "review_ladder": "loaded from the GRUG_CHECKOUT at run time (suites/review_quality/elder_eval)",
+    "review_pipeline": "loaded from the GRUG_CHECKOUT at run time (suites/review_quality/elder_eval)",
+    "sast_benchmark": "loaded from the GRUG_CHECKOUT at run time (suites/review_quality/elder_eval)",
+    "grug_shared_conftest": "grug's shared pytest fixtures, loaded from the GRUG_CHECKOUT at run time (elder_eval_tests)",
+    # This repo's own package. The local set above is built from file stems, so it
+    # does not see a package directory.
+    "elder_eval": "this repo's own package (suites/review_quality/elder_eval), imported by bare name from pythonpath",
 }
 
 # Modules that live in this repo and are imported by bare name. `tools/` is

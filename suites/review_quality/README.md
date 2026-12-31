@@ -195,6 +195,87 @@ uv run python suites/review_quality/rq_runner.py --rows /tmp/run-v2/rows.json   
   Mixed or conflicting rows fail closed unless an explicit `--corpus-version`
   is supplied.
 
+## Elder replay eval (`elder_eval/`)
+
+Moved here from grug at commit `0f2d061c8fa9e9797cc9e6e9f1fb7308600c9030`
+(grug#1122, box 1): grug's replay harness for its own Elder reviewer.
+`elder_eval/corpus.py` groups grug's committed review
+ledger and the fixtures under `elder_eval/fixtures/` into one case per pull
+request; `elder_eval/scoring.py` scores a replay against
+`elder_eval/baseline.json`; `elder_eval/runner.py` drives the replay;
+`elder_eval/gate.py` is the deterministic prompt-sha gate; and
+`elder_eval/change_gate.py` reports how a change moved precision, recall and
+false-positive rate between two baselines. The tests moved with it and live
+in `elder_eval_tests/`.
+
+The harness measures grug's shipped code, so it imports grug's modules
+(`code_review_prompt`, `ledger`, `llm_client`, `personas` and the rest) from a
+grug checkout named by `GRUG_CHECKOUT`, and reads grug's committed ledger from
+that checkout by default. grug keeps its own copy of the harness until this
+one is on main; the tests pin `elder_eval` to this suite's copy and refuse to
+run against the checkout's.
+
+What the move changed, beyond the `GRUG_CHECKOUT` lookup: this repository's
+lint rules reordered imports and reformatted the files, and two functions over
+its complexity limit (`build_cases` in `elder_eval/corpus.py` and `main` in
+`elder_eval/races.py`) carry a `noqa` instead of a rewrite. Issue references
+read `grug#<n>`, so the leak scanner does not take them for this repository's.
+The scanner also reads two lines of
+`fixtures/manifest_breaks/damaging_pr_b_docs_unbacked_numbers.diff` as private
+infrastructure and two example URLs in one message of
+`elder_eval/races_baseline.json` as
+an email address; both are reworded and mean the same. Nothing else in the
+fixtures or the baseline was touched. The pull request leak scan reads the
+owner-qualified case ids in the baseline and the tests, so
+`.github/workflows/check.leak-scan.yml` lists `quadseven/grug` among the
+repositories this one may cite; the bare `grug` entry covered `grug#<n>`
+only. Two assertions in `elder_eval_tests/test_elder_eval.py` keep grug's own
+`leak-guard-allow` waiver on the line of the case id they score, which names
+another repository: the known-dead case is keyed by that repository in
+`elder_eval/corpus.py`, and a test beside them pins that the same number in
+grug is not marked.
+
+The baselines were measured on the fixtures as they stood in grug, and
+`elder_eval/fixtures/pr751/installations.py.txt`, which the model reads, now
+says `grug#<n>` in eleven places: compare scores only after a new record.
+`elder_eval_tests/conftest.py` holds only those of grug's shared fixtures that
+these tests need. Nothing runs these tests on its own: this repository's CI
+collects only `tests/`, so until grug's CI calls this suite (grug#1122, box 3)
+grug's own copy is the one that guards.
+
+The tests sit outside the default `pytest` run because they need that
+checkout, and they run with grug's runtime packages added (they are grug's
+dependencies, not this repository's):
+
+```sh
+GRUG_CHECKOUT=/path/to/grug uv run --with pyjwt --with boto3 --with 'psycopg[binary,pool]' --with pyyaml --with pydantic pytest suites/review_quality/elder_eval_tests
+```
+
+The CLI is `python -m elder_eval`. grug's modules build an AWS client at
+import, so a run needs a region and a placeholder key pair (grug's own test
+command sets the same three):
+
+```sh
+AWS_DEFAULT_REGION=us-east-1 AWS_ACCESS_KEY_ID=testing AWS_SECRET_ACCESS_KEY=testing \
+GRUG_CHECKOUT=/path/to/grug \
+PYTHONPATH=suites/review_quality:/path/to/grug/services/_shared:/path/to/grug/services/webhook \
+uv run --with pyjwt --with boto3 --with 'psycopg[binary,pool]' --with pyyaml --with pydantic \
+  python -m elder_eval --help
+```
+
+Settings it reads:
+
+| Setting | Where | What it does |
+|---|---|---|
+| `GRUG_CHECKOUT` | environment | The grug checkout the harness measures: its shipped modules are imported from there, and the checkout's logs/review-ledger.jsonl is the default `--jsonl` corpus. Unset, the package falls back to the ledger three levels up from itself, which is right only inside grug. |
+| `GITHUB_TOKEN` | environment | Required by a live replay: every case costs several GitHub reads, so a run without a token is refused unless `--allow-anonymous` is passed. |
+| `GRUG_REVIEW_BACKEND_PRIORITY` | environment | Which backend chain a `--production` run measures (default `cave`). The report names the backends that answered and warns when a cloud-priority run was served entirely by the fallback. |
+| `GRUG_BENCH_OPENCODE_GO_KEY` | environment | Key for the free-model confirmation eval (`elder_eval/free_confirm.py`), which exits `2` without it. |
+
+`python -m elder_eval.change_gate` requires `--base` (the baseline at the pull
+request's base, which may be absent) and `--head` (the baseline at its head).
+It calls no model and blocks nothing.
+
 ## What this does not cover
 
 The synthetic corpus holds one defect per diff, so its catch rates are an
