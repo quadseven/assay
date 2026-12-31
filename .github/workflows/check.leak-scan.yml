@@ -40,7 +40,10 @@ jobs:
       # Mint the OIDC token for the deny-list read role.
       id-token: write
     with:
-      allowed-repo-refs: infra, infra-public, grug
+      # `quadseven/grug`, not the bare name: grug's Elder replay eval
+      # (grug#1122) builds its case ids as `<owner>/<repo>#<number>`, and the
+      # bare entry covers `grug#<number>` only.
+      allowed-repo-refs: infra, infra-public, quadseven/grug
       use-shared-deny-list: true
     secrets:
       aws-role-arn: ${{ secrets.LEAK_SCAN_ROLE_ARN }}
