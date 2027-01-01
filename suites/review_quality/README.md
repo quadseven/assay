@@ -134,6 +134,45 @@ shape, the strata and the hashes; its labels are a placeholder pending
 maintainer labeling, and no reviewer should be graded against them as
 maintainer ground truth until a maintainer labels every row.
 
+Applying a maintainer's labels:
+`python suites/review_quality/rq_labeled_corpus.py --apply-labels LABELS.json`
+takes a JSON file of `{"label_source": "...", "labels": {"rq-0001":
+{"judgment": "acted_on" or "declined", "decline_reason": "..."}}}` and
+relabels every row: the mapping must cover all 50 rows and no others, a
+declined row carries a non-empty `decline_reason`, an acted-on row carries
+none. Diff, comment, intent and change kind never move. Both frozen files
+are regenerated whole with fresh per-row hashes and a fresh digest, and are
+read back and re-checked before the command reports. `--label-source
+SOURCE` overrides the source the file records; `--dry-run` validates and
+prints the counts, writing nothing. Every refusal of the labels happens
+before anything is written; the read-back at the end comes after the write,
+so if that check ever fails the files are already on disk and need a hand
+look.
+
+The labels themselves become a source. `--apply-labels` writes the labels
+file `labeled_review_comments.labels.json` beside the frozen files, and the
+plain call `python suites/review_quality/rq_labeled_corpus.py` reads it when
+it is there, so a regeneration follows the maintainer's labels instead of
+the placeholder. The plain call refuses, before any write, while the sidecar
+on disk records a relabeled slice and the labels file is missing: restore
+the file or pass `--apply-labels` again. `--dry-run` and `--label-source`
+are errors without `--apply-labels`. The `label_source` text lands in a
+public file, so it goes past the same repository leak scan as the row text,
+and a finding refuses the write without naming the matched text.
+
+Pinned tests change with the labels file, by name:
+`test_metadata_digest_matches_the_rows_and_the_pinned_value`,
+`test_metadata_says_the_labels_are_synthetic`,
+`test_metadata_records_curated_synthetic_label_source`,
+`test_committed_files_match_a_fresh_generation`,
+`test_load_verified_corpus_succeeds_on_committed_files`, and
+`test_runner_labeled_comments_grades_and_renders_separate_section` read
+the labels file or the sidecar's `label_source` when a maintainer's pass
+has run, instead of holding the placeholder pins, and
+`test_the_cli_applies_labels_in_a_copied_tree` compares the working tree's
+frozen files to a snapshot instead of the placeholder digest. A relabeled
+repository stays green.
+
 `validate_corpus` refuses a row whose diff, comment, intent, or decline
 reason matches the repository leak scanner. Built-in patterns always run.
 Nickname terms run only when `tools/leakscan.local.txt` or the file named by

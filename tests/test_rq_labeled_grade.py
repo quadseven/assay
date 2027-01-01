@@ -183,7 +183,12 @@ def test_load_verified_corpus_succeeds_on_committed_files():
     rows, metadata = rq_labeled_grade.load_verified_corpus()
     assert len(rows) == rq_labeled_corpus.SLICE_SIZE == 50
     assert metadata["digest"] == rq_labeled_corpus.corpus_digest(rows)
-    assert metadata["label_source"] == "curated-synthetic-pending-maintainer-labeling"
+    source = rq_labeled_corpus.read_labels_file(rq_labeled_corpus.LABELS_FILE)
+    if source is None:
+        assert metadata["label_source"] == "curated-synthetic-pending-maintainer-labeling"
+    else:
+        # after a maintainer's pass, the sidecar names the maintainer's source
+        assert metadata["label_source"] == source[0]
 
 
 def test_verify_labeled_corpus_fails_closed_on_digest_row_hash_and_total_mismatch(tmp_path: Path):
@@ -365,7 +370,9 @@ def test_runner_labeled_comments_grades_and_renders_separate_section(tmp_path, m
     out = capsys.readouterr().out
     assert rc == 0
     assert "## Labeled review comments" in out
-    assert "curated-synthetic-pending-maintainer-labeling" in out
+    # the report names whatever label_source the sidecar holds, the
+    # placeholder or a maintainer's
+    assert meta["label_source"] in out
     assert "| model | n | evaluated | accuracy | precision | recall |" in out
     assert "### Per change_kind" in out
     labeled_file = out_dir / "labeled_rows.json"
