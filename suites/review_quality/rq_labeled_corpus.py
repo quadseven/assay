@@ -4,6 +4,10 @@ Each row pairs a unified diff with one review comment, its intent, and a
 synthetic judgment label: acted on (the suggestion landed) or declined.
 Declined rows carry a context-specific decline reason; acted-on rows omit it.
 The labels are a placeholder pending a maintainer labeling every row.
+A maintainer's labels live in labeled_review_comments.labels.json beside
+the frozen files: the plain regeneration reads that file when it is there
+and the frozen files follow from it, so a regeneration cannot drop a
+maintainer's judgment.
 The catalog contains 50 unique synthetic cases distributed evenly across all
 five change kinds (10 per kind, balanced between acted_on and declined), and
 row order is shuffled deterministically from a seed so the frozen slice is
@@ -40,6 +44,7 @@ LABEL_SOURCE = "curated-synthetic-pending-maintainer-labeling"
 _HERE = Path(__file__).resolve().parent
 DATA_FILE = _HERE / "labeled_review_comments.json"
 METADATA_FILE = _HERE / "labeled_review_comments.metadata.json"
+LABELS_FILE = _HERE / "labeled_review_comments.labels.json"
 
 _REQUIRED_FIELDS = frozenset({"row_id", "change_kind", "judgment", "diff", "review_comment", "intent"})
 
@@ -1153,21 +1158,78 @@ def apply_labels(rows: list[dict], labels: dict[str, dict]) -> list[dict]:
     return labeled
 
 
+def read_labels_file(path: Path) -> tuple[str, dict[str, dict]] | None:
+    """Read a labels source file, or return None when it is absent.
+
+    The file is a JSON object {"label_source": str, "labels": {row_id:
+    label}}; the labels mapping itself is validated by apply_labels.
+    """
+    if not path.exists():
+        return None
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(payload, dict) or not isinstance(payload.get("labels"), dict):
+        raise ValueError(f"{path}: a labels file is an object with label_source and labels mappings")
+    source = payload.get("label_source")
+    if not isinstance(source, str) or not source.strip():
+        raise ValueError(f"{path}: a labels file carries a non-empty label_source")
+    return source, payload["labels"]
+
+
+def _check_label_source_text(label_source: str) -> None:
+    """Refuse a label_source whose text fails the repo leak scanner.
+
+    The value lands in the public sidecar, so it goes past the same scan as
+    the published row text. The matched text stays out of the error.
+    """
+    classes = sorted({_leak_class_label(name) for name, _, _, _ in leak_findings(label_source)})
+    if classes:
+        raise ValueError("label_source fails the repo leak scan: " + ", ".join(classes))
+
+
+def _refuse_to_wipe_a_relabel() -> None:
+    """Fail closed when a plain regeneration would drop a maintainer's labels."""
+    if not METADATA_FILE.exists():
+        return
+    metadata = json.loads(METADATA_FILE.read_text(encoding="utf-8"))
+    if metadata.get("label_source") != LABEL_SOURCE:
+        raise ValueError(
+            "refusing to regenerate the slice: the sidecar's label_source is not "
+            f"{LABEL_SOURCE} and {LABELS_FILE.name} does not stand beside the frozen "
+            "files; restore the labels source or pass --apply-labels; nothing written"
+        )
+
+
 def write_corpus(
     seed: int = SEED,
     n: int = SLICE_SIZE,
     labels: dict[str, dict] | None = None,
-    label_source: str = LABEL_SOURCE,
+    label_source: str | None = None,
 ) -> list[dict]:
-    """Generate the curated slice and commit it to DATA_FILE and METADATA_FILE.
+    """Generate the curated slice and commit it to the frozen files.
 
-    With labels, a mapping of row_id to label, every row is relabeled through
-    apply_labels first, and the sidecar records the given label_source
-    instead of the placeholder constant, so a maintainer-labeled slice
-    regenerates both frozen files whole with fresh hashes and digest.
+    The maintainer's labels file is the source of the labels: when it stands
+    beside the frozen files and no labels are passed, the plain call reads it
+    and relabels the fresh build with it. When it is absent and the sidecar on
+    disk records a relabeled slice, the plain call refuses before any write.
+    With labels, every row is relabeled through apply_labels first, the sidecar
+    records the given label_source instead of the placeholder constant, and
+    the labels themselves are written to LABELS_FILE so they stay the source.
+    label_source is free text landing in a public file, so it goes past the
+    repo leak scanner before anything is written.
     """
-    if not isinstance(label_source, str) or not label_source.strip():
+    if label_source is not None and (not isinstance(label_source, str) or not label_source.strip()):
         raise ValueError("label_source must be a non-empty string")
+    if labels is None:
+        source = read_labels_file(LABELS_FILE)
+        if source is not None:
+            labels = source[1]
+            if label_source is None:
+                label_source = source[0]
+        else:
+            _refuse_to_wipe_a_relabel()
+    if label_source is None:
+        label_source = LABEL_SOURCE
+    _check_label_source_text(label_source)
     rows = build_corpus(seed, n)
     if labels is not None:
         rows = apply_labels(rows, labels)
@@ -1184,6 +1246,14 @@ def write_corpus(
         "digest": corpus_digest(rows),
     }
     METADATA_FILE.write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
+    if labels is not None:
+        LABELS_FILE.write_text(
+            json.dumps(
+                {"label_source": label_source, "labels": labels}, indent=2, sort_keys=True, ensure_ascii=True
+            )
+            + "\n",
+            encoding="utf-8",
+        )
     return rows
 
 
@@ -1193,7 +1263,8 @@ def _cli(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description=(
             "Regenerate the frozen labeled slice; with --apply-labels, apply a "
-            "maintainer's labels to every row and record their source."
+            "maintainer's labels to every row, record their source, and write "
+            "it beside the frozen files."
         )
     )
     parser.add_argument(
@@ -1218,7 +1289,14 @@ def _cli(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args.apply_labels is None:
-        write_corpus()
+        if args.dry_run or args.label_source is not None:
+            parser.error(
+                "--dry-run and --label-source need --apply-labels; without it "
+                "the plain call regenerates the slice from the labels source "
+                "beside the frozen files"
+            )
+        rows = write_corpus()
+        print(f"wrote {len(rows)} rows; digest {corpus_digest(rows)}")
         return 0
 
     payload = json.loads(args.apply_labels.read_text(encoding="utf-8"))
@@ -1245,6 +1323,7 @@ def _cli(argv: list[str] | None = None) -> int:
         and metadata["label_source"] == source
         and metadata["row_hashes"] == [row_hash(row) for row in stored]
         and metadata["digest"] == corpus_digest(stored)
+        and read_labels_file(LABELS_FILE) == (source, labels)
     )
     if not consistent:
         raise SystemExit("the files on disk do not match the relabeled slice; inspect by hand")

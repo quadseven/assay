@@ -81,6 +81,10 @@ _NONLOCAL_BACKTICK_REFS: frozenset[tuple[str, str]] = frozenset(
         ("suites/persona_chat/README.md", "prompts.py"),
         # suites/review_quality/README.md (open in assay#201):
         ("suites/review_quality/README.md", "cases.json"),
+        # suites/review_quality/README.md (assay#15: the labels file a
+        # maintainer's --apply-labels pass writes beside the frozen files;
+        # absent until that pass):
+        ("suites/review_quality/README.md", "labeled_review_comments.labels.json"),
         # suites/spark_serving/README.md (external consumer smoke script):
         ("suites/spark_serving/README.md", "smoke_test_consumers.py"),
     }
