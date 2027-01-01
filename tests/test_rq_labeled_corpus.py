@@ -762,5 +762,23 @@ def test_the_cli_names_a_missing_labels_file(monkeypatch, tmp_path):
         rq_labeled_corpus._cli(["--apply-labels", str(tmp_path / "missing.json")])
 
 
+def test_the_plain_call_checks_what_it_wrote(monkeypatch, tmp_path):
+    # found in recheck: the plain call's write carries the same read-back
+    # the labels path has; a write that does not land is refused loudly.
+    data = tmp_path / "labeled_review_comments.json"
+    meta = tmp_path / "labeled_review_comments.metadata.json"
+    monkeypatch.setattr(rq_labeled_corpus, "DATA_FILE", data)
+    monkeypatch.setattr(rq_labeled_corpus, "METADATA_FILE", meta)
+
+    def lying_write():
+        data.write_text("[]", encoding="utf-8")
+        meta.write_text("{}", encoding="utf-8")
+        return rq_labeled_corpus.build_corpus()
+
+    monkeypatch.setattr(rq_labeled_corpus, "write_corpus", lying_write)
+    with pytest.raises(SystemExit, match="inspect by hand"):
+        rq_labeled_corpus._cli([])
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

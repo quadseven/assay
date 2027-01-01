@@ -1293,15 +1293,24 @@ def _apply_labels_cli(parser: argparse.ArgumentParser, args: argparse.Namespace)
     return 0
 
 
-def _written_slice_matches(rows: list[dict], labels: dict[str, dict], source: str) -> bool:
-    """True when the three files on disk carry exactly what was written."""
+def _written_slice_is(rows: list[dict]) -> bool:
+    """True when the frozen files on disk carry exactly these rows."""
     stored = json.loads(DATA_FILE.read_text(encoding="utf-8"))
     metadata = json.loads(METADATA_FILE.read_text(encoding="utf-8"))
     return (
         stored == rows
+        and metadata["row_hashes"] == [row_hash(row) for row in rows]
+        and metadata["digest"] == corpus_digest(rows)
+        and metadata["total_rows"] == len(rows)
+    )
+
+
+def _written_slice_matches(rows: list[dict], labels: dict[str, dict], source: str) -> bool:
+    """True when the three files on disk carry exactly what was written."""
+    metadata = json.loads(METADATA_FILE.read_text(encoding="utf-8"))
+    return (
+        _written_slice_is(rows)
         and metadata["label_source"] == source
-        and metadata["row_hashes"] == [row_hash(row) for row in stored]
-        and metadata["digest"] == corpus_digest(stored)
         and read_labels_file(LABELS_FILE) == (source, labels)
     )
 
@@ -1346,6 +1355,8 @@ def _cli(argv: list[str] | None = None) -> int:
             rows = write_corpus()
         except (ValueError, OSError) as exc:
             raise SystemExit(str(exc)) from None
+        if not _written_slice_is(rows):
+            raise SystemExit("the files on disk do not match the slice; inspect by hand")
         print(f"wrote {len(rows)} rows; digest {corpus_digest(rows)}")
         return 0
     return _apply_labels_cli(parser, args)
