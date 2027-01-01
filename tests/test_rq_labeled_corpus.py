@@ -262,5 +262,241 @@ def test_frozen_rows_pass_the_repo_leak_scan():
         assert rq_labeled_corpus.leak_findings(rq_labeled_corpus.published_text(row)) == []
 
 
+# --- Maintainer labeling (the slice's labels are a placeholder pending a
+# maintainer labeling every row). These tests pin the mechanical path that
+# applies a maintainer's labels to the frozen slice: full coverage, the two
+# allowed judgments, a required reason on declined rows, none on acted-on
+# rows, the row content untouched, and the sidecar regenerated whole. ---
+
+
+def _labels_for_all_rows(judgment_for=None):
+    """A full-coverage label map over the built slice, one entry per row.
+
+    judgment_for(row) returns the judgment to apply; the default keeps the
+    row's own curated judgment. Declined entries carry a placeholder reason
+    shaped like a maintainer's one-line decline.
+    """
+    rows = rq_labeled_corpus.build_corpus()
+    labels: dict[str, dict] = {}
+    for row in rows:
+        judgment = row["judgment"] if judgment_for is None else judgment_for(row)
+        entry = {"judgment": judgment}
+        if judgment == "declined":
+            entry["decline_reason"] = "the maintainer declined this suggestion"
+        labels[row["row_id"]] = entry
+    return labels
+
+
+def test_apply_labels_relabeled_every_row_without_touching_content():
+    rows = rq_labeled_corpus.build_corpus()
+    labels = _labels_for_all_rows(lambda row: "acted_on" if row["judgment"] == "declined" else "declined")
+    labeled = rq_labeled_corpus.apply_labels(rows, labels)
+    assert len(labeled) == len(rows) == rq_labeled_corpus.SLICE_SIZE
+    for original, new in zip(rows, labeled, strict=True):
+        assert new["row_id"] == original["row_id"]
+        assert new["change_kind"] == original["change_kind"]
+        assert new["diff"] == original["diff"]
+        assert new["review_comment"] == original["review_comment"]
+        assert new["intent"] == original["intent"]
+        assert new["judgment"] == labels[new["row_id"]]["judgment"]
+    rq_labeled_corpus.validate_corpus(labeled)
+    # every row's hash moves, so a relabeled slice cannot pass as the old one
+    assert [rq_labeled_corpus.row_hash(row) for row in labeled] != [
+        rq_labeled_corpus.row_hash(row) for row in rows
+    ]
+    assert rq_labeled_corpus.corpus_digest(labeled) != rq_labeled_corpus.corpus_digest(rows)
+    # strata count change kinds, which labels do not touch
+    assert rq_labeled_corpus.strata(labeled) == rq_labeled_corpus.strata(rows)
+
+
+def test_apply_labels_accepts_the_current_labels_unchanged():
+    rows = rq_labeled_corpus.build_corpus()
+    labels = {}
+    for row in rows:
+        entry = {"judgment": row["judgment"]}
+        if row["judgment"] == "declined":
+            entry["decline_reason"] = row["decline_reason"]
+        labels[row["row_id"]] = entry
+    assert rq_labeled_corpus.apply_labels(rows, labels) == rows
+
+
+def test_apply_labels_refuses_partial_coverage():
+    rows = rq_labeled_corpus.build_corpus()
+    labels = _labels_for_all_rows()
+    del labels[rows[0]["row_id"]]
+    with pytest.raises(ValueError, match="incomplete"):
+        rq_labeled_corpus.apply_labels(rows, labels)
+
+
+def test_apply_labels_refuses_unknown_row_ids():
+    rows = rq_labeled_corpus.build_corpus()
+    labels = _labels_for_all_rows()
+    labels["rq-9999"] = {"judgment": "acted_on"}
+    with pytest.raises(ValueError, match="rq-9999"):
+        rq_labeled_corpus.apply_labels(rows, labels)
+
+
+def test_apply_labels_refuses_keys_outside_the_label_shape():
+    rows = rq_labeled_corpus.build_corpus()
+    labels = _labels_for_all_rows()
+    labels[rows[0]["row_id"]]["diff"] = "diff --git a/x b/x"
+    with pytest.raises(ValueError, match="judgment and decline_reason"):
+        rq_labeled_corpus.apply_labels(rows, labels)
+
+
+def test_apply_labels_refuses_an_invalid_judgment():
+    rows = rq_labeled_corpus.build_corpus()
+    labels = _labels_for_all_rows()
+    labels[rows[0]["row_id"]] = {"judgment": "maybe"}
+    with pytest.raises(ValueError, match="judgment"):
+        rq_labeled_corpus.apply_labels(rows, labels)
+
+
+def test_apply_labels_refuses_declined_without_a_reason():
+    rows = rq_labeled_corpus.build_corpus()
+    labels = _labels_for_all_rows(lambda _row: "declined")
+    labels[rows[0]["row_id"]] = {"judgment": "declined"}
+    with pytest.raises(ValueError, match="decline_reason"):
+        rq_labeled_corpus.apply_labels(rows, labels)
+    labels[rows[0]["row_id"]] = {"judgment": "declined", "decline_reason": "   "}
+    with pytest.raises(ValueError, match="decline_reason"):
+        rq_labeled_corpus.apply_labels(rows, labels)
+
+
+def test_apply_labels_refuses_acted_on_with_a_reason():
+    rows = rq_labeled_corpus.build_corpus()
+    labels = _labels_for_all_rows(lambda _row: "acted_on")
+    labels[rows[0]["row_id"]] = {"judgment": "acted_on", "decline_reason": "a reason"}
+    with pytest.raises(ValueError, match="acted_on"):
+        rq_labeled_corpus.apply_labels(rows, labels)
+
+
+def test_apply_labels_accepts_an_explicit_null_reason_on_acted_on():
+    rows = rq_labeled_corpus.build_corpus()
+    labels = _labels_for_all_rows(lambda _row: "acted_on")
+    labels[rows[0]["row_id"]]["decline_reason"] = None
+    labeled = rq_labeled_corpus.apply_labels(rows, labels)
+    assert all("decline_reason" not in row for row in labeled)
+
+
+def test_relabel_write_keeps_corpus_and_sidecar_consistent(monkeypatch, tmp_path):
+    import rq_labeled_grade
+
+    data = tmp_path / "labeled_review_comments.json"
+    meta = tmp_path / "labeled_review_comments.metadata.json"
+    monkeypatch.setattr(rq_labeled_corpus, "DATA_FILE", data)
+    monkeypatch.setattr(rq_labeled_corpus, "METADATA_FILE", meta)
+    rows = rq_labeled_corpus.build_corpus()
+    labels = _labels_for_all_rows()
+    written = rq_labeled_corpus.write_corpus(labels=labels, label_source="maintainer-labeled-2027-01-01")
+    stored = json.loads(data.read_text(encoding="utf-8"))
+    metadata = json.loads(meta.read_text(encoding="utf-8"))
+    assert stored == written
+    assert metadata["label_source"] == "maintainer-labeled-2027-01-01"
+    assert metadata["total_rows"] == rq_labeled_corpus.SLICE_SIZE
+    assert metadata["row_hashes"] == [rq_labeled_corpus.row_hash(row) for row in stored]
+    assert metadata["digest"] == rq_labeled_corpus.corpus_digest(stored)
+    # the frozen slice's own content is unchanged; only the labels moved
+    assert [row["diff"] for row in stored] == [row["diff"] for row in rows]
+    rq_labeled_grade.verify_labeled_corpus(stored, metadata)
+
+
+def test_relabel_write_refuses_a_label_source_that_is_not_a_string(monkeypatch, tmp_path):
+    data = tmp_path / "labeled_review_comments.json"
+    monkeypatch.setattr(rq_labeled_corpus, "DATA_FILE", data)
+    monkeypatch.setattr(rq_labeled_corpus, "METADATA_FILE", tmp_path / "meta.json")
+    labels = _labels_for_all_rows()
+    with pytest.raises(ValueError, match="label_source"):
+        rq_labeled_corpus.write_corpus(labels=labels, label_source="")
+    assert not data.exists()
+
+
+def test_the_cli_applies_labels_in_a_copied_tree(tmp_path):
+    import shutil
+    import subprocess
+    import sys
+
+    # Mirror the repo layout so the copied module finds tools/ the same way
+    # the real module does, and the working tree's frozen files stay untouched.
+    shutil.copy(rq_labeled_corpus.__file__, tmp_path / "module_under_test.py")
+    suite_dir = tmp_path / "suites" / "review_quality"
+    suite_dir.mkdir(parents=True)
+    source_dir = Path(rq_labeled_corpus.__file__).parent
+    # The whole tools package: leakscan imports fs_containment and friends.
+    shutil.copytree(source_dir.parent.parent / "tools", tmp_path / "tools")
+    for name in (
+        "rq_labeled_corpus.py",
+        "rq_labeled_grade.py",
+        "labeled_review_comments.json",
+        "labeled_review_comments.metadata.json",
+    ):
+        shutil.copy(source_dir / name, suite_dir / name)
+
+    labels = _labels_for_all_rows()
+    labels_file = tmp_path / "labels.json"
+    labels_file.write_text(
+        json.dumps({"label_source": "maintainer-labeled-2027-01-01", "labels": labels}),
+        encoding="utf-8",
+    )
+    script = suite_dir / "rq_labeled_corpus.py"
+    result = subprocess.run(
+        [sys.executable, str(script), "--apply-labels", str(labels_file)],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        cwd=str(tmp_path),
+    )
+    assert result.returncode == 0, result.stderr
+    relabeled = json.loads((suite_dir / "labeled_review_comments.json").read_text(encoding="utf-8"))
+    metadata = json.loads((suite_dir / "labeled_review_comments.metadata.json").read_text(encoding="utf-8"))
+    assert metadata["label_source"] == "maintainer-labeled-2027-01-01"
+    assert metadata["digest"] == rq_labeled_corpus.corpus_digest(relabeled)
+    assert sum(1 for row in relabeled if row["judgment"] == "declined") == sum(
+        1 for row in _load_rows() if row["judgment"] == "declined"
+    )
+    # the working tree's frozen files are untouched
+    assert rq_labeled_corpus.corpus_digest(_load_rows()) == EXPECTED_DIGEST
+
+
+def test_the_cli_refuses_partial_labels_and_writes_nothing(tmp_path):
+    import shutil
+    import subprocess
+    import sys
+
+    suite_dir = tmp_path / "suites" / "review_quality"
+    suite_dir.mkdir(parents=True)
+    source_dir = Path(rq_labeled_corpus.__file__).parent
+    # The whole tools package: leakscan imports fs_containment and friends.
+    shutil.copytree(source_dir.parent.parent / "tools", tmp_path / "tools")
+    for name in (
+        "rq_labeled_corpus.py",
+        "rq_labeled_grade.py",
+        "labeled_review_comments.json",
+        "labeled_review_comments.metadata.json",
+    ):
+        shutil.copy(source_dir / name, suite_dir / name)
+
+    labels = _labels_for_all_rows()
+    del labels[next(iter(labels))]
+    labels_file = tmp_path / "labels.json"
+    labels_file.write_text(
+        json.dumps({"label_source": "maintainer-labeled-2027-01-01", "labels": labels}),
+        encoding="utf-8",
+    )
+    before_data = (suite_dir / "labeled_review_comments.json").read_bytes()
+    before_meta = (suite_dir / "labeled_review_comments.metadata.json").read_bytes()
+    result = subprocess.run(
+        [sys.executable, str(suite_dir / "rq_labeled_corpus.py"), "--apply-labels", str(labels_file)],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        cwd=str(tmp_path),
+    )
+    assert result.returncode != 0
+    assert "incomplete" in result.stderr
+    assert (suite_dir / "labeled_review_comments.json").read_bytes() == before_data
+    assert (suite_dir / "labeled_review_comments.metadata.json").read_bytes() == before_meta
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

@@ -134,6 +134,18 @@ shape, the strata and the hashes; its labels are a placeholder pending
 maintainer labeling, and no reviewer should be graded against them as
 maintainer ground truth until a maintainer labels every row.
 
+Applying a maintainer's labels:
+`python suites/review_quality/rq_labeled_corpus.py --apply-labels LABELS.json`
+takes a JSON file of `{"label_source": "...", "labels": {"rq-0001":
+{"judgment": "acted_on" or "declined", "decline_reason": "..."}}}` and
+relabels every row: the mapping must cover all 50 rows and no others, a
+declined row carries a non-empty `decline_reason`, an acted-on row carries
+none. Diff, comment, intent and change kind never move. Both frozen files
+are regenerated whole with fresh per-row hashes and a fresh digest, and are
+read back and re-checked before the command reports. `--label-source
+SOURCE` overrides the source the file records; `--dry-run` validates and
+prints the counts, writing nothing. Any refusal writes nothing.
+
 `validate_corpus` refuses a row whose diff, comment, intent, or decline
 reason matches the repository leak scanner. Built-in patterns always run.
 Nickname terms run only when `tools/leakscan.local.txt` or the file named by
