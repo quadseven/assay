@@ -1280,24 +1280,30 @@ def _apply_labels_cli(parser: argparse.ArgumentParser, args: argparse.Namespace)
             return 0
 
         write_corpus(labels=labels, label_source=source)
-    except ValueError as exc:
-        # a refusal (shape, coverage, the wipe guard, the leak scan) exits
-        # with its own message instead of a traceback that buries it
+    except (ValueError, OSError) as exc:
+        # a refusal (shape, coverage, the wipe guard, the leak scan) or a
+        # labels path that is not there exits with its own message instead
+        # of a traceback that buries it
         raise SystemExit(str(exc)) from None
 
+    metadata = json.loads(METADATA_FILE.read_text(encoding="utf-8"))
+    if not _written_slice_matches(rows, labels, source):
+        raise SystemExit("the files on disk do not match the relabeled slice; inspect by hand")
+    print(f"applied {len(labels)} labels; label_source {source}; digest {metadata['digest']}")
+    return 0
+
+
+def _written_slice_matches(rows: list[dict], labels: dict[str, dict], source: str) -> bool:
+    """True when the three files on disk carry exactly what was written."""
     stored = json.loads(DATA_FILE.read_text(encoding="utf-8"))
     metadata = json.loads(METADATA_FILE.read_text(encoding="utf-8"))
-    consistent = (
+    return (
         stored == rows
         and metadata["label_source"] == source
         and metadata["row_hashes"] == [row_hash(row) for row in stored]
         and metadata["digest"] == corpus_digest(stored)
         and read_labels_file(LABELS_FILE) == (source, labels)
     )
-    if not consistent:
-        raise SystemExit("the files on disk do not match the relabeled slice; inspect by hand")
-    print(f"applied {len(labels)} labels; label_source {source}; digest {metadata['digest']}")
-    return 0
 
 
 def _cli(argv: list[str] | None = None) -> int:
@@ -1336,7 +1342,10 @@ def _cli(argv: list[str] | None = None) -> int:
                 "the plain call regenerates the slice from the labels source "
                 "beside the frozen files"
             )
-        rows = write_corpus()
+        try:
+            rows = write_corpus()
+        except (ValueError, OSError) as exc:
+            raise SystemExit(str(exc)) from None
         print(f"wrote {len(rows)} rows; digest {corpus_digest(rows)}")
         return 0
     return _apply_labels_cli(parser, args)

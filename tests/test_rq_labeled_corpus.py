@@ -733,5 +733,34 @@ def test_the_cli_surfaces_a_refusal_cleanly(tmp_path):
     assert meta_file.read_bytes() == meta_before
 
 
+def test_the_plain_call_surfaces_a_refusal_cleanly(monkeypatch, tmp_path):
+    # found in recheck: the plain call's refusal (the wipe guard, the leak
+    # scan, a malformed source) must also exit with its own message, not a
+    # traceback, and the relabeled slice stays untouched.
+    data = tmp_path / "labeled_review_comments.json"
+    meta = tmp_path / "labeled_review_comments.metadata.json"
+    source_file = tmp_path / "labeled_review_comments.labels.json"
+    monkeypatch.setattr(rq_labeled_corpus, "DATA_FILE", data)
+    monkeypatch.setattr(rq_labeled_corpus, "METADATA_FILE", meta)
+    monkeypatch.setattr(rq_labeled_corpus, "LABELS_FILE", source_file, raising=False)
+    rq_labeled_corpus.write_corpus(
+        labels=_labels_for_all_rows(), label_source="maintainer-labeled-2027-01-01"
+    )
+    source_file.unlink()
+    with pytest.raises(SystemExit, match="nothing written"):
+        rq_labeled_corpus._cli([])
+    metadata = json.loads(meta.read_text(encoding="utf-8"))
+    assert metadata["label_source"] == "maintainer-labeled-2027-01-01"
+
+
+def test_the_cli_names_a_missing_labels_file(monkeypatch, tmp_path):
+    # found in gate review: a labels path that is not there exits cleanly
+    # with the file named, not a traceback.
+    monkeypatch.setattr(rq_labeled_corpus, "DATA_FILE", tmp_path / "d.json")
+    monkeypatch.setattr(rq_labeled_corpus, "METADATA_FILE", tmp_path / "m.json")
+    with pytest.raises(SystemExit, match="missing.json"):
+        rq_labeled_corpus._cli(["--apply-labels", str(tmp_path / "missing.json")])
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
