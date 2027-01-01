@@ -697,7 +697,10 @@ def test_local_threaded_http_server_reuses_connections_and_speeds_up(monkeypatch
             length = int(self.headers.get("Content-Length", "0"))
             if length:
                 self.rfile.read(length)
-            time.sleep(0.05)
+            # Simulated model latency: low enough not to dominate the run's
+            # wall time, high enough that concurrency 4 still finishes
+            # measurably sooner than serial.
+            time.sleep(0.02)
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(payload_bytes)))
