@@ -18,6 +18,7 @@ matches the repository leak scanner.
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 import random
@@ -1257,9 +1258,49 @@ def write_corpus(
     return rows
 
 
-def _cli(argv: list[str] | None = None) -> int:
-    import argparse
+def _apply_labels_cli(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
+    """Run the --apply-labels path: validate, refuse cleanly, write, read back."""
+    try:
+        payload = json.loads(args.apply_labels.read_text(encoding="utf-8"))
+        if not isinstance(payload, dict) or not isinstance(payload.get("labels"), dict):
+            raise SystemExit('labels file must be a JSON object with a "labels" mapping')
+        labels = payload["labels"]
+        source = args.label_source if args.label_source is not None else payload.get("label_source")
+        if not isinstance(source, str) or not source.strip():
+            raise SystemExit("a label_source is required, in the file or via --label-source")
 
+        rows = apply_labels(build_corpus(), labels)
+        if args.dry_run:
+            counts = {judgment: 0 for judgment in JUDGMENTS}
+            for row in rows:
+                counts[row["judgment"]] += 1
+            print(
+                f"dry run: {len(rows)} rows labeled; {counts}; digest {corpus_digest(rows)}; nothing written"
+            )
+            return 0
+
+        write_corpus(labels=labels, label_source=source)
+    except ValueError as exc:
+        # a refusal (shape, coverage, the wipe guard, the leak scan) exits
+        # with its own message instead of a traceback that buries it
+        raise SystemExit(str(exc)) from None
+
+    stored = json.loads(DATA_FILE.read_text(encoding="utf-8"))
+    metadata = json.loads(METADATA_FILE.read_text(encoding="utf-8"))
+    consistent = (
+        stored == rows
+        and metadata["label_source"] == source
+        and metadata["row_hashes"] == [row_hash(row) for row in stored]
+        and metadata["digest"] == corpus_digest(stored)
+        and read_labels_file(LABELS_FILE) == (source, labels)
+    )
+    if not consistent:
+        raise SystemExit("the files on disk do not match the relabeled slice; inspect by hand")
+    print(f"applied {len(labels)} labels; label_source {source}; digest {metadata['digest']}")
+    return 0
+
+
+def _cli(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description=(
             "Regenerate the frozen labeled slice; with --apply-labels, apply a "
@@ -1298,37 +1339,7 @@ def _cli(argv: list[str] | None = None) -> int:
         rows = write_corpus()
         print(f"wrote {len(rows)} rows; digest {corpus_digest(rows)}")
         return 0
-
-    payload = json.loads(args.apply_labels.read_text(encoding="utf-8"))
-    if not isinstance(payload, dict) or not isinstance(payload.get("labels"), dict):
-        raise SystemExit('labels file must be a JSON object with a "labels" mapping')
-    labels = payload["labels"]
-    source = args.label_source if args.label_source is not None else payload.get("label_source")
-    if not isinstance(source, str) or not source.strip():
-        raise SystemExit("a label_source is required, in the file or via --label-source")
-
-    rows = apply_labels(build_corpus(), labels)
-    if args.dry_run:
-        counts = {judgment: 0 for judgment in JUDGMENTS}
-        for row in rows:
-            counts[row["judgment"]] += 1
-        print(f"dry run: {len(rows)} rows labeled; {counts}; digest {corpus_digest(rows)}; nothing written")
-        return 0
-
-    write_corpus(labels=labels, label_source=source)
-    stored = json.loads(DATA_FILE.read_text(encoding="utf-8"))
-    metadata = json.loads(METADATA_FILE.read_text(encoding="utf-8"))
-    consistent = (
-        stored == rows
-        and metadata["label_source"] == source
-        and metadata["row_hashes"] == [row_hash(row) for row in stored]
-        and metadata["digest"] == corpus_digest(stored)
-        and read_labels_file(LABELS_FILE) == (source, labels)
-    )
-    if not consistent:
-        raise SystemExit("the files on disk do not match the relabeled slice; inspect by hand")
-    print(f"applied {len(labels)} labels; label_source {source}; digest {metadata['digest']}")
-    return 0
+    return _apply_labels_cli(parser, args)
 
 
 if __name__ == "__main__":

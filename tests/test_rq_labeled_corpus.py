@@ -449,7 +449,6 @@ def test_the_cli_applies_labels_in_a_copied_tree(tmp_path):
 
     # Mirror the repo layout so the copied module finds tools/ the same way
     # the real module does, and the working tree's frozen files stay untouched.
-    shutil.copy(rq_labeled_corpus.__file__, tmp_path / "module_under_test.py")
     suite_dir = tmp_path / "suites" / "review_quality"
     suite_dir.mkdir(parents=True)
     source_dir = Path(rq_labeled_corpus.__file__).parent
@@ -533,7 +532,7 @@ def test_the_cli_refuses_partial_labels_and_writes_nothing(tmp_path):
 
 
 def test_the_cli_refuses_dry_run_or_label_source_without_apply_labels(monkeypatch, tmp_path):
-    # merge-1 fault (1): --dry-run alone regenerated the slice and wiped the
+    # found in review: --dry-run alone regenerated the slice and wiped the
     # maintainer's labels; both flags are errors without --apply-labels.
     data = tmp_path / "labeled_review_comments.json"
     meta = tmp_path / "labeled_review_comments.metadata.json"
@@ -548,7 +547,7 @@ def test_the_cli_refuses_dry_run_or_label_source_without_apply_labels(monkeypatc
 
 
 def test_apply_then_plain_call_keeps_the_labels(monkeypatch, tmp_path):
-    # merge-1 fault (2): apply, call again, the labels still stand. The
+    # found in review: apply, call again, the labels still stand. The
     # labels file written beside the frozen files is the source the plain
     # call follows.
     data = tmp_path / "labeled_review_comments.json"
@@ -605,7 +604,7 @@ def test_the_plain_call_writes_the_placeholder_when_no_labels_exist(monkeypatch,
 
 
 def test_write_corpus_refuses_a_label_source_that_fails_the_leak_scan(monkeypatch, tmp_path):
-    # merge-1 SMALL: label_source is free text landing in a public file, so it
+    # found in review: label_source is free text landing in a public file, so it
     # goes past the same scanner as the row text, and the matched text stays
     # out of the error.
     data = tmp_path / "labeled_review_comments.json"
@@ -626,7 +625,7 @@ def test_the_cli_plain_call_follows_the_labels_source(tmp_path):
     import subprocess
     import sys
 
-    # merge-1: apply, call the program again with no flags, and the labels
+    # found in review: apply, call the program again with no flags, and the labels
     # still stand, end to end; --dry-run alone is refused and writes nothing.
     suite_dir = tmp_path / "suites" / "review_quality"
     suite_dir.mkdir(parents=True)
@@ -685,6 +684,53 @@ def test_the_cli_plain_call_follows_the_labels_source(tmp_path):
     assert refused.returncode != 0
     assert data_file.read_bytes() == labeled_data
     assert meta_file.read_bytes() == labeled_meta
+
+
+def test_the_cli_surfaces_a_refusal_cleanly(tmp_path):
+    import shutil
+    import subprocess
+    import sys
+
+    # found in review: a refusal inside write_corpus (the leak scan, the
+    # wipe guard) must exit with its own message, not a traceback that
+    # buries it, and the clean message must still keep the matched text out.
+    suite_dir = tmp_path / "suites" / "review_quality"
+    suite_dir.mkdir(parents=True)
+    source_dir = Path(rq_labeled_corpus.__file__).parent
+    # The whole tools package: leakscan imports fs_containment and friends.
+    shutil.copytree(source_dir.parent.parent / "tools", tmp_path / "tools")
+    for name in (
+        "rq_labeled_corpus.py",
+        "rq_labeled_grade.py",
+        "labeled_review_comments.json",
+        "labeled_review_comments.metadata.json",
+    ):
+        shutil.copy(source_dir / name, suite_dir / name)
+
+    control = _rfc1918_control()
+    labels = _labels_for_all_rows()
+    labels_file = tmp_path / "labels.json"
+    labels_file.write_text(
+        json.dumps({"label_source": f"labeled at {control}", "labels": labels}),
+        encoding="utf-8",
+    )
+    data_file = suite_dir / "labeled_review_comments.json"
+    meta_file = suite_dir / "labeled_review_comments.metadata.json"
+    data_before = data_file.read_bytes()
+    meta_before = meta_file.read_bytes()
+    result = subprocess.run(
+        [sys.executable, str(suite_dir / "rq_labeled_corpus.py"), "--apply-labels", str(labels_file)],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        cwd=str(tmp_path),
+    )
+    assert result.returncode != 0
+    assert "Traceback" not in result.stderr
+    assert "leak scan" in result.stderr
+    assert control not in result.stderr
+    assert data_file.read_bytes() == data_before
+    assert meta_file.read_bytes() == meta_before
 
 
 if __name__ == "__main__":
