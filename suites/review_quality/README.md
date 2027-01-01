@@ -160,13 +160,15 @@ are errors without `--apply-labels`. The `label_source` text lands in a
 public file, so it goes past the same repository leak scan as the row text,
 and a finding refuses the write without naming the matched text.
 
-Six pinned tests change with the labels file, by name:
+Pinned tests change with the labels file, by name:
 `test_metadata_digest_matches_the_rows_and_the_pinned_value`,
 `test_metadata_says_the_labels_are_synthetic`,
 `test_metadata_records_curated_synthetic_label_source`,
-`test_committed_files_match_a_fresh_generation`, and
-`test_load_verified_corpus_succeeds_on_committed_files` read the labels
-file when it is there instead of holding the placeholder pins, and
+`test_committed_files_match_a_fresh_generation`,
+`test_load_verified_corpus_succeeds_on_committed_files`, and
+`test_runner_labeled_comments_grades_and_renders_separate_section` read
+the labels file or the sidecar's `label_source` when a maintainer's pass
+has run, instead of holding the placeholder pins, and
 `test_the_cli_applies_labels_in_a_copied_tree` compares the working tree's
 frozen files to a snapshot instead of the placeholder digest. A relabeled
 repository stays green.
