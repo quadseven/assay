@@ -44,8 +44,13 @@ def _block_all_live_io(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(socket, "create_connection", _forbidden)
 
 
-def _run_local_sweep(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
-    """Run a two-task local sweep (one qualifying fix, one out-of-scope edit) and return the result path."""
+def _run_local_sweep(tmp_path: Path) -> Path:
+    """Run a two-task local sweep (one qualifying fix, one out-of-scope edit) and return the result path.
+
+    The containment seams are patched for the duration of the call and restored
+    afterwards, so the sweep's grading pytest runs execute uncontained but the
+    patches never outlive the call.
+    """
     fix_script = "printf 'def f():\\n    return 2\\n' > mod.py\n"
     oob_script = "printf 'def f():\\n    return 2\\n' > mod.py\nprintf 'extra\\n' > stray.txt\n"
     hidden = "from mod import f\n\n\ndef test_fixed():\n    assert f() == 2\n"
@@ -68,26 +73,37 @@ def _run_local_sweep(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
         out=str(out_path),
     )
 
-    monkeypatch.setattr(runner, "contain", lambda box, argv, **kw: argv)
-    monkeypatch.setattr(runner, "agent_preflight", lambda *a, **kw: None)
-    monkeypatch.setattr(runner, "corpus_fingerprint", lambda: "deadbeef01234567")
-
-    rc = runner.sweep(
-        args,
-        [task_ok, task_oob],
-        env={},
-        proxy=proxy,
-        fingerprint="deadbeef01234567",
-    )
+    saved = (runner.contain, runner.agent_preflight, runner.corpus_fingerprint)
+    runner.contain = lambda box, argv, **kw: argv
+    runner.agent_preflight = lambda *a, **kw: None
+    runner.corpus_fingerprint = lambda: "deadbeef01234567"
+    try:
+        rc = runner.sweep(
+            args,
+            [task_ok, task_oob],
+            env={},
+            proxy=proxy,
+            fingerprint="deadbeef01234567",
+        )
+    finally:
+        runner.contain, runner.agent_preflight, runner.corpus_fingerprint = saved
     assert rc == 0
     assert out_path.is_file()
     return out_path
 
 
+@pytest.fixture(scope="module")
+def _swept_result_path(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """One real sweep per module: every rescore case reads its payload from
+    this path, and each case that needs to alter it writes its own copy first,
+    so the twelve callers share one sweep instead of running twelve."""
+    return _run_local_sweep(tmp_path_factory.mktemp("rescore_sweep"))
+
+
 def test_attempt_and_sweep_persist_complete_raw_grading_evidence(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    _swept_result_path: Path,
 ) -> None:
-    out_path = _run_local_sweep(monkeypatch, tmp_path)
+    out_path = _swept_result_path
     data = json.loads(out_path.read_text(encoding="utf-8"))
 
     assert data["model"] == "example-model"
@@ -131,9 +147,11 @@ def test_attempt_and_sweep_persist_complete_raw_grading_evidence(
 
 
 def test_rescore_round_trip_offline_with_zero_network_model_or_sandbox_calls(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    monkeypatch: pytest.MonkeyPatch,
+    _swept_result_path: Path,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
-    out_path = _run_local_sweep(monkeypatch, tmp_path)
+    out_path = _swept_result_path
     capsys.readouterr()
 
     _block_all_live_io(monkeypatch)
@@ -241,12 +259,11 @@ def test_rescore_exits_nonzero_with_diff_on_mutated_summary_or_verdict(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
     mutator,
+    _swept_result_path: Path,
 ) -> None:
-    out_path = _run_local_sweep(monkeypatch, tmp_path)
-    capsys.readouterr()
-
-    data = json.loads(out_path.read_text(encoding="utf-8"))
+    data = json.loads(_swept_result_path.read_text(encoding="utf-8"))
     mutator(data)
+    out_path = tmp_path / "mutated_result.json"
     out_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
 
     _block_all_live_io(monkeypatch)
@@ -259,9 +276,11 @@ def test_rescore_exits_nonzero_with_diff_on_mutated_summary_or_verdict(
 
 
 def test_rescore_exits_nonzero_when_grader_verdict_changes(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    monkeypatch: pytest.MonkeyPatch,
+    _swept_result_path: Path,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
-    out_path = _run_local_sweep(monkeypatch, tmp_path)
+    out_path = _swept_result_path
     capsys.readouterr()
 
     _block_all_live_io(monkeypatch)
