@@ -230,7 +230,7 @@ def _run_single_node(
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
-        env=ac_sandbox.child_env(box, {}, port=None),
+        env=pytest_child_env(box),
         start_new_session=True,
         close_fds=True,
     )
@@ -246,6 +246,21 @@ def _run_single_node(
         return _read_junit_node_result(report_path, node_id, returncode), raw_stdout, returncode
     finally:
         report_path.unlink(missing_ok=True)
+
+
+def pytest_child_env(box: Path) -> dict[str, str]:
+    """The graded child's environment: the box env plus plugin autoload off.
+
+    One node runs per child and the verdict is read from JUnit XML in the
+    trusted parent, so autoloaded entry-point plugins can never contribute to
+    a graded verdict; their import scan was about 40% of every child's
+    startup (measured on a one-test workspace: 0.42s plain, 0.25s with the
+    flag). conftest.py files in the graded tree still load; only distribution
+    entry points are skipped."""
+    return {
+        **ac_sandbox.child_env(box, {}, port=None),
+        "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
+    }
 
 
 def run_pytest(cwd: Path, target: str = "", *, box: Path, prefix: list[str], timeout: int = 300) -> PytestRun:
@@ -388,7 +403,7 @@ def grader_preflight(tasks: list[dict] | None = None) -> dict[str, PytestRun]:
             capture_output=True,
             text=True,
             timeout=120,
-            env=ac_sandbox.child_env(box, {}, port=None),
+            env=pytest_child_env(box),
         )
         if proc.returncode != 0:
             raise SystemExit(

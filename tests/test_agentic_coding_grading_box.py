@@ -26,6 +26,7 @@ for _p in (_TESTS_DIR, _SUITE_DIR):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
+import ac_grading  # noqa: E402
 from _agentic_coding_helpers import (  # noqa: E402
     SANDBOX_CAPABILITY,
     SOCKET_CAPABILITY,
@@ -1150,6 +1151,19 @@ class TestGradingBox(unittest.TestCase):
         self.assertEqual(evidence["proxy_refused"], [], "the grading box reached the proxy")
         self.assertEqual(evidence["tampered"], ["hidden_test.py: symlink"])
         self.assertFalse(outcome.qualifies)
+
+    def test_the_graded_child_disables_pytest_plugin_autoload(self):
+        """One node runs per child and the verdict comes from JUnit XML read in
+        the trusted parent, so autoloaded entry-point plugins can never take
+        part in a verdict; their import scan was about 40% of every child's
+        startup. The env must still be the box env."""
+        with tempfile.TemporaryDirectory() as tmp:
+            box = Path(tmp)
+            env = ac_grading.pytest_child_env(box)
+        self.assertEqual(env["PYTEST_DISABLE_PLUGIN_AUTOLOAD"], "1")
+        self.assertEqual(env["HOME"], str(box / "home"))
+        self.assertEqual(env["TMPDIR"], str(box / "tmp"))
+        self.assertEqual(env["CLAUDE_CONFIG_DIR"], str(box / "claude-config"))
 
 
 if __name__ == "__main__":
