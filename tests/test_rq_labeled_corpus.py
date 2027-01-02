@@ -838,5 +838,42 @@ def test_the_plain_call_checks_what_it_wrote(monkeypatch, tmp_path):
         rq_labeled_corpus._cli([])
 
 
+def test_the_loader_enforces_the_provenance_it_documents(monkeypatch, tmp_path):
+    """A case missing the record its judgment claims fails the catalog load."""
+
+    def catalog_with(case):
+        path = tmp_path / "catalog.json"
+        path.write_text(json.dumps({"cases": [case]}), encoding="utf-8")
+        monkeypatch.setattr(rq_labeled_corpus, "CATALOG_FILE", path)
+        return rq_labeled_corpus._load_catalog()
+
+    base = {
+        "change_kind": "bug_fix",
+        "diff": "diff --git a/x b/x\n",
+        "review_comment": "this line is wrong",
+        "intent": "fix the wrong line",
+        "judgment": "acted_on",
+        "provenance": {
+            "repo": "quadseven/assay",
+            "pr": 1,
+            "comment_id": 2,
+            "path": "x",
+            "original_commit_id": "o",
+            "anchor_line": "x",
+            "fix_commit": "f",
+        },
+    }
+    assert catalog_with(base)[0].judgment == "acted_on"
+    no_fix = {**base, "provenance": {k: v for k, v in base["provenance"].items() if k != "fix_commit"}}
+    with pytest.raises(ValueError, match="fix commit"):
+        catalog_with(no_fix)
+    no_comment = {**base, "provenance": {k: v for k, v in base["provenance"].items() if k != "comment_id"}}
+    with pytest.raises(ValueError, match="comment id"):
+        catalog_with(no_comment)
+    declined = {**base, "judgment": "declined", "decline_reason": None}
+    with pytest.raises(ValueError, match="decline reason"):
+        catalog_with(declined)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

@@ -88,6 +88,12 @@ def _load_catalog() -> tuple[CuratedCase, ...]:
         prov = case.get("provenance")
         if not isinstance(prov, dict) or not prov.get("repo") or not prov.get("pr"):
             raise ValueError("every catalog case names its public provenance")
+        if not prov.get("comment_id"):
+            raise ValueError("every catalog case names its review-thread comment id")
+        if case["judgment"] == "acted_on" and not prov.get("fix_commit"):
+            raise ValueError("every acted_on catalog case names the fix commit that proves it")
+        if case["judgment"] == "declined" and not case.get("decline_reason"):
+            raise ValueError("every declined catalog case carries its decline reason")
         loaded.append(
             CuratedCase(
                 change_kind=case["change_kind"],
