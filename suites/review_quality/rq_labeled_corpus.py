@@ -1,19 +1,24 @@
 """A frozen slice of curated review comments for the review_quality suite.
 
-Each row pairs a unified diff with one review comment, its intent, and a
-synthetic judgment label: acted on (the suggestion landed) or declined.
-Declined rows carry a context-specific decline reason; acted-on rows omit it.
-The labels are a placeholder pending a maintainer labeling every row.
+Each row pairs a unified diff with one real review comment, its intent, and a
+judgment the public record proves: acted on (the fix commit is recorded in the
+sidecar's provenance) or declined (the review thread's decline reply, whose
+reason the row carries; acted-on rows omit it). The cases come from merged
+pull requests in public quadseven repositories only; the comment text and the
+diff hunk are verbatim excerpts from those threads, and the provenance map in
+the metadata sidecar names the repository, the pull request, the review-thread
+comment and, for acted-on rows, the fix commit for every row id. The labels
+stay pending a maintainer labeling every row: no reviewer is graded against
+them until that pass has read and accepted the evidence.
 A maintainer's labels live in labeled_review_comments.labels.json beside
 the frozen files: the plain regeneration reads that file when it is there
 and the frozen files follow from it, so a regeneration cannot drop a
 maintainer's judgment.
-The catalog contains 50 unique synthetic cases distributed evenly across all
-five change kinds (10 per kind, balanced between acted_on and declined), and
-row order is shuffled deterministically from a seed so the frozen slice is
-reproducible. Nothing here is taken from a real repository, so every row is
-public by design. validate_corpus also refuses a row whose published text
-matches the repository leak scanner.
+The catalog holds 50 unique real cases; their mix of change kinds is whatever
+the sources yielded, and the sidecar reports the strata so the slice's bias
+stays visible. Row order is shuffled deterministically from a seed so the
+frozen slice is reproducible. validate_corpus also refuses a row whose
+published text matches the repository leak scanner.
 """
 
 from __future__ import annotations
@@ -39,10 +44,12 @@ SLICE_SIZE = 50
 KINDS = ("refactor", "bug_fix", "feature", "config", "dependency_bump")
 JUDGMENTS = ("acted_on", "declined")
 
-# Where the acted_on / declined labels come from.
-LABEL_SOURCE = "curated-synthetic-pending-maintainer-labeling"
+# Where the acted_on / declined labels come from: the public record of each
+# review thread (a named fix commit, or the decline reply in the thread).
+LABEL_SOURCE = "public-pr-review-thread-outcomes"
 
 _HERE = Path(__file__).resolve().parent
+CATALOG_FILE = _HERE / "labeled_review_comments_catalog.json"
 DATA_FILE = _HERE / "labeled_review_comments.json"
 METADATA_FILE = _HERE / "labeled_review_comments.metadata.json"
 LABELS_FILE = _HERE / "labeled_review_comments.labels.json"
@@ -52,7 +59,7 @@ _REQUIRED_FIELDS = frozenset({"row_id", "change_kind", "judgment", "diff", "revi
 
 @dataclass(frozen=True)
 class CuratedCase:
-    """One synthetic review-comment case with a label pending maintainer review."""
+    """One real review-comment case with the public record that proves its label."""
 
     change_kind: str
     diff: str
@@ -60,869 +67,48 @@ class CuratedCase:
     intent: str
     judgment: str
     decline_reason: str | None = None
+    provenance: dict | None = None
 
 
-CURATED_CASES: tuple[CuratedCase, ...] = (
-    # --- refactor (10 cases: 5 acted_on, 5 declined) ---
-    CuratedCase(
-        change_kind="refactor",
-        diff=(
-            "diff --git a/pkg/format.py b/pkg/format.py\n"
-            "--- a/pkg/format.py\n"
-            "+++ b/pkg/format.py\n"
-            "@@ -1,6 +1,8 @@\n"
-            " def render_summary(record):\n"
-            '-    return "\\t".join(str(field) for field in record)\n'
-            "+    return _join_fields(record)\n"
-            " \n"
-            " def render_detail(record):\n"
-            '-    return "\\t".join(str(field) for field in record)\n'
-            "+    return _join_fields(record)\n"
-            "+\n"
-            "+def _join_fields(record):\n"
-            '+    return "\\t".join(str(field) for field in record)\n'
-        ),
-        review_comment="extract the duplicated tab-joining logic into a shared private helper so both renderers stay consistent",
-        intent="reduce duplication across the formatting call sites",
-        judgment="acted_on",
-    ),
-    CuratedCase(
-        change_kind="refactor",
-        diff=(
-            "diff --git a/pkg/parser.py b/pkg/parser.py\n"
-            "--- a/pkg/parser.py\n"
-            "+++ b/pkg/parser.py\n"
-            "@@ -10,9 +10,7 @@\n"
-            " def parse_header(line):\n"
-            "-    if line:\n"
-            "-        if ':' in line:\n"
-            "-            key, value = line.split(':', 1)\n"
-            "-            return key.strip().lower(), value.strip()\n"
-            "-    return None\n"
-            "+    if not line or ':' not in line:\n"
-            "+        return None\n"
-            "+    key, value = line.split(':', 1)\n"
-            "+    return key.strip().lower(), value.strip()\n"
-        ),
-        review_comment="flatten the nested conditionals with an early return so the error path is obvious at the top",
-        intent="simplify control flow with guard clauses",
-        judgment="acted_on",
-    ),
-    CuratedCase(
-        change_kind="refactor",
-        diff=(
-            "diff --git a/pkg/archive.py b/pkg/archive.py\n"
-            "--- a/pkg/archive.py\n"
-            "+++ b/pkg/archive.py\n"
-            "@@ -4,6 +4,5 @@\n"
-            " def read_manifest(path):\n"
-            "-    handle = open(path, encoding='utf-8')\n"
-            "-    data = handle.read()\n"
-            "-    handle.close()\n"
-            "-    return data\n"
-            "+    with open(path, encoding='utf-8') as handle:\n"
-            "+        return handle.read()\n"
-        ),
-        review_comment="use a context manager so the file descriptor is closed even if read() raises an error",
-        intent="prevent file handle leaks during refactor",
-        judgment="acted_on",
-    ),
-    CuratedCase(
-        change_kind="refactor",
-        diff=(
-            "diff --git a/pkg/state.py b/pkg/state.py\n"
-            "--- a/pkg/state.py\n"
-            "+++ b/pkg/state.py\n"
-            "@@ -1,5 +1,5 @@\n"
-            "-def _normalize_batch(data):\n"
-            "-    return [normalize(item) for item in data]\n"
-            "+def _normalize_batch(records):\n"
-            "+    return [normalize(record) for record in records]\n"
-        ),
-        review_comment="rename the private helper parameter from `data` to `records` to match the domain terminology used across this module",
-        intent="align internal naming with domain terms",
-        judgment="acted_on",
-    ),
-    CuratedCase(
-        change_kind="refactor",
-        diff=(
-            "diff --git a/pkg/metrics.py b/pkg/metrics.py\n"
-            "--- a/pkg/metrics.py\n"
-            "+++ b/pkg/metrics.py\n"
-            "@@ -1,7 +1,7 @@\n"
-            "+DEFAULT_WINDOW_SECONDS = 300\n"
-            "+\n"
-            " def rollup(samples, window=None):\n"
-            "-    span = window if window is not None else 300\n"
-            "+    span = window if window is not None else DEFAULT_WINDOW_SECONDS\n"
-            "     return bucketize(samples, span)\n"
-        ),
-        review_comment="hoist the magic number 300 into a named module constant so callers and tests can reference the same default window",
-        intent="replace magic constant with a named symbol",
-        judgment="acted_on",
-    ),
-    CuratedCase(
-        change_kind="refactor",
-        diff=(
-            "diff --git a/pkg/report.py b/pkg/report.py\n"
-            "--- a/pkg/report.py\n"
-            "+++ b/pkg/report.py\n"
-            "@@ -1,4 +1,4 @@\n"
-            "-class Report:\n"
-            "+class SummaryReport:\n"
-            "     def build(self):\n"
-            "         return self.rows\n"
-        ),
-        review_comment="rename the public `Report` class to `SummaryReport` and split `pkg/report.py` into three separate files",
-        intent="enforce single-class-per-file separation",
-        judgment="declined",
-        decline_reason="renaming the exported `Report` class breaks downstream imports without a deprecation cycle, and splitting a 40-line module is out of scope",
-    ),
-    CuratedCase(
-        change_kind="refactor",
-        diff=(
-            "diff --git a/pkg/tokenizer.py b/pkg/tokenizer.py\n"
-            "--- a/pkg/tokenizer.py\n"
-            "+++ b/pkg/tokenizer.py\n"
-            "@@ -12,6 +12,6 @@\n"
-            " def count_tokens(lines):\n"
-            "-    total = 0\n"
-            "-    for line in lines:\n"
-            "-        total += len(line.split())\n"
-            "-    return total\n"
-            "+    copied = [str(line) for line in list(lines)]\n"
-            "+    return sum(len(item.split()) for item in copied)\n"
-        ),
-        review_comment="materialize `lines` into an intermediate list of strings first so it is easier to inspect in a debugger",
-        intent="improve step-through debuggability",
-        judgment="declined",
-        decline_reason="materializing the entire stream into memory causes a hot-path allocation regression on large inputs; streaming iteration is intentional",
-    ),
-    CuratedCase(
-        change_kind="refactor",
-        diff=(
-            "diff --git a/pkg/client_helpers.py b/pkg/client_helpers.py\n"
-            "--- a/pkg/client_helpers.py\n"
-            "+++ b/pkg/client_helpers.py\n"
-            "@@ -1,4 +1,4 @@\n"
-            "-def build_url(base, path):\n"
-            "-    return f\"{base.rstrip('/')}/{path.lstrip('/')}\"\n"
-            "+def build_url(base_url, endpoint_path):\n"
-            "+    return f\"{base_url.rstrip('/')}/{endpoint_path.lstrip('/')}\"\n"
-        ),
-        review_comment="rename the public keyword parameters `base` and `path` to `base_url` and `endpoint_path`",
-        intent="make parameter names more verbose",
-        judgment="declined",
-        decline_reason="existing callers pass `base=` and `path=` as keyword arguments, so renaming public parameters breaks the API contract",
-    ),
-    CuratedCase(
-        change_kind="refactor",
-        diff=(
-            "diff --git a/pkg/math_utils.py b/pkg/math_utils.py\n"
-            "--- a/pkg/math_utils.py\n"
-            "+++ b/pkg/math_utils.py\n"
-            "@@ -1,3 +1,3 @@\n"
-            " def clamp(value, low, high):\n"
-            "-    return max(low, min(high, value))\n"
-            "+    return min(high, max(low, value))\n"
-        ),
-        review_comment="prefer `min(high, max(low, value))` over `max(low, min(high, value))` for personal readability",
-        intent="adjust expression order to match reviewer preference",
-        judgment="declined",
-        decline_reason="both forms are mathematically identical for valid bounds; low-value style nitpick that adds diff churn without improving clarity",
-    ),
-    CuratedCase(
-        change_kind="refactor",
-        diff=(
-            "diff --git a/pkg/codec.py b/pkg/codec.py\n"
-            "--- a/pkg/codec.py\n"
-            "+++ b/pkg/codec.py\n"
-            "@@ -1,5 +1,9 @@\n"
-            "-def encode_line(payload):\n"
-            "-    return payload.strip() + '\\n'\n"
-            "+class LineEncoder:\n"
-            "+    def encode(self, payload):\n"
-            "+        return payload.strip() + '\\n'\n"
-        ),
-        review_comment="wrap this two-line `encode_line` function in a `LineEncoder` class in case we add stateful encoders later",
-        intent="prepare for speculative future extensibility",
-        judgment="declined",
-        decline_reason="wrapping a stateless two-line helper in a class adds boilerplate and breaks callers for a speculative requirement not in scope",
-    ),
-    # --- bug_fix (10 cases: 5 acted_on, 5 declined) ---
-    CuratedCase(
-        change_kind="bug_fix",
-        diff=(
-            "diff --git a/pkg/paging.py b/pkg/paging.py\n"
-            "--- a/pkg/paging.py\n"
-            "+++ b/pkg/paging.py\n"
-            "@@ -1,3 +1,3 @@\n"
-            " def page(items, page_number, page_size):\n"
-            "     start = page_number * page_size\n"
-            "-    return items[start : start + page_size + 1]\n"
-            "+    return items[start : start + page_size]\n"
-        ),
-        review_comment="the slice upper bound is off by one; use `start + page_size` so each page returns at most `page_size` items",
-        intent="fix off-by-one page length bug",
-        judgment="acted_on",
-    ),
-    CuratedCase(
-        change_kind="bug_fix",
-        diff=(
-            "diff --git a/pkg/billing.py b/pkg/billing.py\n"
-            "--- a/pkg/billing.py\n"
-            "+++ b/pkg/billing.py\n"
-            "@@ -4,7 +4,8 @@\n"
-            "     try:\n"
-            "         gateway.charge(order.total, order.card)\n"
-            "     except Exception:\n"
-            "-        pass\n"
-            '+        order.status = "failed"\n'
-            "+        raise\n"
-            '     order.status = "paid"\n'
-        ),
-        review_comment="do not swallow the charge exception; mark the order failed and re-raise so failed payments are never recorded as paid",
-        intent="prevent silent payment failures",
-        judgment="acted_on",
-    ),
-    CuratedCase(
-        change_kind="bug_fix",
-        diff=(
-            "diff --git a/pkg/tags.py b/pkg/tags.py\n"
-            "--- a/pkg/tags.py\n"
-            "+++ b/pkg/tags.py\n"
-            "@@ -1,4 +1,5 @@\n"
-            "-def add_tag(tag, tags=[]):\n"
-            "+def add_tag(tag, tags=None):\n"
-            "+    tags = [] if tags is None else tags\n"
-            "     tags.append(tag)\n"
-            "     return tags\n"
-        ),
-        review_comment="replace the mutable list default with `None` so tags from earlier calls do not leak into subsequent calls",
-        intent="eliminate shared mutable default argument bug",
-        judgment="acted_on",
-    ),
-    CuratedCase(
-        change_kind="bug_fix",
-        diff=(
-            "diff --git a/pkg/stats.py b/pkg/stats.py\n"
-            "--- a/pkg/stats.py\n"
-            "+++ b/pkg/stats.py\n"
-            "@@ -1,3 +1,5 @@\n"
-            " def mean(values):\n"
-            "+    if not values:\n"
-            "+        return 0.0\n"
-            "     return sum(values) / len(values)\n"
-        ),
-        review_comment="guard against an empty sequence before dividing by `len(values)` to prevent a `ZeroDivisionError` on empty batches",
-        intent="handle empty input without crashing",
-        judgment="acted_on",
-    ),
-    CuratedCase(
-        change_kind="bug_fix",
-        diff=(
-            "diff --git a/pkg/auth.py b/pkg/auth.py\n"
-            "--- a/pkg/auth.py\n"
-            "+++ b/pkg/auth.py\n"
-            "@@ -1,4 +1,6 @@\n"
-            "+import hmac\n"
-            "+\n"
-            " def verify_signature(expected, provided):\n"
-            "-    return expected == provided\n"
-            "+    return hmac.compare_digest(expected, provided)\n"
-        ),
-        review_comment="use `hmac.compare_digest` instead of `==` so signature verification does not leak timing information",
-        intent="prevent timing side-channel in signature check",
-        judgment="acted_on",
-    ),
-    CuratedCase(
-        change_kind="bug_fix",
-        diff=(
-            "diff --git a/pkg/cache.py b/pkg/cache.py\n"
-            "--- a/pkg/cache.py\n"
-            "+++ b/pkg/cache.py\n"
-            "@@ -8,5 +8,6 @@\n"
-            " def lookup(cache, key):\n"
-            "     if key not in cache:\n"
-            "         return None\n"
-            "+    import copy\n"
-            "+    return copy.deepcopy(cache[key])\n"
-        ),
-        review_comment="return a `copy.deepcopy` on every cache lookup so callers cannot mutate cached objects",
-        intent="defensively isolate cached values",
-        judgment="declined",
-        decline_reason="deep-copying on every read introduces a severe hot-path latency regression; cached values are immutable dataclasses by contract",
-    ),
-    CuratedCase(
-        change_kind="bug_fix",
-        diff=(
-            "diff --git a/pkg/dates.py b/pkg/dates.py\n"
-            "--- a/pkg/dates.py\n"
-            "+++ b/pkg/dates.py\n"
-            "@@ -1,4 +1,4 @@\n"
-            " def parse_iso_date(raw):\n"
-            "     if not raw:\n"
-            "-        return None\n"
-            "+        raise ValueError('date string is required')\n"
-            "     return date.fromisoformat(raw)\n"
-        ),
-        review_comment="raise `ValueError` instead of returning `None` when `raw` is empty while fixing the timezone parsing bug",
-        intent="make empty input fail loudly",
-        judgment="declined",
-        decline_reason="existing callers rely on `None` for optional blank date fields; changing the return contract breaks callers and is unrelated to the timezone fix",
-    ),
-    CuratedCase(
-        change_kind="bug_fix",
-        diff=(
-            "diff --git a/pkg/worker.py b/pkg/worker.py\n"
-            "--- a/pkg/worker.py\n"
-            "+++ b/pkg/worker.py\n"
-            "@@ -14,6 +14,8 @@\n"
-            " def process_job(job):\n"
-            "     if job.attempts >= job.max_attempts:\n"
-            "         return 'dead_letter'\n"
-            "+    # Increment attempts before running\n"
-            "     job.attempts += 1\n"
-            "     return run(job)\n"
-        ),
-        review_comment="add an inline comment above `job.attempts += 1` explaining that it increments attempts",
-        intent="document obvious line of code",
-        judgment="declined",
-        decline_reason="low-value style nitpick; the statement `job.attempts += 1` is self-explanatory and a redundant comment adds noise",
-    ),
-    CuratedCase(
-        change_kind="bug_fix",
-        diff=(
-            "diff --git a/pkg/ledger.py b/pkg/ledger.py\n"
-            "--- a/pkg/ledger.py\n"
-            "+++ b/pkg/ledger.py\n"
-            "@@ -20,4 +20,4 @@\n"
-            " def balance_cents(entries):\n"
-            "-    return sum(entry.amount for entry in entries)\n"
-            "+    return sum(int(entry.amount) for entry in entries)\n"
-        ),
-        review_comment="while fixing this rounding bug, also migrate the entire ledger module from integer cents to `Decimal`",
-        intent="standardize currency representation",
-        judgment="declined",
-        decline_reason="migrating the whole ledger storage format to `Decimal` is a large out-of-scope refactor that requires a separate design doc and migration",
-    ),
-    CuratedCase(
-        change_kind="bug_fix",
-        diff=(
-            "diff --git a/pkg/queue.py b/pkg/queue.py\n"
-            "--- a/pkg/queue.py\n"
-            "+++ b/pkg/queue.py\n"
-            "@@ -5,6 +5,6 @@\n"
-            " def dequeue(items):\n"
-            "     if not items:\n"
-            "         return None\n"
-            "-    return items.pop(0)\n"
-            "+    return items.pop()\n"
-        ),
-        review_comment="use `items.pop()` instead of `items.pop(0)` to avoid O(n) list shifting",
-        intent="avoid linear shift cost",
-        judgment="declined",
-        decline_reason="switching `pop(0)` to `pop()` reverses FIFO queue ordering into LIFO and breaks callers; use `collections.deque` in a follow-up instead",
-    ),
-    # --- feature (10 cases: 5 acted_on, 5 declined) ---
-    CuratedCase(
-        change_kind="feature",
-        diff=(
-            "diff --git a/pkg/client.py b/pkg/client.py\n"
-            "--- a/pkg/client.py\n"
-            "+++ b/pkg/client.py\n"
-            "@@ -1,4 +1,11 @@\n"
-            " def get(self, path):\n"
-            "-    return self._session.get(path)\n"
-            "+    return self._session.get(path, timeout=self._timeout)\n"
-            "+\n"
-            "+def get_with_retries(self, path, attempts=3):\n"
-            "+    for attempt in range(attempts):\n"
-            "+        try:\n"
-            "+            return self.get(path)\n"
-            "+        except TransientError:\n"
-            "+            if attempt == attempts - 1:\n"
-            "+                raise\n"
-        ),
-        review_comment="pass an explicit timeout to `_session.get` and re-raise on the final failed retry instead of returning `None`",
-        intent="prevent hung sockets and silent retry exhaustion",
-        judgment="acted_on",
-    ),
-    CuratedCase(
-        change_kind="feature",
-        diff=(
-            "diff --git a/pkg/store.py b/pkg/store.py\n"
-            "--- a/pkg/store.py\n"
-            "+++ b/pkg/store.py\n"
-            "@@ -1,4 +1,8 @@\n"
-            " def put(self, key, value):\n"
-            "     self._store[key] = value\n"
-            "+\n"
-            "+def put_validated(self, key, value):\n"
-            "+    if not isinstance(key, str) or not key.strip():\n"
-            '+        raise ValueError("key must be a non-empty string")\n'
-            "+    self._store[key] = value\n"
-        ),
-        review_comment="reject blank or non-string keys at the boundary so invalid keys cannot silently corrupt the index",
-        intent="validate user input before persistence",
-        judgment="acted_on",
-    ),
-    CuratedCase(
-        change_kind="feature",
-        diff=(
-            "diff --git a/pkg/search.py b/pkg/search.py\n"
-            "--- a/pkg/search.py\n"
-            "+++ b/pkg/search.py\n"
-            "@@ -1,4 +1,4 @@\n"
-            " def find_by_slug(conn, slug):\n"
-            "-    sql = f\"SELECT id, title FROM articles WHERE slug = '{slug}'\"\n"
-            "-    return conn.execute(sql).fetchall()\n"
-            '+    sql = "SELECT id, title FROM articles WHERE slug = ?"\n'
-            "+    return conn.execute(sql, (slug,)).fetchall()\n"
-        ),
-        review_comment="bind `slug` as a parameterized query argument instead of interpolating it into the SQL string",
-        intent="prevent SQL injection in new search endpoint",
-        judgment="acted_on",
-    ),
-    CuratedCase(
-        change_kind="feature",
-        diff=(
-            "diff --git a/pkg/feed.py b/pkg/feed.py\n"
-            "--- a/pkg/feed.py\n"
-            "+++ b/pkg/feed.py\n"
-            "@@ -1,4 +1,7 @@\n"
-            " def items(self, limit=50):\n"
-            "     return self._store.items()[:limit]\n"
-            "+\n"
-            "+def items_since(self, since, limit=50):\n"
-            "+    if limit < 1:\n"
-            '+        raise ValueError("limit must be positive")\n'
-            "+    return [item for item in self._store.items() if item.updated >= since][:limit]\n"
-        ),
-        review_comment="validate that `limit >= 1` on `items_since` so negative limits do not slice from the end of the list",
-        intent="prevent surprising negative-slice behavior",
-        judgment="acted_on",
-    ),
-    CuratedCase(
-        change_kind="feature",
-        diff=(
-            "diff --git a/pkg/exporter.py b/pkg/exporter.py\n"
-            "--- a/pkg/exporter.py\n"
-            "+++ b/pkg/exporter.py\n"
-            "@@ -1,6 +1,7 @@\n"
-            " def export_csv(rows, destination):\n"
-            "-    lock.acquire()\n"
-            "-    write_rows(rows, destination)\n"
-            "-    lock.release()\n"
-            "+    with lock:\n"
-            "+        write_rows(rows, destination)\n"
-        ),
-        review_comment="acquire `lock` with a `with` block so an I/O error in `write_rows` cannot permanently deadlock subsequent exports",
-        intent="avoid leaked lock on exception",
-        judgment="acted_on",
-    ),
-    CuratedCase(
-        change_kind="feature",
-        diff=(
-            "diff --git a/pkg/webhook.py b/pkg/webhook.py\n"
-            "--- a/pkg/webhook.py\n"
-            "+++ b/pkg/webhook.py\n"
-            "@@ -1,5 +1,6 @@\n"
-            " def dispatch_event(event, url):\n"
-            "-    return post_json(url, event.to_dict())\n"
-            "+    payload = event.to_dict()\n"
-            "+    payload['schema_version'] = 2\n"
-            "+    return post_json(url, payload)\n"
-        ),
-        review_comment="bump the webhook payload `schema_version` to 2 and drop legacy fields in this PR",
-        intent="clean up webhook payload schema",
-        judgment="declined",
-        decline_reason="dropping legacy webhook fields breaks existing subscribers; schema v2 needs a versioned endpoint and deprecation window",
-    ),
-    CuratedCase(
-        change_kind="feature",
-        diff=(
-            "diff --git a/pkg/router.py b/pkg/router.py\n"
-            "--- a/pkg/router.py\n"
-            "+++ b/pkg/router.py\n"
-            "@@ -10,5 +10,7 @@\n"
-            " def match_route(routes, path):\n"
-            "     for route in routes:\n"
-            "-        if route.pattern.match(path):\n"
-            "+        import re\n"
-            "+        if re.compile(route.raw_pattern).match(path):\n"
-            "             return route\n"
-            "     return None\n"
-        ),
-        review_comment="compile `route.raw_pattern` inside `match_route` so `Route` objects do not need to store precompiled regexes",
-        intent="simplify the Route data structure",
-        judgment="declined",
-        decline_reason="recompiling regexes on every incoming request creates a hot-path CPU regression; precompiled patterns on `Route` are deliberate",
-    ),
-    CuratedCase(
-        change_kind="feature",
-        diff=(
-            "diff --git a/pkg/cli.py b/pkg/cli.py\n"
-            "--- a/pkg/cli.py\n"
-            "+++ b/pkg/cli.py\n"
-            "@@ -1,4 +1,6 @@\n"
-            " def add_export_flags(parser):\n"
-            '     parser.add_argument("--format", choices=("json", "csv"), default="json")\n'
-            '+    parser.add_argument("--output", default="-")\n'
-        ),
-        review_comment="also add YAML, Parquet, and Excel output formats to `--format` in this change",
-        intent="expand export format support",
-        judgment="declined",
-        decline_reason="adding Parquet and Excel writers introduces heavy optional dependencies and is out of scope for this JSON/CSV export PR",
-    ),
-    CuratedCase(
-        change_kind="feature",
-        diff=(
-            "diff --git a/pkg/notify.py b/pkg/notify.py\n"
-            "--- a/pkg/notify.py\n"
-            "+++ b/pkg/notify.py\n"
-            "@@ -1,4 +1,4 @@\n"
-            " def format_subject(prefix, title):\n"
-            '-    return f"[{prefix}] {title}"\n'
-            "+    return '[{}] {}'.format(prefix, title)\n"
-        ),
-        review_comment="use `str.format()` instead of an f-string for `format_subject`",
-        intent="prefer older string formatting style",
-        judgment="declined",
-        decline_reason="low-value style nitpick; the codebase targets Python 3.12 and standardizes on f-strings for readability",
-    ),
-    CuratedCase(
-        change_kind="feature",
-        diff=(
-            "diff --git a/pkg/pagination.py b/pkg/pagination.py\n"
-            "--- a/pkg/pagination.py\n"
-            "+++ b/pkg/pagination.py\n"
-            "@@ -1,5 +1,5 @@\n"
-            " def list_events(cursor=None, limit=25):\n"
-            "-    return fetch_page(cursor=cursor, limit=limit)\n"
-            "+    return fetch_page(offset=0 if cursor is None else int(cursor), limit=limit)\n"
-        ),
-        review_comment="replace opaque cursor pagination with integer `offset` pagination so clients can jump to arbitrary page numbers",
-        intent="allow random-access page jumps",
-        judgment="declined",
-        decline_reason="integer offsets degrade to full table scans on large tables and break the cursor contract already published to API clients",
-    ),
-    # --- config (10 cases: 5 acted_on, 5 declined) ---
-    CuratedCase(
-        change_kind="config",
-        diff=(
-            "diff --git a/config/service.yaml b/config/service.yaml\n"
-            "--- a/config/service.yaml\n"
-            "+++ b/config/service.yaml\n"
-            "@@ -1,3 +1,3 @@\n"
-            " upstream_url: https://api.example.com/v1\n"
-            "-verify_tls: false\n"
-            "+verify_tls: true\n"
-        ),
-        review_comment="keep `verify_tls: true` in the default service config so production deployments never disable certificate validation",
-        intent="enforce TLS certificate verification by default",
-        judgment="acted_on",
-    ),
-    CuratedCase(
-        change_kind="config",
-        diff=(
-            "diff --git a/config/server.yaml b/config/server.yaml\n"
-            "--- a/config/server.yaml\n"
-            "+++ b/config/server.yaml\n"
-            "@@ -1,3 +1,3 @@\n"
-            "-connect_timeout_seconds: 0\n"
-            "+connect_timeout_seconds: 15\n"
-            " read_timeout_seconds: 30\n"
-        ),
-        review_comment="set a finite `connect_timeout_seconds` instead of `0` so stalled upstream peers cannot exhaust worker slots indefinitely",
-        intent="prevent unbounded socket hangs",
-        judgment="acted_on",
-    ),
-    CuratedCase(
-        change_kind="config",
-        diff=(
-            "diff --git a/config/features.yaml b/config/features.yaml\n"
-            "--- a/config/features.yaml\n"
-            "+++ b/config/features.yaml\n"
-            "@@ -1,3 +1,3 @@\n"
-            " rollout_stage: canary\n"
-            "-beta_checkout_enabled: true\n"
-            "+beta_checkout_enabled: false\n"
-        ),
-        review_comment="default `beta_checkout_enabled` to `false` so unfinished checkout code stays behind the feature flag until explicitly enabled",
-        intent="keep incomplete feature gated off by default",
-        judgment="acted_on",
-    ),
-    CuratedCase(
-        change_kind="config",
-        diff=(
-            "diff --git a/config/logging.yaml b/config/logging.yaml\n"
-            "--- a/config/logging.yaml\n"
-            "+++ b/config/logging.yaml\n"
-            "@@ -1,3 +1,3 @@\n"
-            " format: json\n"
-            "-log_request_headers: true\n"
-            "+log_request_headers: false\n"
-        ),
-        review_comment="disable `log_request_headers` by default so Authorization tokens and session cookies are not written to plaintext logs",
-        intent="prevent credential leakage into application logs",
-        judgment="acted_on",
-    ),
-    CuratedCase(
-        change_kind="config",
-        diff=(
-            "diff --git a/config/limits.yaml b/config/limits.yaml\n"
-            "--- a/config/limits.yaml\n"
-            "+++ b/config/limits.yaml\n"
-            "@@ -1,3 +1,3 @@\n"
-            "-max_upload_bytes: 0\n"
-            "+max_upload_bytes: 10485760\n"
-            " max_concurrent_uploads: 8\n"
-        ),
-        review_comment="cap `max_upload_bytes` at 10 MiB instead of `0` (unlimited) to protect the service from memory exhaustion",
-        intent="enforce bounded upload size",
-        judgment="acted_on",
-    ),
-    CuratedCase(
-        change_kind="config",
-        diff=(
-            "diff --git a/config/logging.yaml b/config/logging.yaml\n"
-            "--- a/config/logging.yaml\n"
-            "+++ b/config/logging.yaml\n"
-            "@@ -1,3 +1,3 @@\n"
-            "-log_level: warning\n"
-            "+log_level: debug\n"
-            " format: json\n"
-        ),
-        review_comment="switch the default production `log_level` to `debug` so every request body is always logged",
-        intent="maximize log verbosity in production",
-        judgment="declined",
-        decline_reason="enabling `debug` logging in production causes a hot-path I/O and log-volume regression; use per-route sampling or temporary overrides instead",
-    ),
-    CuratedCase(
-        change_kind="config",
-        diff=(
-            "diff --git a/config/network.yaml b/config/network.yaml\n"
-            "--- a/config/network.yaml\n"
-            "+++ b/config/network.yaml\n"
-            "@@ -1,3 +1,3 @@\n"
-            "-bind_host: 192.0.2.10\n"
-            "+bind_host: 0.0.0.0\n"
-            " bind_port: 8080\n"
-        ),
-        review_comment="hardcode `0.0.0.0` in the example config instead of the documentation placeholder IP",
-        intent="bind all interfaces in the example config",
-        judgment="declined",
-        decline_reason="binding all interfaces by default exposes an unauthenticated admin port; keeping an explicit interface placeholder in the example is safer",
-    ),
-    CuratedCase(
-        change_kind="config",
-        diff=(
-            "diff --git a/config/cache.yaml b/config/cache.yaml\n"
-            "--- a/config/cache.yaml\n"
-            "+++ b/config/cache.yaml\n"
-            "@@ -1,3 +1,3 @@\n"
-            "-ttl_seconds: 60\n"
-            "+cache_ttl_sec: 60\n"
-            " max_entries: 1000\n"
-        ),
-        review_comment="rename the config key `ttl_seconds` to `cache_ttl_sec` to save two characters",
-        intent="shorten config key name",
-        judgment="declined",
-        decline_reason="renaming an existing config key breaks every deployed `cache.yaml` file without a deprecation fallback",
-    ),
-    CuratedCase(
-        change_kind="config",
-        diff=(
-            "diff --git a/config/service.yaml b/config/service.yaml\n"
-            "--- a/config/service.yaml\n"
-            "+++ b/config/service.yaml\n"
-            "@@ -1,4 +1,4 @@\n"
-            "-retries: 3\n"
-            "-timeout: 10\n"
-            "+timeout: 10\n"
-            "+retries: 3\n"
-        ),
-        review_comment="reorder `retries` and `timeout` alphabetically in `config/service.yaml`",
-        intent="sort YAML keys alphabetically",
-        judgment="declined",
-        decline_reason="low-value style nitpick; keys in `config/service.yaml` are grouped logically by subsystem and no linter enforces alphabetical order",
-    ),
-    CuratedCase(
-        change_kind="config",
-        diff=(
-            "diff --git a/config/pool.yaml b/config/pool.yaml\n"
-            "--- a/config/pool.yaml\n"
-            "+++ b/config/pool.yaml\n"
-            "@@ -1,3 +1,3 @@\n"
-            " min_connections: 2\n"
-            "-max_connections: 20\n"
-            "+max_connections: 200\n"
-        ),
-        review_comment="also rewrite the YAML loader to use TOML in this timeout-tuning PR",
-        intent="migrate configuration format from YAML to TOML",
-        judgment="declined",
-        decline_reason="migrating all deployment configs from YAML to TOML is out of scope for a pool-sizing adjustment and requires operator migration steps",
-    ),
-    # --- dependency_bump (10 cases: 5 acted_on, 5 declined) ---
-    CuratedCase(
-        change_kind="dependency_bump",
-        diff=(
-            "diff --git a/requirements.txt b/requirements.txt\n"
-            "--- a/requirements.txt\n"
-            "+++ b/requirements.txt\n"
-            "@@ -1,2 +1,2 @@\n"
-            "-requests>=2.28.0\n"
-            "+requests==2.32.3\n"
-        ),
-        review_comment="pin `requests` to an exact version (`2.32.3`) instead of an open lower bound so CI and release builds stay reproducible",
-        intent="ensure deterministic dependency resolution",
-        judgment="acted_on",
-    ),
-    CuratedCase(
-        change_kind="dependency_bump",
-        diff=(
-            "diff --git a/pyproject.toml b/pyproject.toml\n"
-            "--- a/pyproject.toml\n"
-            "+++ b/pyproject.toml\n"
-            "@@ -8,3 +8,3 @@\n"
-            " dependencies = [\n"
-            '-    "urllib3==2.0.4",\n'
-            '+    "urllib3==2.2.3",\n'
-            " ]\n"
-        ),
-        review_comment="bump `urllib3` to `2.2.3` to pick up the redirect header stripping security fix",
-        intent="remediate known HTTP client security vulnerability",
-        judgment="acted_on",
-    ),
-    CuratedCase(
-        change_kind="dependency_bump",
-        diff=(
-            "diff --git a/requirements-dev.txt b/requirements-dev.txt\n"
-            "--- a/requirements-dev.txt\n"
-            "+++ b/requirements-dev.txt\n"
-            "@@ -1,2 +1,2 @@\n"
-            "-pytest==7.4.0\n"
-            "+pytest==8.3.4\n"
-        ),
-        review_comment="update the lockfile alongside this `pytest` bump so `uv sync --locked` does not fail in CI",
-        intent="keep lockfile synchronized with declared dev dependencies",
-        judgment="acted_on",
-    ),
-    CuratedCase(
-        change_kind="dependency_bump",
-        diff=(
-            "diff --git a/pyproject.toml b/pyproject.toml\n"
-            "--- a/pyproject.toml\n"
-            "+++ b/pyproject.toml\n"
-            "@@ -12,4 +12,4 @@\n"
-            " [project.optional-dependencies]\n"
-            " dev = [\n"
-            '-    "ruff==0.14.0",\n'
-            '+    "ruff==0.15.10",\n'
-            " ]\n"
-        ),
-        review_comment="match the `ruff` version in `pyproject.toml` to the exact `0.15.10` version pinned by CI so local and CI lint results agree",
-        intent="eliminate local-vs-CI linter version drift",
-        judgment="acted_on",
-    ),
-    CuratedCase(
-        change_kind="dependency_bump",
-        diff=(
-            "diff --git a/pyproject.toml b/pyproject.toml\n"
-            "--- a/pyproject.toml\n"
-            "+++ b/pyproject.toml\n"
-            "@@ -5,3 +5,3 @@\n"
-            " dependencies = [\n"
-            '-    "PyYAML==5.4.1",\n'
-            '+    "PyYAML==6.0.2",\n'
-            " ]\n"
-        ),
-        review_comment="upgrade `PyYAML` to `6.0.2` because `5.4.1` fails to build wheels under Cython 3 on Python 3.12",
-        intent="fix source install failures on Python 3.12",
-        judgment="acted_on",
-    ),
-    CuratedCase(
-        change_kind="dependency_bump",
-        diff=(
-            "diff --git a/pyproject.toml b/pyproject.toml\n"
-            "--- a/pyproject.toml\n"
-            "+++ b/pyproject.toml\n"
-            "@@ -5,3 +5,3 @@\n"
-            " dependencies = [\n"
-            '-    "pydantic>=1.10,<2",\n'
-            '+    "pydantic>=2.9,<3",\n'
-            " ]\n"
-        ),
-        review_comment="jump `pydantic` from v1 to v2 in this routine patch-update PR",
-        intent="move to latest major version immediately",
-        judgment="declined",
-        decline_reason="upgrading `pydantic` from v1 to v2 is a breaking major-version migration that requires rewriting validators and model serialization in a dedicated PR",
-    ),
-    CuratedCase(
-        change_kind="dependency_bump",
-        diff=(
-            "diff --git a/requirements.txt b/requirements.txt\n"
-            "--- a/requirements.txt\n"
-            "+++ b/requirements.txt\n"
-            "@@ -1,3 +1,3 @@\n"
-            "-httpx==0.27.2\n"
-            "+httpx>=0.27.0\n"
-            " anyio==4.6.2\n"
-        ),
-        review_comment="unpin `httpx` to `>=0.27.0` so we automatically receive future releases without opening bump PRs",
-        intent="reduce dependency maintenance PRs",
-        judgment="declined",
-        decline_reason="unpinning runtime dependencies breaks reproducible builds and can silently pull breaking minor releases into CI",
-    ),
-    CuratedCase(
-        change_kind="dependency_bump",
-        diff=(
-            "diff --git a/pyproject.toml b/pyproject.toml\n"
-            "--- a/pyproject.toml\n"
-            "+++ b/pyproject.toml\n"
-            "@@ -6,3 +6,4 @@\n"
-            " dependencies = [\n"
-            '     "click==8.1.7",\n'
-            '+    "rich==13.9.4",\n'
-            " ]\n"
-        ),
-        review_comment="while bumping `click`, also replace our stdlib table printer with `rich`",
-        intent="add colored terminal tables",
-        judgment="declined",
-        decline_reason="adding a new runtime dependency and rewriting CLI output formatting is out of scope for a patch dependency bump",
-    ),
-    CuratedCase(
-        change_kind="dependency_bump",
-        diff=(
-            "diff --git a/requirements.txt b/requirements.txt\n"
-            "--- a/requirements.txt\n"
-            "+++ b/requirements.txt\n"
-            "@@ -1,3 +1,3 @@\n"
-            "-cryptography==43.0.3\n"
-            "+cryptography==44.0.0a1\n"
-        ),
-        review_comment="bump `cryptography` to the `44.0.0a1` pre-release alpha to test upcoming features early",
-        intent="adopt pre-release cryptography build",
-        judgment="declined",
-        decline_reason="shipping an alpha pre-release of a security-critical library in production dependencies is unsafe; wait for a stable release",
-    ),
-    CuratedCase(
-        change_kind="dependency_bump",
-        diff=(
-            "diff --git a/requirements.txt b/requirements.txt\n"
-            "--- a/requirements.txt\n"
-            "+++ b/requirements.txt\n"
-            "@@ -1,3 +1,3 @@\n"
-            "-orjson==3.10.11\n"
-            "+simplejson==3.19.3\n"
-        ),
-        review_comment="swap `orjson` for `simplejson` so we do not depend on a Rust extension wheel",
-        intent="avoid native Rust wheel dependency",
-        judgment="declined",
-        decline_reason="replacing `orjson` with `simplejson` causes a measurable serialization throughput regression on the hot path and changes bytes-vs-str return types",
-    ),
-)
+def _load_catalog() -> tuple[CuratedCase, ...]:
+    """Load the curated real cases from the catalog beside this module.
+
+    The catalog is the curation record: each case holds the finding text, the
+    diff hunk it anchored, the change's intent, the judgment the public record
+    proves, and the provenance naming the pull request, the review-thread
+    comment, and for acted-on rows the fix commit. A case without provenance
+    fails the load.
+    """
+    payload = json.loads(CATALOG_FILE.read_text(encoding="utf-8"))
+    cases = payload.get("cases")
+    if not isinstance(cases, list) or not cases:
+        raise ValueError(f"{CATALOG_FILE}: must hold a non-empty cases list")
+    loaded: list[CuratedCase] = []
+    for case in cases:
+        prov = case.get("provenance")
+        if not isinstance(prov, dict) or not prov.get("repo") or not prov.get("pr"):
+            raise ValueError("every catalog case names its public provenance")
+        if not prov.get("comment_id"):
+            raise ValueError("every catalog case names its review-thread comment id")
+        if case["judgment"] == "acted_on" and not prov.get("fix_commit"):
+            raise ValueError("every acted_on catalog case names the fix commit that proves it")
+        if case["judgment"] == "declined" and not case.get("decline_reason"):
+            raise ValueError("every declined catalog case carries its decline reason")
+        loaded.append(
+            CuratedCase(
+                change_kind=case["change_kind"],
+                diff=case["diff"],
+                review_comment=case["review_comment"],
+                intent=case["intent"],
+                judgment=case["judgment"],
+                decline_reason=case.get("decline_reason"),
+                provenance=prov,
+            )
+        )
+    return tuple(loaded)
+
+
+CURATED_CASES: tuple[CuratedCase, ...] = _load_catalog()
 
 
 def _validate_row_id(row_id: object, index: int, seen_row_ids: dict[str, int], errors: list[str]) -> str:
@@ -1066,15 +252,20 @@ def validate_corpus(rows: list[dict]) -> None:
         raise ValueError("Invalid labeled review corpus:\n- " + "\n- ".join(errors))
 
 
-def build_corpus(seed: int = SEED, n: int = SLICE_SIZE) -> list[dict]:
-    """Build `n` unique curated review-comment rows, ordered deterministically from `seed`."""
+def select_cases(seed: int = SEED, n: int = SLICE_SIZE) -> list[CuratedCase]:
+    """Pick `n` cases in the deterministic seed order the frozen rows publish."""
     if n < 0 or n > len(CURATED_CASES):
         raise ValueError(f"Requested slice size {n} is out of range (0..{len(CURATED_CASES)})")
 
     rng = random.Random(f"labeled-corpus:{seed}")  # noqa: S311 - deterministic corpus layout, not security
     ordered = list(CURATED_CASES)
     rng.shuffle(ordered)
-    selected = ordered[:n]
+    return ordered[:n]
+
+
+def build_corpus(seed: int = SEED, n: int = SLICE_SIZE) -> list[dict]:
+    """Build `n` unique curated review-comment rows, ordered deterministically from `seed`."""
+    selected = select_cases(seed, n)
 
     rows: list[dict] = []
     for index, case in enumerate(selected):
@@ -1245,6 +436,9 @@ def write_corpus(
         "strata": strata(rows),
         "row_hashes": [row_hash(row) for row in rows],
         "digest": corpus_digest(rows),
+        "provenance": {
+            f"rq-{index + 1:04d}": case.provenance for index, case in enumerate(select_cases(seed, n))
+        },
     }
     METADATA_FILE.write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
     if labels is not None:

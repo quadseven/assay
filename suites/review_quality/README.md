@@ -119,20 +119,38 @@ temperatures: long prefills are sustained load.
 ## Labeled review-comment slice
 
 `rq_labeled_corpus.py` writes `labeled_review_comments.json` (50 unique
-`(diff, review_comment, intent)` cases: 10 per change kind across `refactor`,
-`bug_fix`, `feature`, `config`, and `dependency_bump`, balanced 5 `acted_on`
-and 5 `declined` per kind) and its `labeled_review_comments.metadata.json`
-sidecar (seed, strata of change kinds, per-row hashes, corpus digest). Each
-row is a synthetic diff, one review comment, its intent, and a label: acted on,
-or declined with a context-specific reason.
+`(diff, review_comment, intent)` cases, half labeled `acted_on` and half
+`declined`, the declined half being the true negatives) and its
+`labeled_review_comments.metadata.json` sidecar (seed, strata of change
+kinds, per-row hashes, corpus digest, provenance). Each row holds a real
+review comment (the whole finding: its headline and the finding paragraph
+of the thread, never only a headline; the checker's own bracketed
+`Unverified:` note is not the reviewer's finding and is taken out), the
+diff hunk it anchored, the
+change's intent, and a label the public record proves: an acted-on row's
+provenance names the fix commit; a declined row carries the decline reason
+from its review thread, whole. The strata do not show source
+concentration, so it is said here: fourteen of the 25 declined rows come
+from one pull request (muster 371), whose reviewer declines with written
+reasons.
 
-The labels are curated synthetic labels, not a maintainer's judgment: the
-catalog assigns each row's acted on or declined label and decline reason
-directly. The sidecar records this as `label_source`
-(`curated-synthetic-pending-maintainer-labeling`). The slice fixes the row
-shape, the strata and the hashes; its labels are a placeholder pending
-maintainer labeling, and no reviewer should be graded against them as
-maintainer ground truth until a maintainer labels every row.
+The cases are curated real cases from merged pull requests in public
+quadseven repositories only; the catalog
+`labeled_review_comments_catalog.json` holds each case's finding text, diff
+hunk, intent, judgment and provenance (repository, pull request,
+review-thread comment, the commit the comment was made on, the exact line
+of the hunk the reviewer anchored, and the fix commit for acted-on rows).
+Each acted-on row's fix commit sits in its pull request, comes after the
+commented commit, and touches the commented file; the diff hunk is the one
+the reviewer was shown. The sidecar's `provenance` map carries
+the same record per row id, and `label_source`
+(`public-pr-review-thread-outcomes`) names where the labels come from. The
+mix of change kinds is whatever the sources yielded, so the strata are
+reported rather than balanced and the slice's bias stays visible. The row
+text is excerpted verbatim from those public threads, and the finding and
+diff pass the repository leak scan. The evidence is public and machine-checkable,
+but acceptance is not yet given: no reviewer should be graded
+against them as maintainer ground truth until a maintainer labels every row.
 
 Applying a maintainer's labels:
 `python suites/review_quality/rq_labeled_corpus.py --apply-labels LABELS.json`
@@ -162,8 +180,8 @@ and a finding refuses the write without naming the matched text.
 
 Pinned tests change with the labels file, by name:
 `test_metadata_digest_matches_the_rows_and_the_pinned_value`,
-`test_metadata_says_the_labels_are_synthetic`,
-`test_metadata_records_curated_synthetic_label_source`,
+`test_metadata_names_the_public_record_as_the_label_source`,
+`test_metadata_records_the_public_pr_review_thread_label_source`,
 `test_committed_files_match_a_fresh_generation`,
 `test_load_verified_corpus_succeeds_on_committed_files`, and
 `test_runner_labeled_comments_grades_and_renders_separate_section` read
