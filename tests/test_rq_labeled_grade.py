@@ -185,7 +185,7 @@ def test_load_verified_corpus_succeeds_on_committed_files():
     assert metadata["digest"] == rq_labeled_corpus.corpus_digest(rows)
     source = rq_labeled_corpus.read_labels_file(rq_labeled_corpus.LABELS_FILE)
     if source is None:
-        assert metadata["label_source"] == "curated-synthetic-pending-maintainer-labeling"
+        assert metadata["label_source"] == "public-pr-review-thread-outcomes"
     else:
         # after a maintainer's pass, the sidecar names the maintainer's source
         assert metadata["label_source"] == source[0]

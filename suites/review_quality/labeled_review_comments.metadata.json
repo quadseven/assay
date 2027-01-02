@@ -2,80 +2,507 @@
   "seed": 20261120,
   "total_rows": 50,
   "source": "suites/review_quality/rq_labeled_corpus.py",
-  "label_source": "curated-synthetic-pending-maintainer-labeling",
+  "label_source": "public-pr-review-thread-outcomes",
   "strata": [
     {
       "label": "refactor",
-      "n": 10
+      "n": 1
     },
     {
       "label": "bug_fix",
-      "n": 10
+      "n": 20
     },
     {
       "label": "feature",
-      "n": 10
+      "n": 22
     },
     {
       "label": "config",
-      "n": 10
+      "n": 7
     },
     {
       "label": "dependency_bump",
-      "n": 10
+      "n": 0
     }
   ],
   "row_hashes": [
-    "a008ecfb6b358bfb",
-    "a727979988018a3b",
-    "8b51556fb8993fb4",
-    "dbe25a6b3f9f3c08",
-    "aaffa231fb499ed3",
-    "d6cf45a8b915e6cb",
-    "d973de47c3c12746",
-    "333e21d56d343674",
-    "9d72c953e1772441",
-    "81cfba7071b96f40",
-    "7d99a010796a83e6",
-    "d91e16c8d8c517f2",
-    "b5cbb311316a99b9",
-    "ccfdbc9b81056e16",
-    "50f6e7b00b652338",
-    "bdec461cf61152c3",
-    "a61cbece35032b2f",
-    "df40a87cbf3eb0fb",
-    "7ab5d12f1f6cece1",
-    "53605c6a4d3c8cfe",
-    "d25a3d812f8156a5",
-    "d7ba654f2a6652a6",
-    "50d97c27264b7085",
-    "50b17a71e217193c",
-    "f6135625cf2906a3",
-    "4f11572c0b16332b",
-    "1ec74bf052415468",
-    "b24c793a28751c85",
-    "8352e979c3f8e0f1",
-    "7432e77f80a16866",
-    "83eeeba2c5ae10a5",
-    "1af1bb197cc53faf",
-    "1f50fe993e4bdd3a",
-    "125d63ca04888fa4",
-    "8cf1fcf1273d2549",
-    "079598b80dc214ca",
-    "3a045cb5a0f2f092",
-    "d1de3871305ad8b6",
-    "9417f3abe7383296",
-    "7d58bd97eb8bbab0",
-    "c3d2f4b2b172f14c",
-    "500ce62d4da7c894",
-    "fdce24f8bfe8a9ef",
-    "2a00909bbfa4e5d8",
-    "4a5426dac091dcbc",
-    "853cfd104ab33bfa",
-    "02f60f93d1f6152b",
-    "281472d8fb9e469a",
-    "7155a9d7020693c6",
-    "4784322362338818"
+    "3fe45bf689ef43b5",
+    "16fec6289ba0a65f",
+    "0d976aed7b3e4bc2",
+    "0f1d200b89560d9f",
+    "5961bb61cea64712",
+    "bc473d6b9b132792",
+    "e38aa9049a104f3e",
+    "7d12e65adf8519f0",
+    "1b00b21be76d0acb",
+    "2414808516037531",
+    "8a218ec53cefcafc",
+    "9c6fe15de11c7e03",
+    "36754cf7cac18872",
+    "c187af8879580c6b",
+    "1e37d9d539c4c383",
+    "3a1b6f682502cc24",
+    "a6722ccfae7e766b",
+    "d8332ea43f10e3d6",
+    "bdfddc3a2fc6fd66",
+    "af0a4a6828bb77ae",
+    "14f0cb1e471568c9",
+    "b7860c3856f2f747",
+    "2f8ff251b65c6b1c",
+    "6a79a4018021f0c3",
+    "093eaaa5b4390aa4",
+    "c8c30da77e8b3127",
+    "5e2e5a329f053f44",
+    "644955a0ddd435ce",
+    "3325e8c9d46112ef",
+    "6bc4c69c834ce522",
+    "72b653fe4317dfef",
+    "4b63f1f515377f60",
+    "4a599ffb82c22d2f",
+    "ecaa67927a6ca4b3",
+    "a3a458f5c4530748",
+    "553e2ce02a863538",
+    "ef932e80ca503c89",
+    "ebbaf42994de8260",
+    "00e46c24f7b5fe35",
+    "56b03ef4c1be267b",
+    "7716b054353ba745",
+    "66fc6918477fb327",
+    "0e43bf2f6813fe6e",
+    "7bfff8e5a86e2416",
+    "0d57bdfca1cfdf83",
+    "ae84e4bb82d8ae2a",
+    "2cdb54db0bff3419",
+    "31d76d9b3303a6e8",
+    "98426174710f1cdf",
+    "60831de37a0ac18f"
   ],
-  "digest": "253a4553684eedb8f9d04bf956b4b79057d3cfd4570a644291bb965d378375cf"
+  "digest": "e5e8945e5c6c47a8c62913faa9235a3bf42550d2d9f70d60af2081639c83db92",
+  "provenance": {
+    "rq-0001": {
+      "repo": "quadseven/muster",
+      "pr": 371,
+      "comment_id": 4910517576,
+      "path": "agent/android/app/src/test/java/app/muster/agent/StagedWriteTest.kt",
+      "original_commit_id": "fe8a67bccaa8",
+      "anchor_line": "assertEquals(\"NEW\", target.readText())"
+    },
+    "rq-0002": {
+      "repo": "quadseven/muster",
+      "pr": 389,
+      "comment_id": 5093929772,
+      "path": "server/muster/policy.py",
+      "original_commit_id": "e625a226ddaa",
+      "anchor_line": "if len(words) == 4 and words[0] == \"set\" and words[2] == \"key.current\":"
+    },
+    "rq-0003": {
+      "repo": "quadseven/muster",
+      "pr": 371,
+      "comment_id": 4912899976,
+      "path": "agent/android/app/src/test/java/app/muster/agent/StagedWriteTest.kt",
+      "original_commit_id": "464edce4f200",
+      "anchor_line": "futures.forEach { it.get() }"
+    },
+    "rq-0004": {
+      "repo": "quadseven/muster",
+      "pr": 371,
+      "comment_id": 4909604198,
+      "path": "agent/android/app/src/main/java/app/muster/agent/HandoverDirectory.kt",
+      "original_commit_id": "6384919604dc",
+      "anchor_line": "if (target.takeIf { it.isFile }?.readText()?.trim() != requestId) {"
+    },
+    "rq-0005": {
+      "repo": "quadseven/infra-public",
+      "pr": 241,
+      "comment_id": 4867900533,
+      "path": ".github/workflows/ticket-evidence.yml",
+      "original_commit_id": "4c8593d614a7",
+      "anchor_line": "GH_TOKEN: ${{ github.token }}",
+      "fix_commit": "bd47be08831a"
+    },
+    "rq-0006": {
+      "repo": "quadseven/assay",
+      "pr": 317,
+      "comment_id": 5114084731,
+      "path": "suites/review_quality/rq_labeled_corpus.py",
+      "original_commit_id": "31b7d725538b",
+      "anchor_line": "stored == rows",
+      "fix_commit": "f9d6fde861eb"
+    },
+    "rq-0007": {
+      "repo": "quadseven/infra-public",
+      "pr": 293,
+      "comment_id": 5068473074,
+      "path": ".github/workflows/_reusable.leak-scan.yml",
+      "original_commit_id": "151421e758d0",
+      "anchor_line": "description: \"pr (default) = scan the PR diff and the PR/issue title+body, on pull_request or issues events. full-tree = scan every tracked file and path of the checked-out ref (the default branch on schedule/workflow_dispatch), all hits redacted; for a scheduled sweep.\"",
+      "fix_commit": "d6012392c2d9"
+    },
+    "rq-0008": {
+      "repo": "quadseven/grug",
+      "pr": 2421,
+      "comment_id": 5074753212,
+      "path": "services/api/installations.py",
+      "original_commit_id": "84d322ef8482",
+      "anchor_line": "item_key=\"repositories\",",
+      "fix_commit": "b757c3e33534"
+    },
+    "rq-0009": {
+      "repo": "quadseven/assay",
+      "pr": 216,
+      "comment_id": 4939871579,
+      "path": "tests/test_off_parquet.py",
+      "original_commit_id": "2ee4ff6f3ebe",
+      "anchor_line": "import os",
+      "fix_commit": "3e3058a692b6"
+    },
+    "rq-0010": {
+      "repo": "quadseven/assay",
+      "pr": 251,
+      "comment_id": 4991477321,
+      "path": "suites/review_quality/labeled_review_comments.metadata.json",
+      "original_commit_id": "1207192b6fa7",
+      "anchor_line": "\"label_source\": \"seeded-synthetic-draw-pending-maintainer-labeling\","
+    },
+    "rq-0011": {
+      "repo": "quadseven/muster",
+      "pr": 371,
+      "comment_id": 4912561993,
+      "path": "agent/android/app/src/main/java/app/muster/agent/RenewalSteward.kt",
+      "original_commit_id": "464edce4f200",
+      "anchor_line": "val dates = store.certificateDates()"
+    },
+    "rq-0012": {
+      "repo": "quadseven/assay",
+      "pr": 217,
+      "comment_id": 4940056480,
+      "path": "suites/review_quality/rq_runner.py",
+      "original_commit_id": "aea22af78ced",
+      "anchor_line": "sem = asyncio.Semaphore(concurrency)",
+      "fix_commit": "95b14edc47a7"
+    },
+    "rq-0013": {
+      "repo": "quadseven/zippie",
+      "pr": 886,
+      "comment_id": 5068226591,
+      "path": "hub/tests/test_hub_router_health.py",
+      "original_commit_id": "8c25b3a098f0",
+      "anchor_line": "def test_a_declared_relay_off_by_choice_is_not_a_failed_path():",
+      "fix_commit": "5df67b9b3506"
+    },
+    "rq-0014": {
+      "repo": "quadseven/assay",
+      "pr": 251,
+      "comment_id": 4991477324,
+      "path": "tests/test_rq_labeled_corpus.py",
+      "original_commit_id": "1207192b6fa7",
+      "anchor_line": "rows bit for bit. Declined rows carry a decline reason; acted-on rows do not.",
+      "fix_commit": "f9e21548e253"
+    },
+    "rq-0015": {
+      "repo": "quadseven/muster",
+      "pr": 372,
+      "comment_id": 4909308504,
+      "path": "server/muster/enroll.py",
+      "original_commit_id": "96f998bf52db",
+      "anchor_line": "..."
+    },
+    "rq-0016": {
+      "repo": "quadseven/wow-overseer",
+      "pr": 5054,
+      "comment_id": 5110643455,
+      "path": "classwindow.py",
+      "original_commit_id": "0ff0db342a26",
+      "anchor_line": "# class quest crossings on the dev realm). The way home is the hearthstone.",
+      "fix_commit": "e486e0d832ad"
+    },
+    "rq-0017": {
+      "repo": "quadseven/infra-public",
+      "pr": 276,
+      "comment_id": 5018746613,
+      "path": ".github/scripts/readme_standard_test.py",
+      "original_commit_id": "f65e62a0461e",
+      "anchor_line": "cleaned = token.strip(\"'\\\",;\")",
+      "fix_commit": "5ababb42feb5"
+    },
+    "rq-0018": {
+      "repo": "quadseven/assay",
+      "pr": 216,
+      "comment_id": 4940112505,
+      "path": "tests/test_off_parquet.py",
+      "original_commit_id": "ffe353608362",
+      "anchor_line": "}"
+    },
+    "rq-0019": {
+      "repo": "quadseven/muster",
+      "pr": 371,
+      "comment_id": 4910517591,
+      "path": "agent/android/app/src/main/java/app/muster/agent/EnrollActivity.kt",
+      "original_commit_id": "fe8a67bccaa8",
+      "anchor_line": "*/"
+    },
+    "rq-0020": {
+      "repo": "quadseven/muster",
+      "pr": 389,
+      "comment_id": 4991268943,
+      "path": "server/muster/policy.py",
+      "original_commit_id": "e785dbc3e19e",
+      "anchor_line": "result = f\"{text}{separator}set zippie.datapath console.token {token}\\n\""
+    },
+    "rq-0021": {
+      "repo": "quadseven/assay",
+      "pr": 216,
+      "comment_id": 4939871561,
+      "path": "tests/test_off_parquet.py",
+      "original_commit_id": "2ee4ff6f3ebe",
+      "anchor_line": "assert sqlite_queries == 2"
+    },
+    "rq-0022": {
+      "repo": "quadseven/muster",
+      "pr": 371,
+      "comment_id": 4912561935,
+      "path": "agent/android/app/src/test/java/app/muster/agent/IdentityDirectoryTest.kt",
+      "original_commit_id": "464edce4f200",
+      "anchor_line": "val dir = tempDir()"
+    },
+    "rq-0023": {
+      "repo": "quadseven/muster",
+      "pr": 371,
+      "comment_id": 4912561900,
+      "path": "agent/android/app/src/main/java/app/muster/agent/StatusActivity.kt",
+      "original_commit_id": "464edce4f200",
+      "anchor_line": "val snapshot = store.snapshot()"
+    },
+    "rq-0024": {
+      "repo": "quadseven/wow-overseer",
+      "pr": 5037,
+      "comment_id": 5109508353,
+      "path": "tests/test_head_class_trip.py",
+      "original_commit_id": "e52cc4925eda",
+      "anchor_line": "clocks=None,",
+      "fix_commit": "0b4f7a5ab542"
+    },
+    "rq-0025": {
+      "repo": "quadseven/wow-overseer",
+      "pr": 5034,
+      "comment_id": 5109344033,
+      "path": "tests/test_run_wipe.py",
+      "original_commit_id": "e2cb30e94487",
+      "anchor_line": "import asyncio"
+    },
+    "rq-0026": {
+      "repo": "quadseven/muster",
+      "pr": 317,
+      "comment_id": 4901949137,
+      "path": "server/muster/kith.py",
+      "original_commit_id": "3936641e3105",
+      "anchor_line": "\"DELETE FROM proof_challenge WHERE issued_at + ttl_s <= %s\",",
+      "fix_commit": "2832cc215f2e"
+    },
+    "rq-0027": {
+      "repo": "quadseven/wow-overseer",
+      "pr": 5097,
+      "comment_id": 5114424755,
+      "path": "bridge.py",
+      "original_commit_id": "82ea6b53f148",
+      "anchor_line": "try:",
+      "fix_commit": "23e8572eacd7"
+    },
+    "rq-0028": {
+      "repo": "quadseven/assay",
+      "pr": 216,
+      "comment_id": 4939871555,
+      "path": "tests/test_off_parquet.py",
+      "original_commit_id": "2ee4ff6f3ebe",
+      "anchor_line": "again = off_parquet.search(\"broccoli\", k=5)",
+      "fix_commit": "3e3058a692b6"
+    },
+    "rq-0029": {
+      "repo": "quadseven/muster",
+      "pr": 389,
+      "comment_id": 4991268939,
+      "path": "server/muster/policy.py",
+      "original_commit_id": "e785dbc3e19e",
+      "anchor_line": "\"\"\"Only a device already assigned the current datapath key gets the token.\"\"\""
+    },
+    "rq-0030": {
+      "repo": "quadseven/zippie",
+      "pr": 888,
+      "comment_id": 5068753947,
+      "path": "travel/datapath-go/zippie/judge.go",
+      "original_commit_id": "7d191bd8eb7b",
+      "anchor_line": "if oldSent < tr.Limits.MinPackets {",
+      "fix_commit": "0a840df3880d"
+    },
+    "rq-0031": {
+      "repo": "quadseven/muster",
+      "pr": 312,
+      "comment_id": 4901301119,
+      "path": "server/tests/test_device_channel.py",
+      "original_commit_id": "c32660eb5e6c",
+      "anchor_line": "_policy_root,"
+    },
+    "rq-0032": {
+      "repo": "quadseven/muster",
+      "pr": 364,
+      "comment_id": 4907470478,
+      "path": "agent/android/app/src/main/java/app/muster/agent/HandsFreeSession.kt",
+      "original_commit_id": "9c45359f1428",
+      "anchor_line": "if (cancelled) return@synchronized Attachment.Completed(TIMEOUT_OUTCOME)",
+      "fix_commit": "7d269ed367fa"
+    },
+    "rq-0033": {
+      "repo": "quadseven/muster",
+      "pr": 323,
+      "comment_id": 4902497874,
+      "path": "server/tests/test_kith.py",
+      "original_commit_id": "0718a7c8bd90",
+      "anchor_line": "\"\"\"An OSError in one thread's _attempt must not close the shared connection",
+      "fix_commit": "c3f90eed0397"
+    },
+    "rq-0034": {
+      "repo": "quadseven/zippie",
+      "pr": 888,
+      "comment_id": 5068482078,
+      "path": "travel/datapath-go/zippie/judge.go",
+      "original_commit_id": "f5a82a883dc5",
+      "anchor_line": "gone := tr.seen && neu.Sent > tr.lastNew.Sent && neu.Recv == tr.lastNew.Recv && old.Recv > tr.lastOld.Recv",
+      "fix_commit": "7d191bd8eb7b"
+    },
+    "rq-0035": {
+      "repo": "quadseven/zippie",
+      "pr": 907,
+      "comment_id": 5072995672,
+      "path": "companion/ModelTests/Sources/relay-toggle-model/RelayToggleTest.swift",
+      "original_commit_id": "087735156ac7",
+      "anchor_line": "guard let json = w.snapshot(\"phone\") else { return }",
+      "fix_commit": "c9bde18b40d8"
+    },
+    "rq-0036": {
+      "repo": "quadseven/infra-public",
+      "pr": 241,
+      "comment_id": 4867900546,
+      "path": ".github/workflows/ticket-evidence.yml",
+      "original_commit_id": "4c8593d614a7",
+      "anchor_line": "# Read-only: a proof is a probe. No secret is passed to this job.",
+      "fix_commit": "bd47be08831a"
+    },
+    "rq-0037": {
+      "repo": "quadseven/muster",
+      "pr": 371,
+      "comment_id": 4912561966,
+      "path": "agent/android/app/src/test/java/app/muster/agent/IdentityDirectoryTest.kt",
+      "original_commit_id": "464edce4f200",
+      "anchor_line": "File(dir, IdentityDirectory.LEGACY_CERTIFICATE_FILE).writeText(\"corrupted-cert-data\")"
+    },
+    "rq-0038": {
+      "repo": "quadseven/muster",
+      "pr": 371,
+      "comment_id": 4909604216,
+      "path": "agent/android/app/src/main/java/app/muster/agent/RenewalSteward.kt",
+      "original_commit_id": "6384919604dc",
+      "anchor_line": "val snapshot = store.snapshot()"
+    },
+    "rq-0039": {
+      "repo": "quadseven/muster",
+      "pr": 328,
+      "comment_id": 4902277373,
+      "path": "docs/device-protocol.md",
+      "original_commit_id": "eadf8a939351",
+      "anchor_line": "- **RSA keys fail** with HTTP `422`.",
+      "fix_commit": "80e242efe1ee"
+    },
+    "rq-0040": {
+      "repo": "quadseven/muster",
+      "pr": 371,
+      "comment_id": 4912561866,
+      "path": "agent/android/app/src/main/java/app/muster/agent/IdentityDirectory.kt",
+      "original_commit_id": "464edce4f200",
+      "anchor_line": "certificatePem = readTextOrNull(certFile) ?: \"\","
+    },
+    "rq-0041": {
+      "repo": "quadseven/infra-public",
+      "pr": 186,
+      "comment_id": 4438855195,
+      "path": ".github/scripts/check_private_leaks.py",
+      "original_commit_id": "d7aff660f32f",
+      "anchor_line": "label = sha[:12]"
+    },
+    "rq-0042": {
+      "repo": "quadseven/infra-public",
+      "pr": 289,
+      "comment_id": 5068113534,
+      "path": ".github/workflows/sync.public-repo-docs.yml",
+      "original_commit_id": "a9082c88dff0",
+      "anchor_line": "sed -n '/^## How work moves here$/,$p' canonical/templates/public-repo/AGENTS.md | grep -vF 'this repo is public'",
+      "fix_commit": "ed58e05fa4e1"
+    },
+    "rq-0043": {
+      "repo": "quadseven/muster",
+      "pr": 371,
+      "comment_id": 4912899935,
+      "path": "server/tests/test_provision.py",
+      "original_commit_id": "464edce4f200",
+      "anchor_line": ")"
+    },
+    "rq-0044": {
+      "repo": "quadseven/wow-overseer",
+      "pr": 5037,
+      "comment_id": 5109529672,
+      "path": "bridge.py",
+      "original_commit_id": "e52cc4925eda",
+      "anchor_line": "clocks, now, head = _HEAD_TRIP_HELD, time.time(), _HEAD_TRIP_DUE.get(family)",
+      "fix_commit": "0b4f7a5ab542"
+    },
+    "rq-0045": {
+      "repo": "quadseven/grug",
+      "pr": 2400,
+      "comment_id": 5072034694,
+      "path": "services/webhook/tests/test_grug_commands.py",
+      "original_commit_id": "cc2c7277b3cd",
+      "anchor_line": "walkthrough_src = (",
+      "fix_commit": "a299dd3f267e"
+    },
+    "rq-0046": {
+      "repo": "quadseven/muster",
+      "pr": 371,
+      "comment_id": 4910517580,
+      "path": "agent/android/app/src/test/java/app/muster/agent/IdentityDirectoryTest.kt",
+      "original_commit_id": "fe8a67bccaa8",
+      "anchor_line": "val b = if (i % 2 == 0) bundleA else bundleB"
+    },
+    "rq-0047": {
+      "repo": "quadseven/infra-public",
+      "pr": 281,
+      "comment_id": 5024073585,
+      "path": ".github/scripts/ticket-evidence/prove.js",
+      "original_commit_id": "e9415c2ba232",
+      "anchor_line": "args: [\"--proto\", \"=http,https\", \"--max-redirs\", \"0\", \"--resolve\", `${host}:${port}:${pinned}`, ...args],"
+    },
+    "rq-0048": {
+      "repo": "quadseven/muster",
+      "pr": 371,
+      "comment_id": 4910517568,
+      "path": "agent/android/app/src/main/java/app/muster/agent/IdentityDirectory.kt",
+      "original_commit_id": "fe8a67bccaa8",
+      "anchor_line": "if (bundleFile.isFile && current.renewAfter == renewAfter) return false"
+    },
+    "rq-0049": {
+      "repo": "quadseven/grug",
+      "pr": 2400,
+      "comment_id": 5072034683,
+      "path": "services/webhook/tests/test_grug_commands.py",
+      "original_commit_id": "cc2c7277b3cd",
+      "anchor_line": "assert llm_client._interactive_refused(call, {\"repo_private\": True}) is True",
+      "fix_commit": "a299dd3f267e"
+    },
+    "rq-0050": {
+      "repo": "quadseven/muster",
+      "pr": 371,
+      "comment_id": 4912899955,
+      "path": "agent/android/app/src/test/java/app/muster/agent/IdentityDirectoryTest.kt",
+      "original_commit_id": "464edce4f200",
+      "anchor_line": "package app.muster.agent"
+    }
+  }
 }

@@ -3,12 +3,13 @@
 The slice is frozen: regenerating it from the seed must reproduce the committed
 rows bit for bit. Declined rows carry a context-specific decline reason;
 acted-on rows omit it. The metadata sidecar reports the seed, the strata of
-change kinds, a hash for every row, a corpus digest, and the curated label
-source.
+change kinds, a hash for every row, a corpus digest, the public-review-thread
+label source, and the provenance that names each row's pull request, review
+thread and fix commit.
 
 These tests pin the slice's bytes and enforce corpus integrity: 50 unique
-(diff, review_comment, intent) triples, zero contradictory labels, balanced
-strata across all change kinds, and fail-closed validation against duplicates
+(diff, review_comment, intent) triples, zero contradictory labels, strata
+reported for all change kinds, and fail-closed validation against duplicates
 and label contradictions.
 """
 
@@ -23,7 +24,7 @@ import rq_labeled_corpus
 # Pinned by hand from the committed sidecar. Any change to the curated catalog,
 # ordering, or serialization changes this value and fails the test below, so a
 # drift in build_corpus is caught rather than regenerated into agreement.
-EXPECTED_DIGEST = "253a4553684eedb8f9d04bf956b4b79057d3cfd4570a644291bb965d378375cf"
+EXPECTED_DIGEST = "e5e8945e5c6c47a8c62913faa9235a3bf42550d2d9f70d60af2081639c83db92"
 
 
 def _load_rows() -> list[dict]:
@@ -95,8 +96,16 @@ def test_strata_reported_in_metadata_matches_the_rows():
 
     reported = {entry["label"]: entry["n"] for entry in metadata["strata"]}
     assert reported == by_kind
-    assert all(count == 10 for count in by_kind.values())
-    assert all(counts["acted_on"] == 5 and counts["declined"] == 5 for counts in by_kind_judgment.values())
+    assert set(reported) == set(rq_labeled_corpus.KINDS)
+    # the real cases carry whatever kind mix the sources yielded; the balance
+    # the corpus commits to is the acted_on / declined split, half and half
+    by_judgment = {judgment: 0 for judgment in rq_labeled_corpus.JUDGMENTS}
+    for row in rows:
+        by_judgment[row["judgment"]] += 1
+    assert by_judgment == {
+        "acted_on": rq_labeled_corpus.SLICE_SIZE // 2,
+        "declined": rq_labeled_corpus.SLICE_SIZE // 2,
+    }
     assert sum(reported.values()) == len(rows)
 
 
@@ -129,27 +138,72 @@ def test_metadata_digest_matches_the_rows_and_the_pinned_value():
         assert metadata["label_source"] == source[0]
 
 
-def test_metadata_says_the_labels_are_synthetic():
+def test_metadata_names_the_public_record_as_the_label_source():
     metadata = _load_metadata()
     source = rq_labeled_corpus.read_labels_file(rq_labeled_corpus.LABELS_FILE)
     if source is None:
         assert metadata["label_source"] == rq_labeled_corpus.LABEL_SOURCE
-        assert "synthetic" in metadata["label_source"]
-        assert "pending-maintainer-labeling" in metadata["label_source"]
+        assert "review-thread" in metadata["label_source"]
+        assert "synthetic" not in metadata["label_source"]
     else:
         # after a maintainer's pass, the sidecar names the maintainer's source
         assert metadata["label_source"] == source[0]
 
 
-def test_metadata_records_curated_synthetic_label_source():
+def test_metadata_records_the_public_pr_review_thread_label_source():
     metadata = _load_metadata()
     source = rq_labeled_corpus.read_labels_file(rq_labeled_corpus.LABELS_FILE)
     if source is None:
         assert metadata["label_source"] == rq_labeled_corpus.LABEL_SOURCE
-        assert metadata["label_source"] == "curated-synthetic-pending-maintainer-labeling"
+        assert metadata["label_source"] == "public-pr-review-thread-outcomes"
     else:
         # after a maintainer's pass, the sidecar names the maintainer's source
         assert metadata["label_source"] == source[0]
+
+
+def test_metadata_provenance_names_the_public_record_for_every_row():
+    rows = _load_rows()
+    metadata = _load_metadata()
+    provenance = metadata.get("provenance")
+    assert isinstance(provenance, dict)
+    assert set(provenance) == {row["row_id"] for row in rows}
+    for row in rows:
+        prov = provenance[row["row_id"]]
+        assert prov.get("repo") and prov.get("pr") and prov.get("comment_id")
+        if row["judgment"] == "acted_on":
+            # the fix commit is the proof an acted-on label stands on
+            assert prov.get("fix_commit")
+            assert "decline_reason" not in row
+        else:
+            assert row.get("decline_reason")
+
+
+def test_rows_carry_the_catalog_text_whole():
+    rows = _load_rows()
+    selected = rq_labeled_corpus.select_cases()
+    assert len(rows) == len(selected)
+    for row, case in zip(rows, selected, strict=True):
+        # generation copies the catalog text verbatim: nothing is cut
+        assert row["diff"] == case.diff
+        assert row["review_comment"] == case.review_comment
+        assert "<details>" not in row["review_comment"]
+        assert "<summary>" not in row["review_comment"]
+        # a finding that trails off in an ellipsis is a cut finding: the
+        # row must hold the whole finding a reviewer could judge
+        assert not row["review_comment"].rstrip().endswith("...")
+        # the checker's own bracketed note is not the reviewer's finding and
+        # would hand the label to a model that only looks for the word
+        assert "Unverified:" not in row["review_comment"]
+        if "decline_reason" in row:
+            assert not row["decline_reason"].rstrip().endswith("...")
+
+
+def test_every_case_anchors_its_reviewer_line_inside_its_diff():
+    for case in rq_labeled_corpus.select_cases():
+        prov = case.provenance or {}
+        anchor = prov.get("anchor_line")
+        assert anchor, "every case records the line its reviewer anchored"
+        assert anchor in case.diff, "the anchored line lies inside the diff shown"
 
 
 def test_module_and_design_note_drop_provenance_claims_and_random_draw_claim():
@@ -459,6 +513,7 @@ def test_the_cli_applies_labels_in_a_copied_tree(tmp_path):
         "rq_labeled_grade.py",
         "labeled_review_comments.json",
         "labeled_review_comments.metadata.json",
+        "labeled_review_comments_catalog.json",
     ):
         shutil.copy(source_dir / name, suite_dir / name)
 
@@ -506,6 +561,7 @@ def test_the_cli_refuses_partial_labels_and_writes_nothing(tmp_path):
         "rq_labeled_grade.py",
         "labeled_review_comments.json",
         "labeled_review_comments.metadata.json",
+        "labeled_review_comments_catalog.json",
     ):
         shutil.copy(source_dir / name, suite_dir / name)
 
@@ -637,6 +693,7 @@ def test_the_cli_plain_call_follows_the_labels_source(tmp_path):
         "rq_labeled_grade.py",
         "labeled_review_comments.json",
         "labeled_review_comments.metadata.json",
+        "labeled_review_comments_catalog.json",
     ):
         shutil.copy(source_dir / name, suite_dir / name)
 
@@ -704,6 +761,7 @@ def test_the_cli_surfaces_a_refusal_cleanly(tmp_path):
         "rq_labeled_grade.py",
         "labeled_review_comments.json",
         "labeled_review_comments.metadata.json",
+        "labeled_review_comments_catalog.json",
     ):
         shutil.copy(source_dir / name, suite_dir / name)
 
